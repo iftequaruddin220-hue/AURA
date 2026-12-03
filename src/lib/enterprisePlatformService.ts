@@ -246,21 +246,9 @@ export class EnterprisePlatformService {
   }
 
   public inviteUser(email: string, role: UserRole, workspaceId: string): EnterpriseMembershipInvitation {
-    const invitation: EnterpriseMembershipInvitation = {
-      id: `inv-${Date.now().toString(36)}`,
-      orgId: this.org.id,
-      workspaceId,
-      email,
-      role,
-      invitedBy: this.getCurrentUser().name,
-      createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 14 * 86400000).toISOString(),
-      token: `tok_sec_${Math.random().toString(36).substring(2)}`,
-      status: 'PENDING',
-    };
-    this.invitations.unshift(invitation);
-    this.recordAuditLog('INVITE_USER', 'MEMBERSHIP', invitation.id, `Invited ${email} with role ${role}`);
-    return invitation;
+    throw new Error(
+      `Client-side invitation token generation is disabled for security (${email}, ${role}, ${workspaceId}). Use the authenticated POST /api/v1/invitations endpoint.`
+    );
   }
 
   public addBookmark(

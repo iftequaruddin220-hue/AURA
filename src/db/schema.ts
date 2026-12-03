@@ -1,0 +1,160 @@
+import { relations } from 'drizzle-orm';
+import {
+  integer,
+  jsonb,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
+
+export const users = pgTable('users', {
+  id: serial('id').primaryKey(),
+  uid: text('uid').notNull().unique(),
+  email: text('email').notNull(),
+  displayName: text('display_name').notNull().default(''),
+  role: text('role').notNull().default('Viewer'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const workspaces = pgTable('workspaces', {
+  id: text('id').primaryKey(),
+  ownerUid: text('owner_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  name: text('name').notNull(),
+  slug: text('slug').notNull(),
+  description: text('description').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const workspaceMembers = pgTable('workspace_members', {
+  id: serial('id').primaryKey(),
+  workspaceId: text('workspace_id')
+    .references(() => workspaces.id, { onDelete: 'cascade' })
+    .notNull(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  role: text('role').notNull().default('Analyst'),
+  joinedAt: timestamp('joined_at').defaultNow().notNull(),
+});
+
+export const datasets = pgTable('datasets', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id')
+    .references(() => workspaces.id, { onDelete: 'cascade' })
+    .notNull(),
+  ownerUid: text('owner_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  filename: text('filename').notNull(),
+  rowCount: integer('row_count').notNull().default(0),
+  columnCount: integer('column_count').notNull().default(0),
+  schemaJson: jsonb('schema_json'),
+  payloadJson: jsonb('payload_json').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const jobs = pgTable('jobs', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id')
+    .references(() => workspaces.id, { onDelete: 'cascade' })
+    .notNull(),
+  ownerUid: text('owner_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  jobType: text('job_type').notNull(),
+  status: text('status').notNull().default('QUEUED'),
+  progressPct: integer('progress_pct').notNull().default(0),
+  payloadJson: jsonb('payload_json'),
+  resultJson: jsonb('result_json'),
+  errorMessage: text('error_message'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  completedAt: timestamp('completed_at'),
+});
+
+export const invitations = pgTable('invitations', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id')
+    .references(() => workspaces.id, { onDelete: 'cascade' })
+    .notNull(),
+  email: text('email').notNull(),
+  role: text('role').notNull(),
+  invitedByUid: text('invited_by_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  tokenHash: text('token_hash').notNull().unique(),
+  status: text('status').notNull().default('PENDING'),
+  expiresAt: timestamp('expires_at').notNull(),
+  usedAt: timestamp('used_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const historicalBaselines = pgTable('historical_baselines', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id')
+    .references(() => workspaces.id, { onDelete: 'cascade' })
+    .notNull(),
+  ownerUid: text('owner_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  datasetName: text('dataset_name').notNull(),
+  rowCount: integer('row_count').notNull().default(0),
+  duplicateRowCount: integer('duplicate_row_count').notNull().default(0),
+  duplicateIdsCount: integer('duplicate_ids_count').notNull().default(0),
+  columnStatsJson: jsonb('column_stats_json').notNull(),
+  capturedAt: timestamp('captured_at').defaultNow().notNull(),
+});
+
+export const connectors = pgTable('connectors', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id')
+    .references(() => workspaces.id, { onDelete: 'cascade' })
+    .notNull(),
+  ownerUid: text('owner_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  name: text('name').notNull(),
+  type: text('type').notNull(),
+  host: text('host'),
+  port: integer('port'),
+  databaseName: text('database_name'),
+  endpointUrl: text('endpoint_url'),
+  status: text('status').notNull().default('CONFIGURED_UNVERIFIED'),
+  lastTestedAt: timestamp('last_tested_at'),
+  lastError: text('last_error'),
+  refreshCadence: text('refresh_cadence').notNull().default('MANUAL'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const auditLogs = pgTable('audit_logs', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id'),
+  actorUid: text('actor_uid').notNull(),
+  actorEmail: text('actor_email').notNull(),
+  actorRole: text('actor_role').notNull(),
+  action: text('action').notNull(),
+  targetType: text('target_type').notNull(),
+  targetId: text('target_id').notNull(),
+  details: text('details').notNull(),
+  status: text('status').notNull().default('SUCCESS'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const usersRelations = relations(users, ({ many }) => ({
+  workspaces: many(workspaces),
+  memberships: many(workspaceMembers),
+  datasets: many(datasets),
+}));
+
+export const workspacesRelations = relations(workspaces, ({ one, many }) => ({
+  owner: one(users, {
+    fields: [workspaces.ownerUid],
+    references: [users.uid],
+  }),
+  members: many(workspaceMembers),
+  datasets: many(datasets),
+  jobs: many(jobs),
+  invitations: many(invitations),
+}));

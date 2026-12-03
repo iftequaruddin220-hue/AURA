@@ -5,27 +5,42 @@ export class ApiError extends Error {
   }
 }
 
-/** Fetch a same-origin JSON endpoint with a timeout and a consistent error shape. */
-export async function postJson<T>(
+export interface ApiRequestOptions {
+  timeoutMs?: number;
+  token?: string | null;
+  headers?: Record<string, string>;
+}
+
+async function requestJson<T>(
+  method: 'GET' | 'POST' | 'DELETE',
   path: string,
-  body: unknown,
-  timeoutMs = 60_000
+  body?: unknown,
+  options: ApiRequestOptions = {}
 ): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 60_000;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
 
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+    ...(options.headers || {}),
+  };
+
   try {
     const response = await fetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
     const payload = await response.json().catch(() => null);
     if (!response.ok) {
-      const message = typeof payload?.error === 'string'
-        ? payload.error.slice(0, 300)
-        : 'The service could not complete this request.';
+      const message =
+        typeof payload?.error === 'string'
+          ? payload.error.slice(0, 300)
+          : 'The service could not complete this request.';
       throw new ApiError(message, response.status);
     }
     if (!payload || typeof payload !== 'object') {
@@ -41,4 +56,25 @@ export async function postJson<T>(
   } finally {
     window.clearTimeout(timeout);
   }
+}
+
+/** Fetch a same-origin JSON endpoint via GET with optional Bearer auth. */
+export async function getJson<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  return requestJson<T>('GET', path, undefined, options);
+}
+
+/** Post JSON to a same-origin endpoint with optional Bearer auth or legacy timeout number. */
+export async function postJson<T>(
+  path: string,
+  body: unknown,
+  timeoutOrOptions: number | ApiRequestOptions = 60_000
+): Promise<T> {
+  const options: ApiRequestOptions =
+    typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+  return requestJson<T>('POST', path, body, options);
+}
+
+/** Delete a resource on a same-origin JSON endpoint with optional Bearer auth. */
+export async function deleteJson<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  return requestJson<T>('DELETE', path, undefined, options);
 }

@@ -6,14 +6,17 @@ import {
   AlertTriangle,
   X,
   ChevronDown,
-  Layers,
   GitMerge,
   Check,
   Plus,
   Search,
   Shield,
+  LogIn,
+  LogOut,
+  User as UserIcon,
 } from 'lucide-react';
 import { DatasetState, UserRole } from '../types';
+import { useAuth } from '../contexts/AuthContext';
 
 interface HeaderProps {
   dataset?: DatasetState | null;
@@ -26,6 +29,7 @@ interface HeaderProps {
   onDeleteFile?: () => void;
   isAnalyzing: boolean;
   onOpenCommandPalette?: () => void;
+  onOpenAdmin?: () => void;
   currentRole?: UserRole;
   onRoleChange?: (role: UserRole) => void;
 }
@@ -40,19 +44,24 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenMergeModal,
   onDeleteFile,
   onOpenCommandPalette,
-  currentRole = 'Admin',
-  onRoleChange,
+  onOpenAdmin,
 }) => {
+  const { isAuthenticated, profile, signInWithGoogle, signOutUser, isLoading: authLoading } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [showFileDropdown, setShowFileDropdown] = useState(false);
+  const [showAccountDropdown, setShowAccountDropdown] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const accountDropdownRef = useRef<HTMLDivElement>(null);
 
-  // Close dropdown on outside click
+  // Close dropdowns on outside click
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setShowFileDropdown(false);
+      }
+      if (accountDropdownRef.current && !accountDropdownRef.current.contains(event.target as Node)) {
+        setShowAccountDropdown(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -267,6 +276,72 @@ export const Header: React.FC<HeaderProps> = ({
             <Trash2 className="w-3.5 h-3.5 text-rose-600" />
             <span className="hidden md:inline">Delete File</span>
           </button>
+        )}
+
+        {/* Authenticated User / Sign In */}
+        {!authLoading && (
+          <div className="relative" ref={accountDropdownRef}>
+            {isAuthenticated && profile ? (
+              <>
+                <button
+                  onClick={() => setShowAccountDropdown((prev) => !prev)}
+                  className="flex items-center space-x-2 px-3 py-1.5 bg-white border border-[#1a1a1a] hover:bg-[#f4f2ee] text-xs font-mono-space transition-colors cursor-pointer"
+                  title="Workspace account and role"
+                >
+                  <UserIcon className="w-3.5 h-3.5 text-[#248a3d]" />
+                  <span className="hidden lg:inline font-bold text-[#1a1a1a] max-w-[120px] truncate">
+                    {profile.displayName || profile.email}
+                  </span>
+                  <span className="text-[10px] px-1.5 py-0.2 bg-[#248a3d]/10 text-[#248a3d] border border-[#248a3d]/40 font-bold">
+                    {profile.role}
+                  </span>
+                  <ChevronDown className="w-3 h-3 text-[#1a1a1a]/60" />
+                </button>
+                {showAccountDropdown && (
+                  <div className="absolute right-0 mt-1 w-64 bg-white border-2 border-[#1a1a1a] shadow-xl z-50 p-3 space-y-2 text-xs font-mono-space">
+                    <div className="pb-2 border-b border-[#e2e1de]">
+                      <div className="font-bold text-[#1a1a1a] truncate">{profile.displayName}</div>
+                      <div className="text-[11px] text-[#1a1a1a]/60 truncate">{profile.email}</div>
+                      <div className="text-[10px] text-[#248a3d] font-bold mt-1">
+                        Verified Role: {profile.role}
+                      </div>
+                    </div>
+                    {onOpenAdmin && (
+                      <button
+                        onClick={() => {
+                          setShowAccountDropdown(false);
+                          onOpenAdmin();
+                        }}
+                        className="w-full text-left px-2 py-1.5 hover:bg-[#f8f7f4] flex items-center space-x-2 cursor-pointer"
+                      >
+                        <Shield className="w-3.5 h-3.5 text-[#1a1a1a]" />
+                        <span>Workspaces &amp; Access Control</span>
+                      </button>
+                    )}
+                    <button
+                      onClick={() => {
+                        setShowAccountDropdown(false);
+                        void signOutUser();
+                      }}
+                      className="w-full text-left px-2 py-1.5 hover:bg-rose-50 text-rose-700 flex items-center space-x-2 cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <button
+                onClick={() => void signInWithGoogle()}
+                className="btn-outline flex items-center space-x-1.5 !px-3"
+                title="Sign in with Google for PostgreSQL workspace persistence"
+              >
+                <LogIn className="w-3.5 h-3.5 text-[#248a3d]" />
+                <span className="hidden sm:inline">Sign In</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 

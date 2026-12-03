@@ -1,30 +1,55 @@
 # AURA Analytics
 
-AURA is a browser-based analytics workspace with a Node.js API for optional Gemini-powered narrative analysis. Data profiling, quality checks, metrics, and transformations run in the browser. The AI API receives summarized context rather than the uploaded rows.
+AURA is an autonomous data analytics workspace with a deterministic calculation engine, PostgreSQL multi-tenant persistence, Firebase Authentication, and optional OpenAI (ChatGPT)-powered narrative synthesis. Data profiling, quality audits, star-schema modeling, semantic metrics, forecasting, and root-cause analysis execute deterministically; the AI layer receives redacted analytical summaries rather than raw dataset rows.
 
-## Run locally
+## Architecture
 
-Prerequisites: Node.js 20.19+ or 22.12+ and pnpm.
+- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS, Recharts.
+- **Modular Backend (`server.ts` + `server/`)**:
+  - `server/middleware/auth.ts`: Firebase ID token verification and server-enforced workspace RBAC (`Viewer < Analyst < Editor < Admin < Owner`).
+  - `server/middleware/rateLimit.ts`: Per-user / per-IP AI rate limiting.
+  - `server/services/dlpService.ts`: Server-side Data Loss Prevention (DLP) redaction for emails, phones, SSNs, credit cards, and credentials before any OpenAI call.
+  - `server/services/openaiService.ts`: OpenAI structured JSON client with configurable model fallback (`OPENAI_MODEL`, `OPENAI_FALLBACK_MODELS`).
+  - `server/services/invitationService.ts`: Cryptographically secure 256-bit single-use workspace invitation tokens stored only as SHA-256 hashes.
+  - `server/services/connectorProbeService.ts`: SSRF-protected connectivity probes for `REST_API` and `POSTGRESQL`, returning explicit `NOT_IMPLEMENTED` for unsupported adapters.
+  - `server/routes/healthRoutes.ts`: Consistent `/api/live`, `/api/health`, and `/api/ready` readiness reporting.
+  - `server/routes/aiRoutes.ts`: `/api/analyze`, `/api/ask`, `/api/dax-sql` with Zod validation and SQL dialect / DAX column verification.
+  - `server/routes/workspaceRoutes.ts`: Authenticated, tenant-isolated `/api/v1/*` endpoints backed by Drizzle ORM + PostgreSQL (`src/db/schema.ts`).
+
+## Persistence Authority
+
+- **Signed-in mode (Firebase Auth + PostgreSQL)**: Datasets, workspaces, invitations, analytical jobs, connectors, historical drift baselines, and server audit logs are stored in PostgreSQL with tenant isolation verified on every request.
+- **Signed-out mode (Browser-local)**: Datasets remain strictly in the browser's IndexedDB (with a small localStorage fallback). No unauthenticated server sync occurs.
+
+## Run Locally
+
+Prerequisites: Node.js 20.19+ or 22.12+.
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm dev
+npm install
+npm run dev
 ```
 
-Open `http://localhost:3000`. Copy `.env.example` to `.env` and set `GEMINI_API_KEY` to enable AI summaries, Ask Data, and DAX/SQL drafts. The app runs without a key; deterministic analytics remain available and AI-only features report that they are unavailable.
+Open `http://localhost:3000`. Configure environment variables in `.env` (see `.env.example`):
 
-## Production build
+- `OPENAI_API_KEY`: Enables OpenAI executive narratives, Ask Data, and DAX/SQL draft synthesis (optional; deterministic analytics work without it).
+- `OPENAI_MODEL`: Primary OpenAI model (default: `gpt-4o-mini`).
+- `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`: PostgreSQL connection settings for Cloud SQL / Postgres persistence.
+
+Keep all API keys and database credentials server-side only; never expose them in `VITE_*` variables or client bundles.
+
+## Build, Lint & Test
 
 ```sh
-pnpm lint
-pnpm build
-pnpm start
+npm run lint
+npm test
+npm run build
+npm start
 ```
 
-Set `NODE_ENV=production` and configure `PORT`, `HOST`, and `GEMINI_API_KEY` in the runtime environment. The server serves the compiled client and the API from one origin. Keep the Gemini key on the server; never put it in a `VITE_*` variable or browser code.
+## Operational Notes
 
-## Current deployment limits
-
-This build is suitable for local evaluation and a single-browser workspace. It is **not ready for a public, multi-user production deployment**: there is no server-side authentication or tenant authorization, shared durable database/object storage, distributed job queue, or cross-instance rate limiter. Datasets remain in the browser's IndexedDB (with a small localStorage fallback), and analytics execute on the client. The API readiness response exposes these blockers. Add and validate those services before exposing the app to multiple users or sensitive data.
-
-The upload parser has a 50 MB file limit and loads files into browser memory. For larger or concurrent ingestion workloads, use a secured server-side streaming pipeline and durable job storage.
+- `/api/ready` reports HTTP `200` only when PostgreSQL, Firebase Auth, and OpenAI are configured, and returns HTTP `503` with explicit `productionBlockers` otherwise.
+- Uploaded files are capped at 50 MB in the client parser.
+- Connector adapters for `MYSQL`, `GOOGLE_SHEETS`, `SNOWFLAKE`, and `BIGQUERY` are marked `NOT_IMPLEMENTED` until real drivers/OAuth integrations are added.
+- Automated background cron workers are not bundled in the single-process Express runtime; jobs execute synchronously against PostgreSQL when triggered.

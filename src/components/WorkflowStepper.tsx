@@ -30,6 +30,7 @@ export const WorkflowStepper: React.FC<WorkflowStepperProps> = ({
     { id: 'my-analysis', label: 'My Saved Insights', num: '15' },
     { id: 'connectors', label: 'Data Sources', num: '16' },
     { id: 'governance', label: 'Verification & QA', num: '17' },
+    { id: 'administration', label: 'Admin & Access', num: '18' },
   ];
 
   return (

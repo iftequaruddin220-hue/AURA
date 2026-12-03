@@ -1,7 +1,14 @@
+import { DatasetState } from '../types';
+import { deleteJson, getJson, postJson } from './apiClient';
+
 /**
  * AURA Persistence & Storage Engine
- * Provides persistent local storage via IndexedDB with fallback to LocalStorage.
- * Guarantees that datasets, models, cleaning history, and dashboards persist across page reloads.
+ *
+ * Single persistence authority policy:
+ * - Signed-out / browser-local mode: IndexedDB (with small localStorage fallback) is the sole store.
+ *   No background unauthenticated network sync or silent recovery occurs.
+ * - Authenticated workspace mode: PostgreSQL via verified `/api/v1/datasets` endpoints is the
+ *   authoritative store, using explicit acknowledged requests with Firebase Bearer tokens.
  */
 
 const DB_NAME = 'aura_enterprise_bi_db';
@@ -53,20 +60,8 @@ function openDatabase(): Promise<IDBDatabase | null> {
   return databasePromise;
 }
 
+/** Persists browser-local state only (IndexedDB with small localStorage fallback). */
 export async function persistItem<T>(key: string, value: T): Promise<boolean> {
-  // Sync datasets to server repository in background when available
-  if (key === 'datasets_v1' && Array.isArray(value) && typeof window !== 'undefined' && typeof fetch !== 'undefined') {
-    value.forEach((ds: any) => {
-      if (ds && ds.filename) {
-        fetch('/api/v1/datasets', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(ds),
-        }).catch(() => undefined);
-      }
-    });
-  }
-
   try {
     const db = await openDatabase();
     if (db) {
@@ -83,7 +78,6 @@ export async function persistItem<T>(key: string, value: T): Promise<boolean> {
     console.warn(`IndexedDB save error for ${key}:`, err);
   }
 
-  // Fallback to localStorage if small enough
   try {
     const serialized = JSON.stringify(value);
     if (serialized.length < 4 * 1024 * 1024) {
@@ -96,6 +90,7 @@ export async function persistItem<T>(key: string, value: T): Promise<boolean> {
   return false;
 }
 
+/** Retrieves browser-local state only (IndexedDB with localStorage fallback). */
 export async function retrieveItem<T>(key: string): Promise<T | null> {
   try {
     const db = await openDatabase();
@@ -121,42 +116,13 @@ export async function retrieveItem<T>(key: string): Promise<T | null> {
     console.warn(`IndexedDB read error for ${key}:`, err);
   }
 
-  // Fallback to localStorage
   try {
     const raw = localStorage.getItem(`aura_${key}`);
     if (raw) {
       return JSON.parse(raw) as T;
     }
   } catch {
-    // Ignore error
-  }
-
-  // Server recovery fallback for datasets_v1
-  if (key === 'datasets_v1' && typeof window !== 'undefined' && typeof fetch !== 'undefined') {
-    try {
-      const resp = await fetch('/api/v1/datasets');
-      if (resp.ok) {
-        const body = await resp.json();
-        if (Array.isArray(body?.datasets) && body.datasets.length > 0) {
-          const loaded: any[] = [];
-          for (const summary of body.datasets) {
-            const single = await fetch(`/api/v1/datasets/${encodeURIComponent(summary.id)}`).then((r) => r.json()).catch(() => null);
-            if (single) loaded.push(single);
-          }
-          if (loaded.length > 0) return loaded as T;
-        }
-      }
-    } catch {
-      // Ignore server recovery error
-    }
-  }
-  try {
-    const raw = localStorage.getItem(`aura_${key}`);
-    if (raw) {
-      return JSON.parse(raw) as T;
-    }
-  } catch {
-    // Ignore error
+    // Ignore malformed localStorage entries
   }
 
   return null;
@@ -185,5 +151,75 @@ export async function clearAllPersistedData(): Promise<void> {
     keysToRemove.forEach((k) => localStorage.removeItem(k));
   } catch {
     // Ignore
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit Authenticated Server Persistence (PostgreSQL Authoritative)
+// ---------------------------------------------------------------------------
+
+export interface ServerSaveResult {
+  ok: boolean;
+  id?: string;
+  workspaceId?: string;
+  error?: string;
+}
+
+export async function saveDatasetToServer(
+  dataset: DatasetState,
+  token: string,
+  workspaceId?: string | null
+): Promise<ServerSaveResult> {
+  try {
+    const response = await postJson<{ id: string; workspaceId: string; status: string }>(
+      '/api/v1/datasets',
+      { ...dataset, workspaceId: workspaceId || undefined },
+      { token }
+    );
+    return { ok: true, id: response.id, workspaceId: response.workspaceId };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Failed to save dataset to workspace database.',
+    };
+  }
+}
+
+export async function loadDatasetsFromServer(
+  token: string,
+  workspaceId?: string | null
+): Promise<{ ok: boolean; datasets: DatasetState[]; error?: string }> {
+  try {
+    const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+    const listing = await getJson<{ datasets: { id: string }[] }>(`/api/v1/datasets${query}`, { token });
+    const loaded: DatasetState[] = [];
+    for (const summary of listing.datasets || []) {
+      const item = await getJson<DatasetState>(`/api/v1/datasets/${encodeURIComponent(summary.id)}`, { token });
+      if (item && typeof item.filename === 'string') {
+        loaded.push({ ...item, id: summary.id });
+      }
+    }
+    return { ok: true, datasets: loaded };
+  } catch (error) {
+    return {
+      ok: false,
+      datasets: [],
+      error: error instanceof Error ? error.message : 'Failed to load datasets from workspace database.',
+    };
+  }
+}
+
+export async function deleteDatasetFromServer(
+  datasetId: string,
+  token: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await deleteJson<{ success: boolean }>(`/api/v1/datasets/${encodeURIComponent(datasetId)}`, { token });
+    return { ok: true };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Failed to delete dataset from workspace database.',
+    };
   }
 }

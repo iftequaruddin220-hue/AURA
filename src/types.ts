@@ -319,6 +319,16 @@ export interface ForecastModelMetadata {
 // Phase 9 & 10 & 11: Data Connectors, Scheduled Refresh & Data Drift
 export type ConnectorType = 'POSTGRESQL' | 'MYSQL' | 'GOOGLE_SHEETS' | 'REST_API' | 'SNOWFLAKE' | 'BIGQUERY';
 
+export type ConnectorStatus =
+  | 'NOT_IMPLEMENTED'
+  | 'CONFIGURED_UNVERIFIED'
+  | 'CONNECTED_VERIFIED'
+  | 'FAILED'
+  | 'TESTING'
+  | 'CONFIGURATION_REQUIRED'
+  | 'DISCONNECTED'
+  | 'CONNECTED';
+
 export interface DataConnectorConfig {
   id: string;
   name: string;
@@ -326,16 +336,37 @@ export interface DataConnectorConfig {
   host?: string;
   port?: number;
   database?: string;
+  endpointUrl?: string;
   username?: string;
-  status: 'CONNECTED' | 'DISCONNECTED' | 'CONFIGURATION_REQUIRED' | 'TESTING';
+  status: ConnectorStatus;
   lastRefreshedAt?: string;
+  lastTestedAt?: string;
+  lastError?: string | null;
   refreshCadence: 'MANUAL' | 'HOURLY' | 'DAILY' | 'WEEKLY';
   selectedTables: string[];
+}
+
+export interface HistoricalBaselineSnapshot {
+  id: string;
+  datasetName: string;
+  capturedAt: string;
+  rowCount: number;
+  duplicateRowCount: number;
+  duplicateIdsCount: number;
+  columnStats: {
+    name: string;
+    inferredType: string;
+    nullPercentage: number;
+    uniqueCount: number;
+  }[];
+  source: 'POSTGRESQL' | 'BROWSER_LOCAL';
 }
 
 export interface DataDriftReport {
   timestamp: string;
   hasDrift: boolean;
+  baselineCapturedAt: string | null;
+  baselineSource: 'POSTGRESQL' | 'BROWSER_LOCAL' | 'NONE';
   schemaDriftCount: number;
   typeDriftCount: number;
   nullRateDriftCount: number;

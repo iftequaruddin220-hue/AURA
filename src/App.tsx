@@ -20,9 +20,16 @@ import { evaluateDataContracts } from './lib/dataContracts';
 import { scanPii } from './lib/piiDetector';
 import { runAnalyticalTestSuite } from './lib/analyticalTestSuite';
 import { parseUploadedFile, unionDatasets, joinDatasets } from './lib/fileParser';
-import { persistItem, retrieveItem } from './lib/storageEngine';
+import {
+  persistItem,
+  retrieveItem,
+  saveDatasetToServer,
+  loadDatasetsFromServer,
+  deleteDatasetFromServer,
+} from './lib/storageEngine';
 import { postJson } from './lib/apiClient';
 import { createIndianAirlinesShowcaseRows } from './lib/infographicEngine';
+import { useAuth } from './contexts/AuthContext';
 
 import { Header } from './components/Header';
 import { WorkflowStepper } from './components/WorkflowStepper';
@@ -75,6 +82,13 @@ function isRestorableDataset(value: unknown): value is DatasetState {
 }
 
 export default function App() {
+  const {
+    isAuthenticated,
+    isLoading: authLoading,
+    profile,
+    activeWorkspaceId,
+    getIdToken,
+  } = useAuth();
   const [datasets, setDatasets] = useState<DatasetState[]>([]);
   const [isRestoring, setIsRestoring] = useState(true);
   const [persistenceNotice, setPersistenceNotice] = useState<string | null>(null);
@@ -85,23 +99,53 @@ export default function App() {
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
-  const [currentRole, setCurrentRole] = useState<UserRole>('Admin');
+  const [currentRole, setCurrentRole] = useState<UserRole>('Viewer');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const dropFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (profile?.role) {
+      setCurrentRole(profile.role);
+    } else if (!isAuthenticated) {
+      setCurrentRole('Viewer');
+    }
+  }, [profile?.role, isAuthenticated]);
 
   // Active dataset derived from multi-dataset workspace
   const dataset = useMemo(() => {
     return datasets.find((d) => d.filename === activeDatasetId) || datasets[0] || null;
   }, [datasets, activeDatasetId]);
 
+  // Single persistence authority: PostgreSQL when authenticated, IndexedDB when signed out.
   useEffect(() => {
+    if (authLoading) return;
     let cancelled = false;
-    void Promise.all([
-      retrieveItem<DatasetState[]>('datasets_v1'),
-      retrieveItem<string>('active_dataset_v1'),
-    ]).then(([savedDatasets, savedActiveId]) => {
+    setIsRestoring(true);
+
+    const restore = async () => {
+      if (isAuthenticated) {
+        const token = await getIdToken();
+        if (token) {
+          const result = await loadDatasetsFromServer(token, activeWorkspaceId);
+          if (cancelled) return;
+          if (result.ok) {
+            const validDatasets = result.datasets.filter(isRestorableDataset);
+            setDatasets(validDatasets);
+            setActiveDatasetId(validDatasets[0]?.filename || null);
+            setPersistenceNotice(null);
+            return;
+          }
+          setPersistenceNotice(result.error || 'Could not load datasets from workspace database.');
+          return;
+        }
+      }
+
+      const [savedDatasets, savedActiveId] = await Promise.all([
+        retrieveItem<DatasetState[]>('datasets_v1'),
+        retrieveItem<string>('active_dataset_v1'),
+      ]);
       if (cancelled || !Array.isArray(savedDatasets)) return;
       const validDatasets = savedDatasets.filter(isRestorableDataset);
       setDatasets(validDatasets);
@@ -110,32 +154,42 @@ export default function App() {
       if (validDatasets.length !== savedDatasets.length) {
         setPersistenceNotice('Some saved workspace records were invalid and have been skipped.');
       }
-    }).catch((error) => {
-      console.warn('Could not restore the local workspace:', error);
-      if (!cancelled) setPersistenceNotice('Saved workspace could not be restored from this browser.');
-    }).finally(() => {
-      if (!cancelled) setIsRestoring(false);
-    });
-    return () => { cancelled = true; };
-  }, []);
+    };
 
+    void restore()
+      .catch((error) => {
+        console.warn('Could not restore workspace:', error);
+        if (!cancelled) setPersistenceNotice('Saved workspace could not be restored.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsRestoring(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, isAuthenticated, activeWorkspaceId, getIdToken]);
+
+  // Browser-local auto-persistence applies ONLY when signed out.
   useEffect(() => {
-    if (isRestoring) return;
+    if (isRestoring || authLoading || isAuthenticated) return;
     const timeout = window.setTimeout(() => {
       void Promise.all([
         persistItem('datasets_v1', datasets),
         persistItem('active_dataset_v1', activeDatasetId || ''),
       ]).then(([savedDatasets]) => {
-        setPersistenceNotice(savedDatasets
-          ? null
-          : 'This workspace is available for this session but could not be saved by browser storage.');
+        setPersistenceNotice(
+          savedDatasets
+            ? null
+            : 'This workspace is available for this session but could not be saved by browser storage.'
+        );
       }).catch((error) => {
         console.warn('Could not save the local workspace:', error);
         setPersistenceNotice('This workspace is available for this session but could not be saved by browser storage.');
       });
     }, 300);
     return () => window.clearTimeout(timeout);
-  }, [datasets, activeDatasetId, isRestoring]);
+  }, [datasets, activeDatasetId, isRestoring, authLoading, isAuthenticated]);
 
   // Autonomous ingestion pipeline
   const processRawData = useCallback(
@@ -286,6 +340,24 @@ export default function App() {
         });
         setActiveDatasetId(filename);
 
+        // Explicit acknowledged persistence to PostgreSQL when authenticated
+        if (isAuthenticated) {
+          const token = await getIdToken();
+          if (token) {
+            const saveRes = await saveDatasetToServer(newState, token, activeWorkspaceId);
+            if (saveRes.ok && saveRes.id) {
+              setDatasets((prev) =>
+                prev.map((d) => (d.filename === filename ? { ...d, id: saveRes.id } : d))
+              );
+              setPersistenceNotice(null);
+            } else {
+              setPersistenceNotice(
+                saveRes.error || 'Dataset processed locally, but saving to workspace database failed.'
+              );
+            }
+          }
+        }
+
         // Background AI synthesis for executive briefing
         setIsAnalyzingAi(true);
         try {
@@ -334,7 +406,7 @@ export default function App() {
         setIsProcessing(false);
       }
     },
-    []
+    [isAuthenticated, activeWorkspaceId, getIdToken]
   );
 
   // Handler for drag and drop file upload
@@ -392,7 +464,19 @@ export default function App() {
   };
 
   // Delete a specific dataset
-  const handleDeleteDataset = (filenameToDelete: string) => {
+  const handleDeleteDataset = async (filenameToDelete: string) => {
+    const target = datasets.find((d) => d.filename === filenameToDelete);
+    if (isAuthenticated && target?.id) {
+      const token = await getIdToken();
+      if (token) {
+        const res = await deleteDatasetFromServer(target.id, token);
+        if (!res.ok) {
+          setErrorMessage(res.error || 'Could not delete dataset from workspace database.');
+          return;
+        }
+      }
+    }
+
     setDatasets((prev) => {
       const remaining = prev.filter((d) => d.filename !== filenameToDelete);
       if (activeDatasetId === filenameToDelete) {
@@ -582,6 +666,7 @@ export default function App() {
         onDeleteFile={handleDeleteFile}
         isAnalyzing={isAnalyzingAi}
         onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+        onOpenAdmin={() => setActiveTab('administration')}
         currentRole={currentRole}
       />
 
@@ -941,8 +1026,10 @@ export default function App() {
           <span className="w-1.5 h-1.5 rounded-full bg-[#248a3d]" />
           <span>AURA &mdash; Deterministic metrics with optional AI narratives</span>
         </div>
-        <div className="meta text-[#1a1a1a]/40">
-          Browser-local workspace / Authentication, server database, and compliance controls not configured
+        <div className="meta text-[#1a1a1a]/50">
+          {isAuthenticated && profile
+            ? `Workspace Persistence Active · Signed in as ${profile.email} (${profile.role})`
+            : 'Browser-local workspace · Sign in with Google for tenant-isolated persistence'}
         </div>
       </footer>
     </div>
