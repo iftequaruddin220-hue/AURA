@@ -50,11 +50,19 @@ export async function requireAuth(
     return;
   }
 
+  if (!adminAuth) {
+    res.status(401).json({
+      error: 'Authentication verification is not configured on this server. Set FIREBASE_PROJECT_ID.',
+    });
+    return;
+  }
+
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     const email = decoded.email || `${decoded.uid}@authenticated.local`;
     const displayName = typeof decoded.name === 'string' ? decoded.name : '';
-    const userRecord = await getOrCreateUser(decoded.uid, email, displayName);
+    const emailVerified = decoded.email_verified === true;
+    const userRecord = await getOrCreateUser(decoded.uid, email, displayName, emailVerified);
     req.authUser = userRecord;
     next();
   } catch (error) {

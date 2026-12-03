@@ -12,7 +12,9 @@
     "start": "node dist/server.cjs",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit",
-    "test": "tsx test/edgeCases.test.ts && tsx test/apiSecurity.test.ts"
+    "db:generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
+    "db:migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts",
+    "test": "tsx test/edgeCases.test.ts && tsx test/dashboardEngine.test.ts && tsx test/apiSecurity.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

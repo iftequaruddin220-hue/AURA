@@ -73,6 +73,16 @@ async function runTests() {
       '/api/ready HTTP status code matches productionReady state',
       `status=${readyRes.status}, productionReady=${readyBody.productionReady}`
     );
+    assert(
+      typeof readyBody.databaseReachable === 'boolean' && typeof readyBody.coreReady === 'boolean',
+      '/api/ready reports live databaseReachable and coreReady booleans',
+      `databaseReachable=${readyBody.databaseReachable}, coreReady=${readyBody.coreReady}`
+    );
+    assert(
+      healthBody.databaseReachable === readyBody.databaseReachable &&
+        healthBody.coreReady === readyBody.coreReady,
+      '/api/health and /api/ready agree on databaseReachable and coreReady'
+    );
 
     // -----------------------------------------------------------------------
     // SUITE 2: Authentication Enforcement & Anti-Header-Spoofing
@@ -84,6 +94,9 @@ async function runTests() {
       { method: 'POST', path: '/api/v1/workspaces', body: { name: 'Spoofed WS' } },
       { method: 'GET', path: '/api/v1/datasets' },
       { method: 'POST', path: '/api/v1/datasets', body: { filename: 'spoof.csv' } },
+      { method: 'POST', path: '/api/v1/datasets/ds-test/chunks', body: { chunkIndex: 0, totalChunks: 1, rows: [] } },
+      { method: 'GET', path: '/api/v1/dashboards' },
+      { method: 'POST', path: '/api/v1/dashboards', body: { id: 'd1', name: 'Test', datasetFilename: 'a.csv', definition: {} } },
       { method: 'GET', path: '/api/v1/jobs' },
       { method: 'POST', path: '/api/v1/jobs', body: { jobType: 'DATASET_AUDIT' } },
       { method: 'GET', path: '/api/v1/invitations' },
@@ -91,6 +104,9 @@ async function runTests() {
       { method: 'GET', path: '/api/v1/connectors' },
       { method: 'GET', path: '/api/v1/baselines' },
       { method: 'GET', path: '/api/v1/audit-logs' },
+      { method: 'POST', path: '/api/analyze', body: { datasetSummary: { filename: 'a.csv' } } },
+      { method: 'POST', path: '/api/ask', body: { question: 'Total revenue?', context: {} } },
+      { method: 'POST', path: '/api/dax-sql', body: { intent: 'Sum revenue', schemaContext: {} } },
     ];
 
     for (const ep of protectedEndpoints) {
@@ -236,7 +252,11 @@ async function runTests() {
       type: 'REST_API',
       endpointUrl: 'http://example.com/api',
     });
-    assert(insecureHttpProbe.status === 'FAILED', 'REST_API probe rejects plain HTTP URLs');
+    assert(
+      insecureHttpProbe.status === 'FAILED' && insecureHttpProbe.message.includes('https://'),
+      'REST_API probe rejects plain HTTP URLs with explicit HTTPS-only error',
+      `status=${insecureHttpProbe.status}, message=${insecureHttpProbe.message}`
+    );
 
     // -----------------------------------------------------------------------
     // SUITE 8: Dialect-Aware SQL & DAX Validation

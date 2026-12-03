@@ -11,6 +11,7 @@ import {
   Activity,
 } from 'lucide-react';
 import { DatasetState } from '../types';
+import { sanitizeForCsvExport } from '../lib/numberParser';
 
 interface ExportModalProps {
   isOpen: boolean;
@@ -20,6 +21,9 @@ interface ExportModalProps {
 
 export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, dataset }) => {
   if (!isOpen) return null;
+
+  const escapeCsvCell = (value: unknown) =>
+    `"${sanitizeForCsvExport(value).replace(/"/g, '""')}"`;
 
   const downloadFile = (content: string, filename: string, mimeType: string) => {
     const blob = new Blob([content], { type: mimeType });
@@ -33,24 +37,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, datas
     URL.revokeObjectURL(url);
   };
 
-  // 1. Export Cleaned CSV
+  // 1. Export Cleaned CSV (sanitized against spreadsheet formula injection)
   const handleExportCleanedCsv = () => {
     if (dataset.cleanedRows.length === 0) return;
     const cols = Object.keys(dataset.cleanedRows[0]);
-    const header = cols.join(',');
+    const header = cols.map((c) => escapeCsvCell(c)).join(',');
     const lines = dataset.cleanedRows.map((row) =>
-      cols.map((c) => `"${String(row[c] ?? '').replace(/"/g, '""')}"`).join(',')
+      cols.map((c) => escapeCsvCell(row[c] ?? '')).join(',')
     );
     const csvContent = [header, ...lines].join('\n');
     downloadFile(csvContent, `Cleaned_${dataset.filename.replace(/\.[^/.]+$/, '')}.csv`, 'text/csv;charset=utf-8;');
   };
 
-  // 2. Export Transformation Log CSV
+  // 2. Export Transformation Log CSV (sanitized against spreadsheet formula injection)
   const handleExportAuditLog = () => {
     const header = 'Timestamp,Column,Transformation,RowsAffected,Reason,Risk,Status';
-    const lines = dataset.transformationLog.map(
-      (log) =>
-        `"${log.timestamp}","${log.column}","${log.transformation}",${log.rowsAffected},"${log.reason}","${log.risk}","Applied"`
+    const lines = dataset.transformationLog.map((log) =>
+      [
+        escapeCsvCell(log.timestamp),
+        escapeCsvCell(log.column),
+        escapeCsvCell(log.transformation),
+        log.rowsAffected,
+        escapeCsvCell(log.reason),
+        escapeCsvCell(log.risk),
+        '"Applied"',
+      ].join(',')
     );
     const csvContent = [header, ...lines].join('\n');
     downloadFile(csvContent, `Audit_Trail_Log_${dataset.filename.replace(/\.[^/.]+$/, '')}.csv`, 'text/csv;charset=utf-8;');

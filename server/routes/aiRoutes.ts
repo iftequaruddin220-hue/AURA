@@ -1,10 +1,16 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { requireAuth, requireWorkspaceRole } from '../middleware/auth.ts';
 import { limitAiTraffic } from '../middleware/rateLimit.ts';
 import { inspectAndRedactAiPayload } from '../services/dlpService.ts';
 import { generateStructuredJson, getOpenAiClient } from '../services/openaiService.ts';
 
 export const aiRouter = Router();
+
+// All AI endpoints require verified Firebase authentication and authorized workspace access.
+aiRouter.use(requireAuth);
+aiRouter.use(requireWorkspaceRole('Viewer'));
+aiRouter.use(limitAiTraffic);
 
 function asObject(value: unknown): Record<string, any> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)

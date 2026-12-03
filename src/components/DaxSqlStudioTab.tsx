@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { DatasetState } from '../types';
 import { postJson } from '../lib/apiClient';
+import { useAuth } from '../contexts/AuthContext';
 
 interface DaxSqlStudioTabProps {
   dataset: DatasetState;
@@ -45,6 +46,7 @@ function monthBucketExpression(dialect: SqlDialect, col: string): string {
 }
 
 export const DaxSqlStudioTab: React.FC<DaxSqlStudioTabProps> = ({ dataset }) => {
+  const { isAuthenticated, activeWorkspaceId, getIdToken } = useAuth();
   const [sqlDialect, setSqlDialect] = useState<SqlDialect>('postgresql');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [customPrompt, setCustomPrompt] = useState('');
@@ -230,22 +232,36 @@ FROM ${sqlTableName};`,
     e.preventDefault();
     if (!customPrompt.trim()) return;
 
+    if (!isAuthenticated) {
+      setGenerationError('Sign in to an authenticated workspace to generate custom AI DAX/SQL drafts. Model-aware templates below remain available locally.');
+      return;
+    }
+
     setIsGenerating(true);
     setGenerationError(null);
     try {
+      const token = await getIdToken();
+      if (!token) {
+        throw new Error('Authentication session expired. Please sign in again.');
+      }
       const data = await postJson<{
         dax: string;
         sql: string;
         explanation: string;
         sqlDialect?: string;
         validationWarnings?: string[];
-      }>('/api/dax-sql', {
-        metricName: customPrompt,
-        description: customPrompt,
-        tableName: factTableName,
-        sqlDialect,
-        columns: colNames,
-      });
+      }>(
+        '/api/dax-sql',
+        {
+          workspaceId: activeWorkspaceId || undefined,
+          metricName: customPrompt,
+          description: customPrompt,
+          tableName: factTableName,
+          sqlDialect,
+          columns: colNames,
+        },
+        { token }
+      );
       setCustomResult(data);
     } catch (err) {
       setGenerationError(err instanceof Error ? err.message : 'Code generation is unavailable.');

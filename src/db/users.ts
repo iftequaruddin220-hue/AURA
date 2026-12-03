@@ -2,8 +2,6 @@ import { and, eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import { users, workspaces, workspaceMembers } from './schema.ts';
 
-const INITIAL_OWNER_EMAIL = 'iftequaruddin220@gmail.com';
-
 export interface AuthenticatedUserRecord {
   id: number;
   uid: string;
@@ -13,13 +11,19 @@ export interface AuthenticatedUserRecord {
   defaultWorkspaceId: string;
 }
 
+/**
+ * Resolves an authenticated Firebase user in PostgreSQL and provisions their personal workspace.
+ * Initial Owner elevation is strictly environment-driven (BOOTSTRAP_OWNER_EMAIL), requires a
+ * verified email claim (decoded.email_verified === true), and only triggers if no Owner exists yet.
+ */
 export async function getOrCreateUser(
   uid: string,
   email: string,
-  displayName = ''
+  displayName = '',
+  emailVerified = false
 ): Promise<AuthenticatedUserRecord> {
   const normalizedEmail = email.trim().toLowerCase();
-  const initialRole = normalizedEmail === INITIAL_OWNER_EMAIL ? 'Owner' : 'Analyst';
+  const bootstrapOwnerEmail = (process.env.BOOTSTRAP_OWNER_EMAIL || '').trim().toLowerCase();
 
   try {
     const existing = await db
@@ -30,6 +34,19 @@ export async function getOrCreateUser(
 
     let userRow = existing[0];
     if (!userRow) {
+      let initialRole: 'Owner' | 'Analyst' = 'Analyst';
+
+      if (bootstrapOwnerEmail && emailVerified && normalizedEmail === bootstrapOwnerEmail) {
+        const existingOwners = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.role, 'Owner'))
+          .limit(1);
+        if (existingOwners.length === 0) {
+          initialRole = 'Owner';
+        }
+      }
+
       const inserted = await db
         .insert(users)
         .values({

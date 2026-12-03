@@ -13,6 +13,7 @@ import ReactMarkdown from 'react-markdown';
 import { DatasetState, EvidenceBlock } from '../types';
 import { executeDeterministicQuery } from '../lib/deterministicAnalytics';
 import { postJson } from '../lib/apiClient';
+import { useAuth } from '../contexts/AuthContext';
 
 interface Message {
   id: string;
@@ -31,11 +32,12 @@ interface AskDataTabProps {
 }
 
 export const AskDataTab: React.FC<AskDataTabProps> = ({ dataset }) => {
+  const { isAuthenticated, activeWorkspaceId, getIdToken } = useAuth();
   const [messages, setMessages] = useState<Message[]>([
     {
       id: 'msg-welcome',
       sender: 'aura',
-      text: `Hello, I am **AURA**. I can answer using the computed metrics and the evidence shown with each response. AI-generated explanations require a configured provider and should be reviewed against the data.\n\nActive dataset: **${dataset.filename}** (${dataset.cleanedRows.length.toLocaleString()} records, ${dataset.columnProfiles.length} columns).`,
+      text: `Hello, I am **AURA**. I can answer using the computed metrics and the evidence shown with each response. AI-generated explanations require a signed-in workspace session and configured provider, and should be reviewed against the data.\n\nActive dataset: **${dataset.filename}** (${dataset.cleanedRows.length.toLocaleString()} records, ${dataset.columnProfiles.length} columns).`,
       suggestedActions: [
         'Why did gross margin decline?',
         'Which segments or regions are underperforming?',
@@ -78,14 +80,38 @@ export const AskDataTab: React.FC<AskDataTabProps> = ({ dataset }) => {
         dataset.columnProfiles
       );
 
-      // 2. Request AI Reasoning over Calculated Facts
+      if (!isAuthenticated) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `aura-${Date.now()}`,
+            sender: 'aura',
+            text: deterministic?.evidence
+              ? `**Deterministic result:** ${deterministic.evidence.metricName} = ${deterministic.evidence.formattedValue}.\n\n*Sign in to an authenticated workspace to enable AI narrative synthesis over this evidence.*`
+              : 'Sign in to an authenticated workspace to query the AI reasoning service. Deterministic metric calculations remain available locally.',
+            evidence: deterministic?.evidence,
+            breakdown: deterministic?.breakdown,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          },
+        ]);
+        return;
+      }
+
+      const token = await getIdToken();
+      if (!token) {
+        throw new Error('Authentication session expired. Please sign in again to use AI reasoning.');
+      }
+
       const data = await postJson<{
         answer: string;
         aiStatus?: 'available' | 'unavailable';
         daxSnippet?: string | null;
         sqlSnippet?: string | null;
         suggestedActions?: string[];
-      }>('/api/ask', {
+      }>(
+        '/api/ask',
+        {
+          workspaceId: activeWorkspaceId || undefined,
           question: queryText,
           datasetProfile: {
             filename: dataset.filename,
@@ -99,7 +125,9 @@ export const AskDataTab: React.FC<AskDataTabProps> = ({ dataset }) => {
             category: p.semanticCategory,
           })),
           deterministicEvidence: deterministic.evidence,
-      });
+        },
+        { token }
+      );
 
       const auraMsg: Message = {
         id: `aura-${Date.now()}`,
@@ -123,8 +151,8 @@ export const AskDataTab: React.FC<AskDataTabProps> = ({ dataset }) => {
           id: `aura-${Date.now()}`,
           sender: 'aura',
           text: deterministic?.evidence
-            ? `**Deterministic result:** ${deterministic.evidence.metricName} = ${deterministic.evidence.formattedValue}.\n\nAI reasoning is unavailable for this request.`
-            : 'The analytics service could not process this question. Check the service connection and try again.',
+            ? `**Deterministic result:** ${deterministic.evidence.metricName} = ${deterministic.evidence.formattedValue}.\n\n${err?.message || 'AI reasoning is unavailable for this request.'}`
+            : err?.message || 'The analytics service could not process this question. Check your sign-in session and try again.',
           evidence: deterministic?.evidence,
           breakdown: deterministic?.breakdown,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),

@@ -19,9 +19,10 @@ interface VisualContainerProps {
   config: VisualConfig;
   rows: RawRow[];
   isDesignMode: boolean;
+  theme?: string;
   activeCrossFilter: CrossFilterState | null;
   onSelectDataPoint: (dimensionCol: string, value: string, sourceVisualId: string) => void;
-  onDrillThrough: (dimensionCol: string, value: string) => void;
+  onDrillThrough: (dimensionCol: string, value: string, metricCol?: string) => void;
   onOpenExplain: (config: VisualConfig) => void;
   onConfigureVisual: (config: VisualConfig) => void;
   onResizeWidth: (visualId: string, newWidth: 1 | 2 | 3 | 4) => void;
@@ -34,6 +35,7 @@ export const VisualContainer: React.FC<VisualContainerProps> = ({
   config,
   rows,
   isDesignMode,
+  theme = 'aura-light',
   activeCrossFilter,
   onSelectDataPoint,
   onDrillThrough,
@@ -44,7 +46,6 @@ export const VisualContainer: React.FC<VisualContainerProps> = ({
   onDuplicateVisual,
   onDeleteVisual,
 }) => {
-  // Width class mapping
   const widthClasses = {
     1: 'col-span-1',
     2: 'col-span-1 lg:col-span-2',
@@ -53,20 +54,31 @@ export const VisualContainer: React.FC<VisualContainerProps> = ({
   }[config.width || 2];
 
   const isCrossFilterSource = activeCrossFilter?.sourceVisualId === config.id;
+  const isDark = theme === 'executive-navy' || theme === 'midnight-modern';
+  const cardSurface = isDark
+    ? isCrossFilterSource
+      ? 'bg-[#0f172a] text-white border-2 border-sky-400 shadow-md'
+      : 'bg-[#1e293b] text-white border-[#334155] hover:border-slate-500 shadow-xs'
+    : theme === 'minimal-contrast'
+    ? isCrossFilterSource
+      ? 'bg-white text-black border-2 border-black shadow-md'
+      : 'bg-white text-black border border-black/40 hover:border-black'
+    : isCrossFilterSource
+    ? 'bg-white text-[#1a1a1a] border-2 border-[#1a1a1a] shadow-md ring-1 ring-[#1a1a1a]/10'
+    : 'bg-white text-[#1a1a1a] border-[#e2e1de] hover:border-[#1a1a1a]/50 shadow-xs';
+  const dividerClass = isDark ? 'border-slate-700' : 'border-[#e2e1de]';
+  const mutedText = isDark ? 'text-slate-400' : 'text-[#1a1a1a]/55';
+  const strongText = isDark ? 'text-white' : 'text-[#1a1a1a]';
 
   return (
     <div
-      className={`bg-white border transition-all p-4 sm:p-5 flex flex-col justify-between ${widthClasses} ${
-        isCrossFilterSource
-          ? 'border-2 border-[#1a1a1a] shadow-md ring-1 ring-[#1a1a1a]/10'
-          : 'border-[#e2e1de] hover:border-[#1a1a1a]/50 shadow-xs'
-      }`}
+      className={`border transition-all p-4 sm:p-5 flex flex-col justify-between ${widthClasses} ${cardSurface}`}
     >
       {/* Top Header of Card */}
-      <div className="flex items-start justify-between gap-2 mb-3 pb-2.5 border-b border-[#e2e1de]">
+      <div className={`flex items-start justify-between gap-2 mb-3 pb-2.5 border-b ${dividerClass}`}>
         <div>
           <div className="flex items-center space-x-2">
-            <h3 className="font-serif-cormorant text-lg sm:text-xl font-medium text-[#1a1a1a] tracking-tight leading-snug">
+            <h3 className={`font-serif-cormorant text-lg sm:text-xl font-medium tracking-tight leading-snug ${strongText}`}>
               {config.title}
             </h3>
             {isCrossFilterSource && (
@@ -76,7 +88,7 @@ export const VisualContainer: React.FC<VisualContainerProps> = ({
             )}
           </div>
           {config.subtitle && (
-            <p className="text-[11px] font-mono-space text-[#1a1a1a]/55 mt-0.5 line-clamp-1">
+            <p className={`text-[11px] font-mono-space mt-0.5 line-clamp-1 ${mutedText}`}>
               {config.subtitle}
             </p>
           )}
@@ -84,70 +96,62 @@ export const VisualContainer: React.FC<VisualContainerProps> = ({
 
         {/* Action Controls */}
         <div className="flex items-center space-x-1">
-          {/* Explain with AURA */}
           <button
             onClick={() => onOpenExplain(config)}
-            className="p-1 text-[#1a1a1a]/60 hover:text-[#248a3d] hover:bg-[#248a3d]/10 transition-colors cursor-pointer"
-            title="Explain with AURA (Deterministic AI Analysis)"
+            className="p-1 opacity-70 hover:opacity-100 hover:text-[#248a3d] hover:bg-[#248a3d]/10 transition-colors cursor-pointer"
+            title="Explain with AURA (Deterministic Analysis)"
           >
             <Sparkles className="w-3.5 h-3.5" />
           </button>
 
-          {/* Design Mode controls */}
           {isDesignMode && (
             <>
-              {/* Properties Config */}
               <button
                 onClick={() => onConfigureVisual(config)}
-                className="p-1 text-[#1a1a1a]/60 hover:text-[#1a1a1a] hover:bg-[#f8f7f4] transition-colors cursor-pointer"
+                className="p-1 opacity-70 hover:opacity-100 transition-colors cursor-pointer"
                 title="Configure visual metrics and styling"
               >
                 <Sliders className="w-3.5 h-3.5" />
               </button>
 
-              {/* Resize Width Toggle */}
               <button
                 onClick={() => {
                   const nextWidth = ((config.width % 4) + 1) as 1 | 2 | 3 | 4;
                   onResizeWidth(config.id, nextWidth);
                 }}
-                className="p-1 text-[#1a1a1a]/60 hover:text-[#1a1a1a] hover:bg-[#f8f7f4] transition-colors cursor-pointer font-mono-space text-[10px] font-bold"
+                className="p-1 opacity-70 hover:opacity-100 transition-colors cursor-pointer font-mono-space text-[10px] font-bold"
                 title={`Current width: ${config.width}/4. Click to cycle width.`}
               >
                 {config.width}x
               </button>
 
-              {/* Move up */}
               <button
                 onClick={() => onMoveVisual(config.id, 'up')}
-                className="p-1 text-[#1a1a1a]/60 hover:text-[#1a1a1a] hover:bg-[#f8f7f4] transition-colors cursor-pointer"
+                className="p-1 opacity-70 hover:opacity-100 transition-colors cursor-pointer"
                 title="Move visual up"
               >
                 <ArrowUp className="w-3.5 h-3.5" />
               </button>
 
-              {/* Move down */}
               <button
                 onClick={() => onMoveVisual(config.id, 'down')}
-                className="p-1 text-[#1a1a1a]/60 hover:text-[#1a1a1a] hover:bg-[#f8f7f4] transition-colors cursor-pointer"
+                className="p-1 opacity-70 hover:opacity-100 transition-colors cursor-pointer"
                 title="Move visual down"
               >
                 <ArrowDown className="w-3.5 h-3.5" />
               </button>
 
-              {/* Duplicate */}
               <button
                 onClick={() => onDuplicateVisual(config.id)}
-                className="p-1 text-[#1a1a1a]/60 hover:text-[#1a1a1a] hover:bg-[#f8f7f4] transition-colors cursor-pointer"
+                className="p-1 opacity-70 hover:opacity-100 transition-colors cursor-pointer"
                 title="Duplicate visual"
               >
                 <Copy className="w-3.5 h-3.5" />
               </button>
 
-              {/* Delete */}
               <button
                 onClick={() => onDeleteVisual(config.id)}
-                className="p-1 text-rose-600/70 hover:text-rose-700 hover:bg-rose-50 transition-colors cursor-pointer"
+                className="p-1 text-rose-500 hover:text-rose-600 hover:bg-rose-500/10 transition-colors cursor-pointer"
                 title="Remove visual"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -162,20 +166,23 @@ export const VisualContainer: React.FC<VisualContainerProps> = ({
         <ChartRenderer
           config={config}
           rows={rows}
+          theme={theme}
           activeCrossFilter={activeCrossFilter}
           onSelectDataPoint={onSelectDataPoint}
           onDrillThrough={onDrillThrough}
         />
       </div>
 
-      {/* Card Footer: Active Dimension and Metric Badges */}
-      <div className="mt-3 pt-2 border-t border-[#e2e1de]/60 flex items-center justify-between text-[10px] font-mono-space text-[#1a1a1a]/50">
+      {/* Card Footer */}
+      <div className={`mt-3 pt-2 border-t flex items-center justify-between text-[10px] font-mono-space ${dividerClass} ${mutedText}`}>
         <div className="flex items-center space-x-1.5 truncate">
           <span>Axis:</span>
-          <span className="font-bold text-[#1a1a1a]">{config.dimensionCol}</span>
+          <span className={`font-bold ${strongText}`}>{config.dimensionCol}</span>
           <span>&bull;</span>
           <span>Metric:</span>
-          <span className="font-bold text-[#1a1a1a]">{config.metricCol}</span>
+          <span className={`font-bold ${strongText}`}>
+            {config.metricCol === '__RECORD_COUNT__' ? 'Record Count' : config.metricCol}
+          </span>
           <span>({config.aggregation})</span>
         </div>
         <span className="capitalize">{config.type.replace('-', ' ')}</span>

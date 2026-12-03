@@ -115,11 +115,11 @@ export async function probeConnector(config: {
       };
     }
 
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    if (parsed.protocol !== 'https:') {
       return {
         status: 'FAILED',
         latencyMs: Date.now() - start,
-        message: 'Only http:// and https:// schemes are permitted.',
+        message: 'Only https:// endpoints are permitted for REST API connectors.',
       };
     }
 
@@ -145,7 +145,7 @@ export async function probeConnector(config: {
         return {
           status: 'CONNECTED_VERIFIED',
           latencyMs,
-          message: `Verified HTTP ${resp.status} response from ${parsed.hostname} in ${latencyMs}ms.`,
+          message: `Verified HTTPS ${resp.status} response from ${parsed.hostname} in ${latencyMs}ms (connectivity probe only; automated data sync is not yet implemented).`,
         };
       }
       return {
@@ -205,7 +205,7 @@ export async function probeConnector(config: {
       finish({
         status: 'CONNECTED_VERIFIED',
         latencyMs,
-        message: `TCP handshake verified to ${host}:${port} in ${latencyMs}ms.`,
+        message: `TCP handshake verified to ${host}:${port} in ${latencyMs}ms (network reachability only; SQL authentication and table sync are not yet implemented).`,
       });
     });
     socket.on('timeout', () => {

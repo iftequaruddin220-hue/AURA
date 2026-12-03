@@ -1,11 +1,13 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../src/db/index.ts';
 import {
   auditLogs,
   connectors,
+  dashboards,
+  datasetChunks,
   datasets,
   historicalBaselines,
   invitations,
@@ -150,7 +152,15 @@ const saveDatasetSchema = z.object({
   filename: z.string().trim().min(1).max(180),
   cleanedRows: z.array(z.record(z.string(), z.unknown())).optional().default([]),
   columnProfiles: z.array(z.record(z.string(), z.unknown())).optional().default([]),
-  payload: z.record(z.string(), z.unknown()).optional(),
+  storageMode: z.enum(['INLINE_JSON', 'CHUNKED_DB']).optional().default('INLINE_JSON'),
+  totalRowCount: z.number().int().min(0).optional(),
+  chunkCount: z.number().int().min(0).max(500).optional().default(0),
+});
+
+const saveDatasetChunkSchema = z.object({
+  workspaceId: z.string().trim().min(1).max(120).optional(),
+  chunkIndex: z.number().int().min(0).max(500),
+  rows: z.array(z.record(z.string(), z.unknown())).max(5000),
 });
 
 workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
@@ -173,6 +183,8 @@ workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
         filename: datasets.filename,
         rowCount: datasets.rowCount,
         columnCount: datasets.columnCount,
+        storageMode: datasets.storageMode,
+        chunkCount: datasets.chunkCount,
         updatedAt: datasets.updatedAt,
       })
       .from(datasets)
@@ -213,6 +225,25 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: dataset belongs to another tenant workspace.' });
     }
 
+    if (record.storageMode === 'CHUNKED_DB') {
+      const chunks = await db
+        .select({ rowsJson: datasetChunks.rowsJson })
+        .from(datasetChunks)
+        .where(eq(datasetChunks.datasetId, record.id))
+        .orderBy(asc(datasetChunks.chunkIndex));
+
+      const reassembledRows = chunks.flatMap((c) => (Array.isArray(c.rowsJson) ? c.rowsJson : []));
+      const basePayload =
+        record.payloadJson && typeof record.payloadJson === 'object'
+          ? (record.payloadJson as Record<string, unknown>)
+          : {};
+      return res.json({
+        ...basePayload,
+        id: record.id,
+        cleanedRows: reassembledRows,
+      });
+    }
+
     res.json(record.payloadJson);
   } catch (error) {
     console.error('Failed to fetch dataset:', error);
@@ -230,6 +261,9 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
     filename: bodyObj.filename,
     cleanedRows: Array.isArray(bodyObj.cleanedRows) ? bodyObj.cleanedRows : [],
     columnProfiles: Array.isArray(bodyObj.columnProfiles) ? bodyObj.columnProfiles : [],
+    storageMode: bodyObj.storageMode === 'CHUNKED_DB' ? 'CHUNKED_DB' : 'INLINE_JSON',
+    totalRowCount: typeof bodyObj.totalRowCount === 'number' ? bodyObj.totalRowCount : undefined,
+    chunkCount: typeof bodyObj.chunkCount === 'number' ? bodyObj.chunkCount : 0,
   });
 
   if (!parsed.success) {
@@ -249,11 +283,15 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
       parsed.data.id ||
       `ds-${crypto.createHash('sha256').update(`${targetWorkspaceId}:${parsed.data.filename}`).digest('hex').slice(0, 16)}`;
 
-    // Verify ownership if overwriting an existing dataset ID
     const [existing] = await db.select().from(datasets).where(eq(datasets.id, datasetId)).limit(1);
     if (existing && existing.workspaceId !== targetWorkspaceId) {
       return res.status(403).json({ error: 'Forbidden: cannot overwrite dataset in another tenant workspace.' });
     }
+
+    const effectiveRowCount =
+      parsed.data.storageMode === 'CHUNKED_DB' && parsed.data.totalRowCount !== undefined
+        ? parsed.data.totalRowCount
+        : parsed.data.cleanedRows.length;
 
     const now = new Date();
     await db
@@ -263,8 +301,10 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
         workspaceId: targetWorkspaceId,
         ownerUid: user.uid,
         filename: parsed.data.filename,
-        rowCount: parsed.data.cleanedRows.length,
+        rowCount: effectiveRowCount,
         columnCount: parsed.data.columnProfiles.length,
+        storageMode: parsed.data.storageMode,
+        chunkCount: parsed.data.chunkCount,
         schemaJson: parsed.data.columnProfiles,
         payloadJson: bodyObj,
         updatedAt: now,
@@ -273,13 +313,19 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
         target: datasets.id,
         set: {
           filename: parsed.data.filename,
-          rowCount: parsed.data.cleanedRows.length,
+          rowCount: effectiveRowCount,
           columnCount: parsed.data.columnProfiles.length,
+          storageMode: parsed.data.storageMode,
+          chunkCount: parsed.data.chunkCount,
           schemaJson: parsed.data.columnProfiles,
           payloadJson: bodyObj,
           updatedAt: now,
         },
       });
+
+    if (parsed.data.storageMode === 'CHUNKED_DB') {
+      await db.delete(datasetChunks).where(eq(datasetChunks.datasetId, datasetId));
+    }
 
     await recordServerAuditLog({
       workspaceId: targetWorkspaceId,
@@ -289,13 +335,63 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
       action: 'SAVE_DATASET',
       targetType: 'DATASET',
       targetId: datasetId,
-      details: `Saved dataset "${parsed.data.filename}" (${parsed.data.cleanedRows.length} rows).`,
+      details: `Saved dataset "${parsed.data.filename}" (${effectiveRowCount} rows, mode=${parsed.data.storageMode}).`,
     });
 
-    res.status(201).json({ id: datasetId, workspaceId: targetWorkspaceId, status: 'SAVED', updatedAt: now.toISOString() });
+    res.status(201).json({
+      id: datasetId,
+      workspaceId: targetWorkspaceId,
+      storageMode: parsed.data.storageMode,
+      status: 'SAVED',
+      updatedAt: now.toISOString(),
+    });
   } catch (error) {
     console.error('Failed to persist dataset:', error);
     res.status(500).json({ error: 'Failed to save dataset.' });
+  }
+});
+
+workspaceRouter.post('/datasets/:id/chunks', async (req: AuthRequest, res) => {
+  const parsed = saveDatasetChunkSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Valid chunkIndex and rows array are required.' });
+  }
+  const user = req.authUser!;
+  try {
+    const [record] = await db.select().from(datasets).where(eq(datasets.id, req.params.id)).limit(1);
+    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to upload dataset chunks.' });
+    }
+
+    await db
+      .insert(datasetChunks)
+      .values({
+        datasetId: record.id,
+        workspaceId: record.workspaceId,
+        chunkIndex: parsed.data.chunkIndex,
+        rowCount: parsed.data.rows.length,
+        rowsJson: parsed.data.rows,
+      })
+      .onConflictDoUpdate({
+        target: [datasetChunks.datasetId, datasetChunks.chunkIndex],
+        set: {
+          rowCount: parsed.data.rows.length,
+          rowsJson: parsed.data.rows,
+        },
+      });
+
+    res.status(201).json({
+      datasetId: record.id,
+      chunkIndex: parsed.data.chunkIndex,
+      rowCount: parsed.data.rows.length,
+      status: 'CHUNK_SAVED',
+    });
+  } catch (error) {
+    console.error('Failed to persist dataset chunk:', error);
+    res.status(500).json({ error: 'Failed to save dataset chunk.' });
   }
 });
 
@@ -381,27 +477,131 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       payloadJson: { datasetId: parsed.data.datasetId || null },
     });
 
-    // Execute a genuine analytical inspection against persisted workspace datasets in PostgreSQL
+    // Execute distinct analytical handlers per job type against persisted PostgreSQL datasets
     const wsDatasets = await db
       .select({
         id: datasets.id,
         filename: datasets.filename,
         rowCount: datasets.rowCount,
         columnCount: datasets.columnCount,
+        schemaJson: datasets.schemaJson,
       })
       .from(datasets)
-      .where(eq(datasets.workspaceId, workspaceId));
+      .where(
+        parsed.data.datasetId
+          ? and(eq(datasets.workspaceId, workspaceId), eq(datasets.id, parsed.data.datasetId))
+          : eq(datasets.workspaceId, workspaceId)
+      );
 
     const totalRows = wsDatasets.reduce((acc, d) => acc + d.rowCount, 0);
-    const resultPayload = {
-      datasetsAudited: wsDatasets.length,
-      totalRowsInspected: totalRows,
-      executedAt: new Date().toISOString(),
-      summary:
-        wsDatasets.length > 0
-          ? `Completed ${parsed.data.jobType}: inspected ${wsDatasets.length} persisted dataset(s) totaling ${totalRows.toLocaleString()} rows.`
-          : `Completed ${parsed.data.jobType}: no server-persisted datasets found in workspace yet.`,
-    };
+    let resultPayload: Record<string, unknown>;
+
+    if (parsed.data.jobType === 'BASELINE_SNAPSHOT') {
+      const capturedBaselineIds: string[] = [];
+      for (const ds of wsDatasets) {
+        const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
+        const columnStats = profiles.map((p) => ({
+          name: String(p.name || 'unknown'),
+          inferredType: String(p.inferredType || 'string'),
+          nullPercentage: Number(p.nullPercentage) || 0,
+          uniqueCount: Number(p.uniqueCount) || 0,
+        }));
+        const baseId = `base-${crypto.randomBytes(6).toString('hex')}`;
+        await db.insert(historicalBaselines).values({
+          id: baseId,
+          workspaceId,
+          ownerUid: user.uid,
+          datasetName: ds.filename,
+          rowCount: ds.rowCount,
+          duplicateRowCount: 0,
+          duplicateIdsCount: 0,
+          columnStatsJson: columnStats,
+        });
+        capturedBaselineIds.push(baseId);
+      }
+      resultPayload = {
+        jobType: 'BASELINE_SNAPSHOT',
+        baselinesCreated: capturedBaselineIds.length,
+        baselineIds: capturedBaselineIds,
+        executedAt: new Date().toISOString(),
+        summary:
+          capturedBaselineIds.length > 0
+            ? `Persisted ${capturedBaselineIds.length} historical baseline snapshot(s) in PostgreSQL for drift comparison.`
+            : 'No persisted datasets found in workspace to snapshot.',
+      };
+    } else if (parsed.data.jobType === 'SCHEMA_VALIDATION') {
+      const findings: { dataset: string; status: 'VALID' | 'WARNING'; issues: string[] }[] = [];
+      for (const ds of wsDatasets) {
+        const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
+        const issues: string[] = [];
+        if (profiles.length === 0) issues.push('Missing column profile schema metadata.');
+        const seenNames = new Set<string>();
+        for (const p of profiles) {
+          const colName = String(p.name || '').trim();
+          if (!colName) issues.push('Encountered unnamed column in schema.');
+          const lower = colName.toLowerCase();
+          if (seenNames.has(lower)) issues.push(`Duplicate column name detected: "${colName}".`);
+          seenNames.add(lower);
+          if (Number(p.nullPercentage) >= 50) {
+            issues.push(`Column "${colName}" has high null rate (${Number(p.nullPercentage).toFixed(1)}%).`);
+          }
+        }
+        findings.push({
+          dataset: ds.filename,
+          status: issues.length === 0 ? 'VALID' : 'WARNING',
+          issues,
+        });
+      }
+      const warningCount = findings.filter((f) => f.status === 'WARNING').length;
+      resultPayload = {
+        jobType: 'SCHEMA_VALIDATION',
+        datasetsValidated: wsDatasets.length,
+        warningCount,
+        findings,
+        executedAt: new Date().toISOString(),
+        summary:
+          wsDatasets.length > 0
+            ? `Validated ${wsDatasets.length} dataset schema(s): ${wsDatasets.length - warningCount} valid, ${warningCount} with schema warnings.`
+            : 'No persisted datasets found in workspace to validate.',
+      };
+    } else {
+      // DATASET_AUDIT
+      const datasetAudits = wsDatasets.map((ds) => {
+        const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
+        const highNullCols = profiles
+          .filter((p) => Number(p.nullPercentage) >= 20)
+          .map((p) => ({ name: String(p.name || ''), nullPercentage: Number(p.nullPercentage) }));
+        const avgNullPct =
+          profiles.length > 0
+            ? Number(
+                (
+                  profiles.reduce((sum, p) => sum + (Number(p.nullPercentage) || 0), 0) /
+                  profiles.length
+                ).toFixed(2)
+              )
+            : 0;
+        return {
+          datasetId: ds.id,
+          filename: ds.filename,
+          rowCount: ds.rowCount,
+          columnCount: ds.columnCount,
+          avgNullPct,
+          highNullColumnCount: highNullCols.length,
+          highNullCols,
+        };
+      });
+      resultPayload = {
+        jobType: 'DATASET_AUDIT',
+        datasetsAudited: wsDatasets.length,
+        totalRowsInspected: totalRows,
+        audits: datasetAudits,
+        executedAt: new Date().toISOString(),
+        summary:
+          wsDatasets.length > 0
+            ? `Audited ${wsDatasets.length} dataset(s) (${totalRows.toLocaleString()} rows): ${datasetAudits.reduce((s, a) => s + a.highNullColumnCount, 0)} column(s) exceed 20% null threshold.`
+            : 'Completed DATASET_AUDIT: no server-persisted datasets found in workspace yet.',
+      };
+    }
 
     const completedAt = new Date();
     const [finished] = await db
@@ -423,7 +623,7 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       action: 'RUN_JOB',
       targetType: 'JOB',
       targetId: jobId,
-      details: resultPayload.summary,
+      details: String(resultPayload.summary || parsed.data.jobType),
     });
 
     res.status(201).json({ job: finished });
@@ -779,7 +979,98 @@ workspaceRouter.post('/connectors/:id/test', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 8. Server-Side Audit Logs
+// 8. Authenticated Dashboard Persistence (PostgreSQL Tenant-Isolated)
+// ---------------------------------------------------------------------------
+const saveDashboardSchema = z.object({
+  id: z.string().trim().min(1).max(140),
+  workspaceId: z.string().trim().min(1).max(120).optional(),
+  datasetKey: z.string().trim().min(1).max(200),
+  name: z.string().trim().min(1).max(180),
+  definitionJson: z.record(z.string(), z.unknown()),
+});
+
+workspaceRouter.get('/dashboards', async (req: AuthRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const wsIds = await getAccessibleWorkspaceIds(user.uid);
+    if (!wsIds.length) return res.json({ dashboards: [] });
+
+    const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : null;
+    if (requestedWs && !wsIds.includes(requestedWs)) {
+      return res.status(403).json({ error: 'Forbidden: cross-tenant dashboard access denied.' });
+    }
+    const datasetKey = typeof req.query.datasetKey === 'string' ? req.query.datasetKey : null;
+    const filterIds = requestedWs ? [requestedWs] : wsIds;
+
+    const rows = await db
+      .select()
+      .from(dashboards)
+      .where(
+        datasetKey
+          ? and(inArray(dashboards.workspaceId, filterIds), eq(dashboards.datasetKey, datasetKey))
+          : inArray(dashboards.workspaceId, filterIds)
+      )
+      .orderBy(desc(dashboards.updatedAt))
+      .limit(50);
+
+    res.json({ dashboards: rows });
+  } catch (error) {
+    console.error('Failed to load dashboards:', error);
+    res.status(500).json({ error: 'Failed to load dashboards.' });
+  }
+});
+
+workspaceRouter.post('/dashboards', async (req: AuthRequest, res) => {
+  const parsed = saveDashboardSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Valid dashboard id, datasetKey, name, and definitionJson are required.' });
+  }
+  const user = req.authUser!;
+  const targetWorkspaceId = parsed.data.workspaceId || user.defaultWorkspaceId;
+
+  try {
+    const role = await getUserWorkspaceRole(targetWorkspaceId, user.uid);
+    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to save dashboards.' });
+    }
+
+    const [existing] = await db.select().from(dashboards).where(eq(dashboards.id, parsed.data.id)).limit(1);
+    if (existing && existing.workspaceId !== targetWorkspaceId) {
+      return res.status(403).json({ error: 'Forbidden: cannot overwrite dashboard in another workspace.' });
+    }
+
+    const now = new Date();
+    const [saved] = await db
+      .insert(dashboards)
+      .values({
+        id: parsed.data.id,
+        workspaceId: targetWorkspaceId,
+        datasetKey: parsed.data.datasetKey,
+        ownerUid: user.uid,
+        name: parsed.data.name,
+        definitionJson: parsed.data.definitionJson,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: dashboards.id,
+        set: {
+          datasetKey: parsed.data.datasetKey,
+          name: parsed.data.name,
+          definitionJson: parsed.data.definitionJson,
+          updatedAt: now,
+        },
+      })
+      .returning();
+
+    res.status(201).json({ dashboard: saved });
+  } catch (error) {
+    console.error('Failed to save dashboard:', error);
+    res.status(500).json({ error: 'Failed to save dashboard.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Server-Side Audit Logs
 // ---------------------------------------------------------------------------
 workspaceRouter.get('/audit-logs', async (req: AuthRequest, res) => {
   try {

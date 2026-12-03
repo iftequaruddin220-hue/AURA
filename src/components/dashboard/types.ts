@@ -53,11 +53,13 @@ export interface VisualConfig {
   secondaryDimensionCol?: string;
   aggregation: AggregationType;
   sort: 'DESC' | 'ASC' | 'ALPHA_ASC' | 'ALPHA_DESC';
+  sortBy?: 'DATE' | 'METRIC' | 'ALPHABETICAL';
   limit?: number;
   width: 1 | 2 | 3 | 4; // 1 = 25% (1/4), 2 = 50% (1/2), 3 = 75% (3/4), 4 = 100% full width
   showLegend: boolean;
   showDataLabels: boolean;
   unit?: string;
+  currencySymbol?: string;
   colorPalette?: string;
   drillHierarchy?: string[];
   currentDrillIndex?: number;
@@ -105,6 +107,7 @@ export interface DashboardDefinition {
   kpiMetrics: string[]; // List of metric column names to display in the top KPI band
   versions?: DashboardVersion[];
   dateCol?: string;
+  currencySymbol?: string;
   insights?: AiInsightCardData[];
 }
 

@@ -1,12 +1,21 @@
 import { initializeApp, getApps } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { getAuth, type Auth } from 'firebase-admin/auth';
 
-if (!getApps().length) {
-  initializeApp({
-    projectId: firebaseConfig.projectId,
-  });
+export const firebaseProjectId = (
+  process.env.FIREBASE_PROJECT_ID ||
+  process.env.GOOGLE_CLOUD_PROJECT ||
+  process.env.GCLOUD_PROJECT ||
+  ''
+).trim();
+
+let resolvedAdminAuth: Auth | null = null;
+if (firebaseProjectId && firebaseProjectId !== 'remixed-project-id') {
+  if (!getApps().length) {
+    initializeApp({
+      projectId: firebaseProjectId,
+    });
+  }
+  resolvedAdminAuth = getAuth();
 }
 
-export const adminAuth = getAuth();
-export const firebaseProjectId = firebaseConfig.projectId;
+export const adminAuth: Auth | null = resolvedAdminAuth;

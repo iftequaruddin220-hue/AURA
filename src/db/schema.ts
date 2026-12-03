@@ -6,6 +6,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -28,17 +29,23 @@ export const workspaces = pgTable('workspaces', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
-export const workspaceMembers = pgTable('workspace_members', {
-  id: serial('id').primaryKey(),
-  workspaceId: text('workspace_id')
-    .references(() => workspaces.id, { onDelete: 'cascade' })
-    .notNull(),
-  userUid: text('user_uid')
-    .references(() => users.uid, { onDelete: 'cascade' })
-    .notNull(),
-  role: text('role').notNull().default('Analyst'),
-  joinedAt: timestamp('joined_at').defaultNow().notNull(),
-});
+export const workspaceMembers = pgTable(
+  'workspace_members',
+  {
+    id: serial('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .references(() => workspaces.id, { onDelete: 'cascade' })
+      .notNull(),
+    userUid: text('user_uid')
+      .references(() => users.uid, { onDelete: 'cascade' })
+      .notNull(),
+    role: text('role').notNull().default('Analyst'),
+    joinedAt: timestamp('joined_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('workspace_member_unique').on(table.workspaceId, table.userUid),
+  ]
+);
 
 export const datasets = pgTable('datasets', {
   id: text('id').primaryKey(),
@@ -51,8 +58,44 @@ export const datasets = pgTable('datasets', {
   filename: text('filename').notNull(),
   rowCount: integer('row_count').notNull().default(0),
   columnCount: integer('column_count').notNull().default(0),
+  storageMode: text('storage_mode').notNull().default('INLINE_JSON'),
+  chunkCount: integer('chunk_count').notNull().default(0),
   schemaJson: jsonb('schema_json'),
   payloadJson: jsonb('payload_json').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const datasetChunks = pgTable(
+  'dataset_chunks',
+  {
+    id: serial('id').primaryKey(),
+    datasetId: text('dataset_id')
+      .references(() => datasets.id, { onDelete: 'cascade' })
+      .notNull(),
+    workspaceId: text('workspace_id')
+      .references(() => workspaces.id, { onDelete: 'cascade' })
+      .notNull(),
+    chunkIndex: integer('chunk_index').notNull(),
+    rowCount: integer('row_count').notNull().default(0),
+    rowsJson: jsonb('rows_json').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('dataset_chunk_unique').on(table.datasetId, table.chunkIndex),
+  ]
+);
+
+export const dashboards = pgTable('dashboards', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id')
+    .references(() => workspaces.id, { onDelete: 'cascade' })
+    .notNull(),
+  datasetKey: text('dataset_key').notNull(),
+  ownerUid: text('owner_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  name: text('name').notNull(),
+  definitionJson: jsonb('definition_json').notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
@@ -146,6 +189,7 @@ export const usersRelations = relations(users, ({ many }) => ({
   workspaces: many(workspaces),
   memberships: many(workspaceMembers),
   datasets: many(datasets),
+  dashboards: many(dashboards),
 }));
 
 export const workspacesRelations = relations(workspaces, ({ one, many }) => ({
@@ -155,6 +199,7 @@ export const workspacesRelations = relations(workspaces, ({ one, many }) => ({
   }),
   members: many(workspaceMembers),
   datasets: many(datasets),
+  dashboards: many(dashboards),
   jobs: many(jobs),
   invitations: many(invitations),
 }));

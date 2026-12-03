@@ -18,10 +18,8 @@ import {
 } from 'lucide-react';
 import {
   DatasetState,
-  ExecutivePersona,
   FunctionalDashboardType,
 } from '../types';
-import { ExplainVisualModal, VisualExplainerData } from './ExplainVisualModal';
 import { simulateWhatIfScenario, ScenarioParams } from '../lib/scenarioSimulator';
 import { computeDashboardEngine } from '../lib/dashboardEngine';
 import { StrategicView } from './dashboard/StrategicView';
@@ -60,9 +58,6 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({ dataset, datasets, o
   // Active Functional Dashboard Perspective
   const [functionalType, setFunctionalType] = useState<FunctionalDashboardType>('STRATEGIC');
 
-  // Executive Persona State
-  const [persona, setPersona] = useState<ExecutivePersona>('CFO');
-
   // Interactive BI Slicers State
   const [selectedRegion, setSelectedRegion] = useState<string>('ALL');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
@@ -76,9 +71,6 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({ dataset, datasets, o
     costInflationPct: 2,
     churnRatePct: 0,
   });
-
-  // Explain Visual Modal
-  const [explainData, setExplainData] = useState<VisualExplainerData | null>(null);
 
   // Column Profiling
   const columns = baseRows.length > 0 ? Object.keys(baseRows[0]) : [];
@@ -246,31 +238,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({ dataset, datasets, o
             </p>
           </div>
 
-          {/* Persona & What-If & Power BI Hub Controls */}
+          {/* What-If & Power BI Embed Preview Controls */}
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center space-x-1 border border-[#1a1a1a] p-1 bg-[#f8f7f4]">
-              <span className="meta text-[#1a1a1a]/60 px-2 uppercase text-[10px]">Persona:</span>
-              {(['CEO', 'CFO', 'COO', 'SALES'] as const).map((p) => (
-                <button
-                  key={p}
-                  onClick={() => setPersona(p)}
-                  className={`px-2.5 py-1 text-xs font-mono-space font-bold uppercase transition-all cursor-pointer ${
-                    persona === p
-                      ? 'bg-[#1a1a1a] text-white shadow-xs'
-                      : 'text-[#1a1a1a]/60 hover:text-[#1a1a1a]'
-                  }`}
-                >
-                  {p}
-                </button>
-              ))}
-            </div>
-
             <button
               onClick={() => setIsPbiEmbedOpen(true)}
               className="px-3 py-1.5 bg-[#f2c811] text-[#1a1a1a] font-mono-space text-xs font-bold border border-[#1a1a1a] flex items-center space-x-1.5 shadow-xs hover:bg-[#e0b800] transition-colors cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>Power BI Service Hub</span>
+              <span>Power BI Embed Preview</span>
             </button>
 
             <button
@@ -337,7 +312,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({ dataset, datasets, o
           </div>
 
           <div className="text-xs font-mono-space text-[#1a1a1a]/60">
-            Deduplicated Records: <span className="font-bold text-[#1a1a1a]">{filteredRows.length.toLocaleString()}</span>
+            Filtered Records: <span className="font-bold text-[#1a1a1a]">{filteredRows.length.toLocaleString()}</span>
           </div>
         </div>
 
@@ -664,14 +639,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({ dataset, datasets, o
         </>
       )}
 
-      {/* Visual Explainer Modal */}
-      <ExplainVisualModal
-        isOpen={Boolean(explainData)}
-        onClose={() => setExplainData(null)}
-        data={explainData}
-      />
-
-      {/* Power BI Live Embed & DAX Export Modal */}
+      {/* Power BI Embed Preview & DAX Export Modal */}
       <PowerBIEmbedModal
         isOpen={isPbiEmbedOpen}
         onClose={() => setIsPbiEmbedOpen(false)}

@@ -165,18 +165,66 @@ export interface ServerSaveResult {
   error?: string;
 }
 
+const MAX_INLINE_DATASET_BYTES = 1_200_000;
+const CHUNK_TARGET_BYTES = 450_000;
+
 export async function saveDatasetToServer(
   dataset: DatasetState,
   token: string,
   workspaceId?: string | null
 ): Promise<ServerSaveResult> {
   try {
-    const response = await postJson<{ id: string; workspaceId: string; status: string }>(
+    const serialized = JSON.stringify(dataset);
+    if (serialized.length <= MAX_INLINE_DATASET_BYTES) {
+      const response = await postJson<{ id: string; workspaceId: string; status: string }>(
+        '/api/v1/datasets',
+        { ...dataset, workspaceId: workspaceId || undefined, storageMode: 'INLINE_JSON' },
+        { token }
+      );
+      return { ok: true, id: response.id, workspaceId: response.workspaceId };
+    }
+
+    // Chunked persistence path for large datasets (up to 50 MB) without inflating global JSON body limit
+    const rows = Array.isArray(dataset.cleanedRows) ? dataset.cleanedRows : [];
+    const avgRowBytes = Math.max(
+      128,
+      Math.ceil(JSON.stringify(rows.slice(0, Math.min(25, rows.length))).length / Math.max(1, Math.min(25, rows.length)))
+    );
+    const rowsPerChunk = Math.max(50, Math.min(2000, Math.floor(CHUNK_TARGET_BYTES / avgRowBytes)));
+    const chunks: typeof rows[] = [];
+    for (let i = 0; i < rows.length; i += rowsPerChunk) {
+      chunks.push(rows.slice(i, i + rowsPerChunk));
+    }
+
+    const metadataOnly = {
+      ...dataset,
+      cleanedRows: [],
+      rawRows: [],
+      totalRowCount: rows.length,
+      storageMode: 'CHUNKED_DB',
+      chunkCount: chunks.length,
+      workspaceId: workspaceId || undefined,
+    };
+
+    const headerRes = await postJson<{ id: string; workspaceId: string; status: string }>(
       '/api/v1/datasets',
-      { ...dataset, workspaceId: workspaceId || undefined },
+      metadataOnly,
       { token }
     );
-    return { ok: true, id: response.id, workspaceId: response.workspaceId };
+
+    for (let idx = 0; idx < chunks.length; idx++) {
+      await postJson(
+        `/api/v1/datasets/${encodeURIComponent(headerRes.id)}/chunks`,
+        {
+          workspaceId: headerRes.workspaceId,
+          chunkIndex: idx,
+          rows: chunks[idx],
+        },
+        { token }
+      );
+    }
+
+    return { ok: true, id: headerRes.id, workspaceId: headerRes.workspaceId };
   } catch (error) {
     return {
       ok: false,

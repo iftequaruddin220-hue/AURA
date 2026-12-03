@@ -358,46 +358,55 @@ export default function App() {
           }
         }
 
-        // Background AI synthesis for executive briefing
-        setIsAnalyzingAi(true);
-        try {
-          const briefingData = await postJson<ExecutiveBriefing>('/api/analyze', {
-              datasetProfile: {
-                filename,
-                rowCount: cleanedRows.length,
-                columnCount: cleanedProfiles.length,
+        // Background AI synthesis for executive briefing (requires authenticated session)
+        if (isAuthenticated) {
+          setIsAnalyzingAi(true);
+          try {
+            const aiToken = await getIdToken();
+            if (!aiToken) throw new Error('Authentication token unavailable for AI analysis.');
+            const briefingData = await postJson<ExecutiveBriefing>(
+              '/api/analyze',
+              {
+                workspaceId: activeWorkspaceId || undefined,
+                datasetProfile: {
+                  filename,
+                  rowCount: cleanedRows.length,
+                  columnCount: cleanedProfiles.length,
+                },
+                datasetSummary: {
+                  filename,
+                  rowCount: cleanedRows.length,
+                  columnCount: cleanedProfiles.length,
+                },
+                kpis: kpis.map((k) => ({
+                  name: k.name,
+                  value: k.formattedValue,
+                  description: k.description,
+                })),
+                columns: cleanedProfiles.map((p: ColumnProfile) => ({
+                  name: p.name,
+                  type: p.inferredType,
+                  category: p.semanticCategory,
+                })),
+                domain: domain.inferredDomain,
+                dataQuality: {
+                  healthScore: qualityReport.healthScore,
+                  issuesCount: qualityIssues.length,
+                  nullPercentage: qualityReport.overallNullPct,
+                },
+                assumptions,
               },
-              datasetSummary: {
-                filename,
-                rowCount: cleanedRows.length,
-                columnCount: cleanedProfiles.length,
-              },
-              kpis: kpis.map((k) => ({
-                name: k.name,
-                value: k.formattedValue,
-                description: k.description,
-              })),
-              columns: cleanedProfiles.map((p: ColumnProfile) => ({
-                name: p.name,
-                type: p.inferredType,
-                category: p.semanticCategory,
-              })),
-              domain: domain.inferredDomain,
-              dataQuality: {
-                healthScore: qualityReport.healthScore,
-                issuesCount: qualityIssues.length,
-                nullPercentage: qualityReport.overallNullPct,
-              },
-              assumptions,
-          });
-          setDatasets((prev) =>
-            prev.map((d) => (d.filename === filename ? { ...d, briefing: briefingData } : d))
-          );
-        } catch (aiErr) {
-          console.warn('Background AI synthesis error:', aiErr);
-          setToastMessage('Dataset loaded; the AI briefing could not be generated. Deterministic analytics remain available.');
-        } finally {
-          setIsAnalyzingAi(false);
+              { token: aiToken }
+            );
+            setDatasets((prev) =>
+              prev.map((d) => (d.filename === filename ? { ...d, briefing: briefingData } : d))
+            );
+          } catch (aiErr) {
+            console.warn('Background AI synthesis error:', aiErr);
+            setToastMessage('Dataset loaded; the AI briefing could not be generated. Deterministic analytics remain available.');
+          } finally {
+            setIsAnalyzingAi(false);
+          }
         }
       } catch (err: any) {
         console.error('Data processing error:', err);
@@ -534,9 +543,20 @@ export default function App() {
   // Handler to refresh AI Insights
   const handleRefreshInsights = async () => {
     if (!dataset) return;
+    if (!isAuthenticated) {
+      setErrorMessage('Sign in to an authenticated workspace to generate or refresh AI executive briefings.');
+      return;
+    }
     setIsAnalyzingAi(true);
     try {
-      const briefingData = await postJson<ExecutiveBriefing>('/api/analyze', {
+      const token = await getIdToken();
+      if (!token) {
+        throw new Error('Authentication session expired. Please sign in again.');
+      }
+      const briefingData = await postJson<ExecutiveBriefing>(
+        '/api/analyze',
+        {
+          workspaceId: activeWorkspaceId || undefined,
           datasetProfile: {
             filename: dataset.filename,
             rowCount: dataset.cleanedRows.length,
@@ -564,7 +584,9 @@ export default function App() {
             nullPercentage: dataset.qualityReport.overallNullPct,
           },
           assumptions: dataset.assumptions,
-      });
+        },
+        { token }
+      );
       setDatasets((prev) =>
         prev.map((d) => (d.filename === dataset.filename ? { ...d, briefing: briefingData } : d))
       );

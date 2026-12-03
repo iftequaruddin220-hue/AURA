@@ -28,20 +28,48 @@ interface ChartRendererProps {
   rows: RawRow[];
   activeCrossFilter: CrossFilterState | null;
   onSelectDataPoint: (dimensionCol: string, value: string, sourceVisualId: string) => void;
-  onDrillThrough: (dimensionCol: string, value: string) => void;
+  onDrillThrough: (dimensionCol: string, value: string, metricCol?: string) => void;
   theme?: string;
 }
 
-const PALETTE = [
-  '#1a1a1a', // Primary ink
-  '#248a3d', // Semantic green
-  '#2563eb', // Executive cobalt
-  '#d97706', // Amber
-  '#7c3aed', // Purple
-  '#0d9488', // Teal
-  '#dc2626', // Crimson
-  '#475569', // Slate
+const LIGHT_PALETTE = [
+  '#1a1a1a',
+  '#248a3d',
+  '#2563eb',
+  '#d97706',
+  '#7c3aed',
+  '#0d9488',
+  '#dc2626',
+  '#475569',
 ];
+
+const DARK_PALETTE = [
+  '#38bdf8',
+  '#34d399',
+  '#fbbf24',
+  '#a78bfa',
+  '#fb7185',
+  '#2dd4bf',
+  '#60a5fa',
+  '#cbd5e1',
+];
+
+function getChartThemeTokens(theme?: string) {
+  const isDark = theme === 'executive-navy' || theme === 'midnight-modern';
+  return {
+    isDark,
+    palette: isDark ? DARK_PALETTE : LIGHT_PALETTE,
+    primaryStroke: isDark ? '#38bdf8' : '#1a1a1a',
+    primaryBar: isDark ? '#38bdf8' : '#1a1a1a',
+    secondaryBar: isDark ? '#94a3b8' : '#2b2b2b',
+    accentSelected: '#248a3d',
+    gridStroke: isDark ? '#334155' : '#e2e1de',
+    tickFill: isDark ? '#cbd5e1' : '#1a1a1a',
+    emptyBox: isDark
+      ? 'border-[#334155] bg-[#0f172a] text-slate-400'
+      : 'border-[#e2e1de] bg-[#fcfbf9] text-[#1a1a1a]/40',
+  };
+}
 
 export const ChartRenderer: React.FC<ChartRendererProps> = ({
   config,
@@ -49,57 +77,109 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   activeCrossFilter,
   onSelectDataPoint,
   onDrillThrough,
-  theme,
+  theme = 'aura-light',
 }) => {
-  const { data, activeDimension, activeMetric, hasData } = computeVisualData(rows, config);
+  const { data, activeDimension, activeMetric, totalValue, hasData, seriesKeys } = computeVisualData(rows, config);
+  const tokens = getChartThemeTokens(theme);
 
   if (!hasData || data.length === 0) {
     return (
-      <div className="h-64 flex flex-col items-center justify-center text-center p-6 border border-dashed border-[#e2e1de] bg-[#fcfbf9]">
-        <span className="text-xs font-mono-space text-[#1a1a1a]/40">
+      <div className={`h-64 flex flex-col items-center justify-center text-center p-6 border border-dashed ${tokens.emptyBox}`}>
+        <span className="text-xs font-mono-space">
           No records matching current filter criteria for [{activeDimension} &times; {activeMetric}].
         </span>
       </div>
     );
   }
 
-  // Active filter match for this visual
+  const normalizedActiveDim = activeDimension.trim().toLocaleLowerCase('en');
   const isFilteredOnThisDim =
-    activeCrossFilter && activeCrossFilter.dimensionCol.toLowerCase() === activeDimension.toLowerCase();
-  const activeValue = isFilteredOnThisDim ? activeCrossFilter.value : undefined;
+    activeCrossFilter &&
+    activeCrossFilter.dimensionCol.trim().toLocaleLowerCase('en') === normalizedActiveDim;
+  const activeValue = isFilteredOnThisDim
+    ? activeCrossFilter.value.trim().toLocaleLowerCase('en')
+    : undefined;
 
-  // Custom Rich Contextual Tooltip
+  const isPointSelected = (name: string) =>
+    activeValue !== undefined && name.trim().toLocaleLowerCase('en') === activeValue;
+
   const CustomTooltip = ({ active, payload, label }: any) => {
     if (!active || !payload || !payload.length) return null;
     const item = payload[0].payload;
+    const isScatter = config.type === 'scatter';
     return (
       <div className="bg-[#1a1a1a] text-white p-3 border border-white/20 shadow-xl text-xs font-mono-space min-w-[180px] z-50">
-        <div className="font-bold text-amber-300 pb-1 mb-1.5 border-b border-white/10 flex justify-between">
+        <div className="font-bold text-amber-300 pb-1 mb-1.5 border-b border-white/10 flex justify-between gap-3">
           <span>{item.name || label}</span>
           {item.sharePct !== undefined && <span>{item.sharePct}%</span>}
         </div>
         <div className="space-y-1 text-white/90">
-          <div className="flex justify-between">
-            <span className="text-white/60">{activeMetric}:</span>
-            <span className="font-bold">{item.formattedValue || formatSmartNumber(item.value)}</span>
-          </div>
-          {item.secondaryValue !== undefined && (
-            <div className="flex justify-between">
-              <span className="text-white/60">{config.secondaryMetricCol || 'Secondary'}:</span>
-              <span>{item.formattedSecondaryValue || formatSmartNumber(item.secondaryValue)}</span>
-            </div>
+          {isScatter ? (
+            <>
+              <div className="flex justify-between gap-3">
+                <span className="text-white/60">{config.dimensionCol} (X):</span>
+                <span className="font-bold">{item.formattedSecondaryValue ?? formatSmartNumber(item.x)}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-white/60">{activeMetric} (Y):</span>
+                <span className="font-bold">{item.formattedValue ?? formatSmartNumber(item.y)}</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex justify-between gap-3">
+                <span className="text-white/60">{activeMetric}:</span>
+                <span className="font-bold">{item.formattedValue || formatSmartNumber(item.value)}</span>
+              </div>
+              {item.secondaryValue !== undefined && (
+                <div className="flex justify-between gap-3">
+                  <span className="text-white/60">{config.secondaryMetricCol || 'Secondary'}:</span>
+                  <span>{item.formattedSecondaryValue || formatSmartNumber(item.secondaryValue)}</span>
+                </div>
+              )}
+            </>
           )}
           <div className="flex justify-between text-[10px] text-white/50 pt-1 border-t border-white/10">
             <span>Records:</span>
             <span>{item.count}</span>
           </div>
         </div>
-        <div className="mt-2 text-[9px] text-[#248a3d] font-bold">
-          Click to cross-filter entire dashboard
+        <div className="mt-2 text-[9px] text-[#34d399] font-bold">
+          {isScatter
+            ? item.categoryCol && item.categoryValue
+              ? `Click to filter by ${item.categoryCol} = "${item.categoryValue}"`
+              : 'Click to inspect matching record'
+            : config.type === 'histogram'
+            ? 'Frequency distribution bin'
+            : 'Click to cross-filter dashboard'}
         </div>
       </div>
     );
   };
+
+  // KPI Single-Card Visual
+  if (config.type === 'kpi') {
+    const formattedTotal = formatSmartNumber(
+      totalValue,
+      Boolean(config.currencySymbol),
+      false,
+      1,
+      config.currencySymbol || ''
+    );
+    return (
+      <div className="h-64 flex flex-col items-center justify-center text-center p-6">
+        <span className="text-xs font-mono-space uppercase tracking-wider opacity-60 mb-2">
+          {activeMetric} ({config.aggregation})
+        </span>
+        <div className="font-mono-space text-5xl font-bold tracking-tight">
+          {formattedTotal}
+        </div>
+        <span className="text-xs font-mono-space opacity-50 mt-3">
+          Across {data.length.toLocaleString()} {activeDimension} groups ({rows.length.toLocaleString()} records)
+        </span>
+      </div>
+    );
+  }
 
   // Table / Matrix View
   if (config.type === 'table') {
@@ -110,8 +190,8 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
         metricLabel={activeMetric}
         secondaryMetricLabel={config.secondaryMetricCol}
         onRowClick={(val) => onSelectDataPoint(activeDimension, val, config.id)}
-        onDrillThrough={(val) => onDrillThrough(activeDimension, val)}
-        activeFilterValue={activeValue}
+        onDrillThrough={(val) => onDrillThrough(activeDimension, val, config.metricCol)}
+        activeFilterValue={isFilteredOnThisDim ? activeCrossFilter?.value : undefined}
       />
     );
   }
@@ -137,20 +217,87 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
               className="cursor-pointer"
             >
               {data.map((entry, index) => {
-                const isSelected = activeValue === entry.name;
-                const isDimmed = activeValue && activeValue !== entry.name;
+                const isSelected = isPointSelected(entry.name);
+                const isDimmed = activeValue !== undefined && !isSelected;
                 return (
                   <Cell
                     key={`cell-${index}`}
-                    fill={PALETTE[index % PALETTE.length]}
+                    fill={tokens.palette[index % tokens.palette.length]}
                     opacity={isDimmed ? 0.3 : 1}
-                    stroke={isSelected ? '#1a1a1a' : '#ffffff'}
+                    stroke={isSelected ? tokens.primaryStroke : '#ffffff'}
                     strokeWidth={isSelected ? 3 : 1}
                   />
                 );
               })}
             </Pie>
           </PieChart>
+        </ResponsiveContainer>
+      </div>
+    );
+  }
+
+  // Stacked Bar Chart
+  if (config.type === 'stacked-bar' && seriesKeys && seriesKeys.length > 0) {
+    return (
+      <div className="h-64 w-full">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart
+            data={data}
+            margin={{ top: 15, right: 20, left: 0, bottom: 25 }}
+            onClick={(e: any) => {
+              if (e && e.activePayload && e.activePayload[0]) {
+                const p = e.activePayload[0].payload;
+                onSelectDataPoint(activeDimension, p.name, config.id);
+              }
+            }}
+          >
+            <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
+            <XAxis
+              dataKey="name"
+              tick={{ fontSize: 10, fill: tokens.tickFill }}
+              interval={0}
+              angle={-20}
+              textAnchor="end"
+            />
+            <YAxis
+              tickFormatter={(v) => formatSmartNumber(v)}
+              tick={{ fontSize: 10, fill: tokens.tickFill }}
+            />
+            <Tooltip content={<CustomTooltip />} />
+            {config.showLegend && <Legend wrapperStyle={{ fontSize: '10px', fontFamily: 'monospace' }} />}
+            {seriesKeys.map((sKey, idx) => (
+              <Bar
+                key={sKey}
+                dataKey={sKey}
+                stackId="stack"
+                fill={tokens.palette[idx % tokens.palette.length]}
+                className="cursor-pointer"
+              />
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    );
+  }
+
+  // Histogram
+  if (config.type === 'histogram') {
+    return (
+      <div className="h-64 w-full">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={data} margin={{ top: 15, right: 20, left: 0, bottom: 25 }} barCategoryGap={2}>
+            <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
+            <XAxis
+              dataKey="name"
+              tick={{ fontSize: 9, fill: tokens.tickFill }}
+              interval={0}
+              angle={-25}
+              textAnchor="end"
+            />
+            <YAxis tick={{ fontSize: 10, fill: tokens.tickFill }} />
+            <Tooltip content={<CustomTooltip />} />
+            <Bar dataKey="value" fill={tokens.primaryBar} />
+          </BarChart>
         </ResponsiveContainer>
       </div>
     );
@@ -172,27 +319,27 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
               }
             }}
           >
-            <CartesianGrid strokeDasharray="2 2" stroke="#e2e1de" horizontal={false} />
+            <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} horizontal={false} />
             <XAxis
               type="number"
               tickFormatter={(v) => formatSmartNumber(v)}
-              tick={{ fontSize: 10, fill: '#1a1a1a', opacity: 0.6 }}
+              tick={{ fontSize: 10, fill: tokens.tickFill, opacity: 0.7 }}
             />
             <YAxis
               type="category"
               dataKey="name"
-              tick={{ fontSize: 10, fill: '#1a1a1a' }}
+              tick={{ fontSize: 10, fill: tokens.tickFill }}
               width={80}
             />
             <Tooltip content={<CustomTooltip />} />
             <Bar dataKey="value" className="cursor-pointer">
               {data.map((entry, index) => {
-                const isSelected = activeValue === entry.name;
-                const isDimmed = activeValue && activeValue !== entry.name;
+                const isSelected = isPointSelected(entry.name);
+                const isDimmed = activeValue !== undefined && !isSelected;
                 return (
                   <Cell
                     key={`bar-${index}`}
-                    fill={isSelected ? '#1a1a1a' : '#2b2b2b'}
+                    fill={isSelected ? tokens.accentSelected : tokens.secondaryBar}
                     opacity={isDimmed ? 0.25 : 1}
                   />
                 );
@@ -222,25 +369,25 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
             >
               <defs>
                 <linearGradient id={`grad-${config.id}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#1a1a1a" stopOpacity={0.4} />
-                  <stop offset="95%" stopColor="#1a1a1a" stopOpacity={0.0} />
+                  <stop offset="5%" stopColor={tokens.primaryStroke} stopOpacity={0.35} />
+                  <stop offset="95%" stopColor={tokens.primaryStroke} stopOpacity={0.0} />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="2 2" stroke="#e2e1de" />
+              <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
               <XAxis
                 dataKey="name"
-                tick={{ fontSize: 10, fill: '#1a1a1a', opacity: 0.7 }}
+                tick={{ fontSize: 10, fill: tokens.tickFill, opacity: 0.75 }}
                 interval="preserveStartEnd"
               />
               <YAxis
                 tickFormatter={(v) => formatSmartNumber(v)}
-                tick={{ fontSize: 10, fill: '#1a1a1a', opacity: 0.7 }}
+                tick={{ fontSize: 10, fill: tokens.tickFill, opacity: 0.75 }}
               />
               <Tooltip content={<CustomTooltip />} />
               <Area
                 type="monotone"
                 dataKey="value"
-                stroke="#1a1a1a"
+                stroke={tokens.primaryStroke}
                 strokeWidth={2}
                 fillOpacity={1}
                 fill={`url(#grad-${config.id})`}
@@ -258,16 +405,16 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
                 }
               }}
             >
-              <CartesianGrid strokeDasharray="2 2" stroke="#e2e1de" />
-              <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#1a1a1a' }} />
-              <YAxis tickFormatter={(v) => formatSmartNumber(v)} tick={{ fontSize: 10, fill: '#1a1a1a' }} />
+              <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
+              <XAxis dataKey="name" tick={{ fontSize: 10, fill: tokens.tickFill }} />
+              <YAxis tickFormatter={(v) => formatSmartNumber(v)} tick={{ fontSize: 10, fill: tokens.tickFill }} />
               <Tooltip content={<CustomTooltip />} />
               <Line
                 type="monotone"
                 dataKey="value"
-                stroke="#1a1a1a"
+                stroke={tokens.primaryStroke}
                 strokeWidth={2.5}
-                dot={{ r: 3, fill: '#1a1a1a' }}
+                dot={{ r: 3, fill: tokens.primaryStroke }}
                 activeDot={{ r: 6 }}
                 className="cursor-pointer"
               />
@@ -278,35 +425,42 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
     );
   }
 
-  // Scatter Plot
+  // Scatter Plot (never cross-filters by synthetic "Point N" labels)
   if (config.type === 'scatter') {
     return (
       <div className="h-64 w-full">
         <ResponsiveContainer width="100%" height="100%">
           <ScatterChart margin={{ top: 20, right: 20, bottom: 20, left: 20 }}>
-            <CartesianGrid strokeDasharray="2 2" stroke="#e2e1de" />
+            <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
             <XAxis
               type="number"
               dataKey="x"
               name={config.dimensionCol}
               tickFormatter={(v) => formatSmartNumber(v)}
-              tick={{ fontSize: 10 }}
+              tick={{ fontSize: 10, fill: tokens.tickFill }}
             />
             <YAxis
               type="number"
               dataKey="y"
               name={config.metricCol}
               tickFormatter={(v) => formatSmartNumber(v)}
-              tick={{ fontSize: 10 }}
+              tick={{ fontSize: 10, fill: tokens.tickFill }}
             />
             <Tooltip content={<CustomTooltip />} cursor={{ strokeDasharray: '3 3' }} />
             <Scatter
-              name="Transactions"
+              name="Records"
               data={data}
-              fill="#248a3d"
-              opacity={0.7}
+              fill={tokens.accentSelected}
+              opacity={0.75}
               className="cursor-pointer"
-              onClick={(entry: any) => onSelectDataPoint(activeDimension, entry.name, config.id)}
+              onClick={(entry: any) => {
+                const payload = entry?.payload || entry;
+                if (payload?.categoryCol && payload?.categoryValue) {
+                  onSelectDataPoint(payload.categoryCol, String(payload.categoryValue), config.id);
+                } else if (payload?.x !== undefined) {
+                  onDrillThrough(activeDimension, String(payload.x), config.metricCol);
+                }
+              }}
             />
           </ScatterChart>
         </ResponsiveContainer>
@@ -328,27 +482,27 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
             }
           }}
         >
-          <CartesianGrid strokeDasharray="2 2" stroke="#e2e1de" />
+          <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
           <XAxis
             dataKey="name"
-            tick={{ fontSize: 10, fill: '#1a1a1a', opacity: 0.8 }}
+            tick={{ fontSize: 10, fill: tokens.tickFill, opacity: 0.85 }}
             interval={0}
             angle={-25}
             textAnchor="end"
           />
           <YAxis
             tickFormatter={(v) => formatSmartNumber(v)}
-            tick={{ fontSize: 10, fill: '#1a1a1a', opacity: 0.8 }}
+            tick={{ fontSize: 10, fill: tokens.tickFill, opacity: 0.85 }}
           />
           <Tooltip content={<CustomTooltip />} />
           <Bar dataKey="value" className="cursor-pointer">
             {data.map((entry, index) => {
-              const isSelected = activeValue === entry.name;
-              const isDimmed = activeValue && activeValue !== entry.name;
+              const isSelected = isPointSelected(entry.name);
+              const isDimmed = activeValue !== undefined && !isSelected;
               return (
                 <Cell
                   key={`cell-bar-${index}`}
-                  fill={isSelected ? '#248a3d' : '#1a1a1a'}
+                  fill={isSelected ? tokens.accentSelected : tokens.primaryBar}
                   opacity={isDimmed ? 0.25 : 1}
                 />
               );

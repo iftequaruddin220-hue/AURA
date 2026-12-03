@@ -88,6 +88,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   useEffect(() => {
+    if (!auth) {
+      setFirebaseUser(null);
+      setProfile(null);
+      setPermissions({});
+      setWorkspaces([]);
+      setActiveWorkspaceId(null);
+      setIsLoading(false);
+      return;
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (user) {
@@ -106,6 +116,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
+    if (!auth) {
+      setAuthError('Firebase Sign-In is not configured. Add VITE_FIREBASE_* environment variables to enable Google Sign-In.');
+      return;
+    }
     try {
       const result = await signInWithPopup(auth, googleAuthProvider);
       if (result.user) {
@@ -121,7 +135,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signOutUser = useCallback(async () => {
     setAuthError(null);
-    await signOut(auth);
+    if (auth) {
+      await signOut(auth);
+    }
     setProfile(null);
     setPermissions({});
     setWorkspaces([]);

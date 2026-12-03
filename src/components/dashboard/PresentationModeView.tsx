@@ -11,7 +11,7 @@ interface PresentationModeViewProps {
   onExit: () => void;
   activeCrossFilter: CrossFilterState | null;
   onSelectDataPoint: (dimensionCol: string, value: string, sourceVisualId: string) => void;
-  onDrillThrough: (dimensionCol: string, value: string) => void;
+  onDrillThrough: (dimensionCol: string, value: string, metricCol?: string) => void;
 }
 
 export const PresentationModeView: React.FC<PresentationModeViewProps> = ({
@@ -68,6 +68,8 @@ export const PresentationModeView: React.FC<PresentationModeViewProps> = ({
           kpiMetrics={dashboard.kpiMetrics}
           rows={rows}
           dateCol={dashboard.dateCol}
+          currencySymbol={dashboard.currencySymbol}
+          theme={dashboard.theme}
         />
       </div>
 
@@ -109,6 +111,7 @@ export const PresentationModeView: React.FC<PresentationModeViewProps> = ({
               <ChartRenderer
                 config={visual}
                 rows={rows}
+                theme={dashboard.theme}
                 activeCrossFilter={activeCrossFilter}
                 onSelectDataPoint={onSelectDataPoint}
                 onDrillThrough={onDrillThrough}
