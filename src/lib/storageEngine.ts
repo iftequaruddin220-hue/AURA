@@ -1,5 +1,6 @@
 import { DatasetState } from '../types';
 import { deleteJson, getJson, postJson } from './apiClient';
+import { deserializeDatasetFromServer, serializeDatasetForServer } from './datasetPersistence';
 
 /**
  * AURA Persistence & Storage Engine
@@ -23,20 +24,17 @@ export function measureUtf8Bytes(input: string): number {
 }
 
 export async function computeSha256Hex(input: string): Promise<string> {
+  const subtle = typeof globalThis.crypto !== 'undefined' ? globalThis.crypto.subtle : undefined;
+  if (!subtle || typeof subtle.digest !== 'function') {
+    throw new Error(
+      'Cryptographic SHA-256 verification requires Web Crypto API (crypto.subtle) in a secure HTTPS or localhost context. Upload aborted to prevent checksum mismatch.'
+    );
+  }
   const bytes = utf8Encoder.encode(input);
-  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-  // Fallback for older environments without SubtleCrypto
-  let hash = 2166136261;
-  for (let i = 0; i < bytes.length; i++) {
-    hash ^= bytes[i];
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(64, '0');
+  const digest = await subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 /**
@@ -250,13 +248,14 @@ export async function saveDatasetToServer(
   workspaceId?: string | null
 ): Promise<ServerSaveResult> {
   try {
-    const serialized = JSON.stringify(dataset);
+    const inlinePayload = serializeDatasetForServer(dataset, { omitRows: false });
+    const serialized = JSON.stringify(inlinePayload);
     const totalInlineBytes = measureUtf8Bytes(serialized);
 
     if (totalInlineBytes <= MAX_INLINE_DATASET_BYTES) {
       const response = await postJson<{ id: string; workspaceId: string; status: string }>(
         '/api/v1/datasets',
-        { ...dataset, workspaceId: workspaceId || undefined, storageMode: 'INLINE_JSON' },
+        { ...inlinePayload, workspaceId: workspaceId || undefined, storageMode: 'INLINE_JSON' },
         { token }
       );
       return { ok: true, id: response.id, workspaceId: response.workspaceId };
@@ -270,9 +269,7 @@ export async function saveDatasetToServer(
     const totalChunkBytes = chunks.reduce((sum, c) => sum + c.byteSize, 0);
 
     const metadataOnly = {
-      ...dataset,
-      cleanedRows: [],
-      rawRows: [],
+      ...serializeDatasetForServer(dataset, { omitRows: true }),
       totalRowCount: rows.length,
       storageMode: 'CHUNKED_DB' as const,
       chunkCount: chunks.length,
@@ -324,9 +321,10 @@ export async function loadDatasetsFromServer(
     const listing = await getJson<{ datasets: { id: string }[] }>(`/api/v1/datasets${query}`, { token });
     const loaded: DatasetState[] = [];
     for (const summary of listing.datasets || []) {
-      const item = await getJson<DatasetState>(`/api/v1/datasets/${encodeURIComponent(summary.id)}`, { token });
-      if (item && typeof item.filename === 'string') {
-        loaded.push({ ...item, id: summary.id });
+      const rawItem = await getJson<unknown>(`/api/v1/datasets/${encodeURIComponent(summary.id)}`, { token });
+      const restored = deserializeDatasetFromServer(rawItem, { id: summary.id });
+      if (restored) {
+        loaded.push(restored);
       }
     }
     return { ok: true, datasets: loaded };

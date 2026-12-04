@@ -688,12 +688,12 @@ export const ConnectorsTab: React.FC<ConnectorsTabProps> = ({ dataset }) => {
                   onChange={(e) => setNewConn({ ...newConn, type: e.target.value as ConnectorType })}
                   className="w-full border border-[#1a1a1a] p-2 bg-white"
                 >
-                  <option value="REST_API">REST API Endpoint (Probe Supported)</option>
+                  <option value="REST_API">REST API Endpoint (Network Probe Supported)</option>
                   <option value="POSTGRESQL">PostgreSQL Database (TCP Probe Supported)</option>
-                  <option value="MYSQL">MySQL Storefront (Not Yet Implemented)</option>
-                  <option value="SNOWFLAKE">Snowflake Data Cloud (Not Yet Implemented)</option>
-                  <option value="BIGQUERY">Google Cloud BigQuery (Not Yet Implemented)</option>
-                  <option value="GOOGLE_SHEETS">Google Sheets (Not Yet Implemented)</option>
+                  <option value="MYSQL" disabled>MySQL Storefront (Not Yet Implemented)</option>
+                  <option value="SNOWFLAKE" disabled>Snowflake Data Cloud (Not Yet Implemented)</option>
+                  <option value="BIGQUERY" disabled>Google Cloud BigQuery (Not Yet Implemented)</option>
+                  <option value="GOOGLE_SHEETS" disabled>Google Sheets (Not Yet Implemented)</option>
                 </select>
               </div>
 

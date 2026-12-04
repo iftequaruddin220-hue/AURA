@@ -8,17 +8,41 @@ on:
 
 jobs:
   verify:
-    name: Secret Scan, Typecheck, Tests & Build
+    name: Secret Scan, Migrations, Typecheck, Live DB Tests & Build
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_ephemeral_test_password
+          POSTGRES_DB: aura_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d aura_ci_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_DB_NAME: aura_ci_test
+      SQL_USER: postgres
+      SQL_PASSWORD: ci_ephemeral_test_password
+      SQL_ADMIN_USER: postgres
+      SQL_ADMIN_PASSWORD: ci_ephemeral_test_password
+      REQUIRE_LIVE_DB_TESTS: 'true'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Bun
+      - name: Set up Bun (pinned)
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.4.5'
 
       - name: Set up Node.js (runtime verification)
         uses: actions/setup-node@v4
@@ -36,10 +60,13 @@ jobs:
           test -d drizzle
           test "$(ls -1 drizzle/*.sql 2>/dev/null | wc -l)" -ge 1
 
+      - name: Apply Drizzle migrations against CI PostgreSQL
+        run: bun run db:migrate
+
       - name: TypeScript type check
         run: bun run lint
 
-      - name: Run automated test suites
+      - name: Run automated unit, security & live PostgreSQL test suites
         run: bun run test
 
       - name: Production frontend & server build

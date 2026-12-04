@@ -36,7 +36,8 @@ import {
   generateAnalysisPlan,
   runAutonomousAnalysis,
 } from '../lib/autonomousOrchestrator';
-import { enterprisePlatform } from '../lib/enterprisePlatformService';
+import { useAuth } from '../contexts/AuthContext';
+import { createSavedInsight } from '../lib/savedInsightsClient';
 
 interface AutonomousIntelligenceTabProps {
   dataset: DatasetState;
@@ -47,7 +48,10 @@ export const AutonomousIntelligenceTab: React.FC<AutonomousIntelligenceTabProps>
   dataset,
   onNavigateTab,
 }) => {
+  const { isAuthenticated, activeWorkspaceId, getIdToken } = useAuth();
   const [isRunning, setIsRunning] = useState(false);
+  const [savedInsightIds, setSavedInsightIds] = useState<Record<string, boolean>>({});
+  const [bookmarkFeedback, setBookmarkFeedback] = useState<string | null>(null);
   const [activeStageMessage, setActiveStageMessage] = useState<string>('');
   const [progressPct, setProgressPct] = useState<number>(0);
 
@@ -497,21 +501,49 @@ export const AutonomousIntelligenceTab: React.FC<AutonomousIntelligenceTabProps>
                       <span>Show Evidence &rarr;</span>
                     </button>
                     <button
-                      onClick={() => {
-                        enterprisePlatform.addBookmark(
-                          insight.title,
-                          'INSIGHT',
-                          insight.narrative,
-                          'autonomous',
-                          { insightId: insight.id }
+                      type="button"
+                      onClick={async () => {
+                        const token = isAuthenticated ? await getIdToken() : null;
+                        const res = await createSavedInsight(
+                          {
+                            workspaceId: activeWorkspaceId,
+                            datasetId: dataset.id || dataset.filename,
+                            title: insight.title,
+                            type: 'INSIGHT',
+                            preview: insight.narrative,
+                            targetTab: 'autonomous',
+                            payload: { insightId: insight.id },
+                          },
+                          { isAuthenticated, token }
                         );
-                        alert('Insight saved to My Analysis!');
+                        if (res.ok) {
+                          setSavedInsightIds((prev) => ({ ...prev, [insight.id]: true }));
+                          setBookmarkFeedback(
+                            res.source === 'POSTGRESQL'
+                              ? 'Saved insight to workspace database.'
+                              : 'Saved insight locally on this device.'
+                          );
+                        } else {
+                          setBookmarkFeedback(res.error || 'Could not save insight.');
+                        }
                       }}
-                      className="text-[#1a1a1a]/60 hover:text-[#1a1a1a] p-1 cursor-pointer"
-                      title="Pin to My Analysis"
+                      className={`p-1 cursor-pointer flex items-center space-x-1 ${
+                        savedInsightIds[insight.id]
+                          ? 'text-[#248a3d] font-bold'
+                          : 'text-[#1a1a1a]/60 hover:text-[#1a1a1a]'
+                      }`}
+                      title={
+                        savedInsightIds[insight.id]
+                          ? 'Saved to Saved Views'
+                          : 'Pin to Saved Views'
+                      }
                     >
                       <Bookmark className="w-3.5 h-3.5" />
+                      {savedInsightIds[insight.id] && <span className="text-[10px]">Saved</span>}
                     </button>
+                    {bookmarkFeedback && savedInsightIds[insight.id] && (
+                      <span className="text-[10px] text-[#248a3d]">{bookmarkFeedback}</span>
+                    )}
                   </div>
 
                   {/* Actions to jump to studios (Phase 42) */}

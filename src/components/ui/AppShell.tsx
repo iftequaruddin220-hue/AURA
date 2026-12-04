@@ -69,7 +69,6 @@ export const AURA_NAV_ITEMS: NavItemConfig[] = [
   { id: 'connectors', label: 'Connectors', group: 'Connect', icon: Plug, requiresDataset: false },
   // Administration
   { id: 'administration', label: 'Workspace Admin', group: 'Administration', icon: Building2, requiresDataset: false },
-  { id: 'control-center', label: 'Control Center', group: 'Administration', icon: PanelLeft, requiresDataset: true },
 ];
 
 const NAV_GROUPS: NavItemConfig['group'][] = [

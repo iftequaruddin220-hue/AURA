@@ -235,11 +235,37 @@ export const auditLogs = pgTable(
   ]
 );
 
+export const savedInsights = pgTable(
+  'saved_insights',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .references(() => workspaces.id, { onDelete: 'cascade' })
+      .notNull(),
+    userUid: text('user_uid')
+      .references(() => users.uid, { onDelete: 'cascade' })
+      .notNull(),
+    datasetId: text('dataset_id'),
+    title: text('title').notNull(),
+    insightType: text('insight_type').notNull().default('INSIGHT'),
+    preview: text('preview').notNull().default(''),
+    targetTab: text('target_tab').notNull().default('overview'),
+    payloadJson: jsonb('payload_json').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('saved_insights_workspace_updated_idx').on(table.workspaceId, table.updatedAt),
+    index('saved_insights_user_workspace_idx').on(table.userUid, table.workspaceId),
+  ]
+);
+
 export const usersRelations = relations(users, ({ many }) => ({
   workspaces: many(workspaces),
   memberships: many(workspaceMembers),
   datasets: many(datasets),
   dashboards: many(dashboards),
+  savedInsights: many(savedInsights),
 }));
 
 export const workspacesRelations = relations(workspaces, ({ one, many }) => ({
@@ -252,4 +278,5 @@ export const workspacesRelations = relations(workspaces, ({ one, many }) => ({
   dashboards: many(dashboards),
   jobs: many(jobs),
   invitations: many(invitations),
+  savedInsights: many(savedInsights),
 }));

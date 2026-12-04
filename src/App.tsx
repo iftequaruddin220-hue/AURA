@@ -7,7 +7,7 @@ import {
   Database,
   ShieldCheck,
 } from 'lucide-react';
-import { DatasetState, ActiveTab, RawRow, ColumnProfile, UserRole, ExecutiveBriefing } from './types';
+import { DatasetState, ActiveTab, RawRow, ColumnProfile, ExecutiveBriefing } from './types';
 import { profileColumns } from './lib/dataProfiler';
 import { auditDataQuality, cleanDataset, purgeDuplicates } from './lib/dataCleaner';
 import { detectDomain, buildStarSchema } from './lib/domainAndModeler';
@@ -24,6 +24,7 @@ import {
   loadDatasetsFromServer,
   deleteDatasetFromServer,
 } from './lib/storageEngine';
+import { isRestorableDataset } from './lib/datasetPersistence';
 import { postJson } from './lib/apiClient';
 import { createIndianAirlinesShowcaseRows } from './lib/infographicEngine';
 import { useAuth } from './contexts/AuthContext';
@@ -35,7 +36,6 @@ import { ErrorPanel } from './components/ui/ErrorPanel';
 import { StatusBadge } from './components/ui/StatusBadge';
 import { ExportModal } from './components/ExportModal';
 import { MergeFilesModal } from './components/MergeFilesModal';
-import { CommandPaletteModal } from './components/CommandPaletteModal';
 
 const OverviewTab = React.lazy(() => import('./components/OverviewTab').then((module) => ({ default: module.OverviewTab })));
 const DataViewTab = React.lazy(() => import('./components/DataViewTab').then((module) => ({ default: module.DataViewTab })));
@@ -53,39 +53,16 @@ const ForecastingTab = React.lazy(() => import('./components/ForecastingTab').th
 const ScenarioStudioTab = React.lazy(() => import('./components/ScenarioStudioTab').then((module) => ({ default: module.ScenarioStudioTab })));
 const ConnectorsTab = React.lazy(() => import('./components/ConnectorsTab').then((module) => ({ default: module.ConnectorsTab })));
 const ExecutiveReportTab = React.lazy(() => import('./components/ExecutiveReportTab').then((module) => ({ default: module.ExecutiveReportTab })));
-const ControlCenterTab = React.lazy(() => import('./components/ControlCenterTab').then((module) => ({ default: module.ControlCenterTab })));
 const AutonomousIntelligenceTab = React.lazy(() => import('./components/AutonomousIntelligenceTab').then((module) => ({ default: module.AutonomousIntelligenceTab })));
 const ValidationCenterTab = React.lazy(() => import('./components/ValidationCenterTab').then((module) => ({ default: module.ValidationCenterTab })));
 const AdministrationTab = React.lazy(() => import('./components/AdministrationTab').then((module) => ({ default: module.AdministrationTab })));
 const MyAnalysisTab = React.lazy(() => import('./components/MyAnalysisTab').then((module) => ({ default: module.MyAnalysisTab })));
 
-function isRestorableDataset(value: unknown): value is DatasetState {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const candidate = value as Partial<DatasetState>;
-  const isRowArray = (rows: unknown): rows is RawRow[] =>
-    Array.isArray(rows) && rows.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row));
-
-  return typeof candidate.filename === 'string'
-    && candidate.filename.length > 0
-    && isRowArray(candidate.rawRows)
-    && isRowArray(candidate.cleanedRows)
-    && Array.isArray(candidate.columnProfiles)
-    && Array.isArray(candidate.qualityIssues)
-    && Array.isArray(candidate.transformationLog)
-    && Array.isArray(candidate.kpis)
-    && candidate.qualityReport !== null
-    && typeof candidate.qualityReport === 'object'
-    && candidate.model !== null
-    && typeof candidate.model === 'object'
-    && candidate.domain !== null
-    && typeof candidate.domain === 'object';
-}
-
 export default function App() {
   const {
     isAuthenticated,
     isLoading: authLoading,
-    profile,
+    activeRole,
     activeWorkspaceId,
     getIdToken,
   } = useAuth();
@@ -98,20 +75,10 @@ export default function App() {
   const [isAnalyzingAi, setIsAnalyzingAi] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
-  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
-  const [currentRole, setCurrentRole] = useState<UserRole>('Viewer');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const dropFileInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (profile?.role) {
-      setCurrentRole(profile.role);
-    } else if (!isAuthenticated) {
-      setCurrentRole('Viewer');
-    }
-  }, [profile?.role, isAuthenticated]);
 
   // Active dataset derived from multi-dataset workspace
   const dataset = useMemo(() => {
@@ -662,18 +629,6 @@ export default function App() {
     setActiveTab('dashboard');
   }, [processRawData]);
 
-  // Global keyboard shortcut for Command Palette
-  React.useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setIsCommandPaletteOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
-
   const activeDatasetIndex = useMemo(() => {
     if (!datasets.length) return 0;
     const idx = datasets.findIndex((d) => d.filename === activeDatasetId);
@@ -777,7 +732,7 @@ export default function App() {
             fallback={<div className="py-16 text-center text-sm text-[#667085]">Loading workspace module…</div>}
           >
             {activeTab === 'administration' && (
-              <AdministrationTab currentRole={currentRole} onRoleChange={setCurrentRole} />
+              <AdministrationTab currentRole={activeRole ?? 'Viewer'} />
             )}
             {activeTab === 'connectors' && (
               <Card padding="lg" className="space-y-3">
@@ -998,12 +953,8 @@ export default function App() {
 
               {activeTab === 'validation' && <ValidationCenterTab dataset={dataset} />}
 
-              {activeTab === 'control-center' && (
-                <ControlCenterTab currentRole={currentRole} onRoleChange={setCurrentRole} />
-              )}
-
               {activeTab === 'administration' && (
-                <AdministrationTab currentRole={currentRole} onRoleChange={setCurrentRole} />
+                <AdministrationTab currentRole={activeRole ?? 'Viewer'} />
               )}
 
               {activeTab === 'my-analysis' && (
@@ -1015,16 +966,6 @@ export default function App() {
           </React.Suspense>
         )}
       </AppShell>
-
-      {/* Legacy Command Palette kept accessible if triggered */}
-      {dataset && (
-        <CommandPaletteModal
-          isOpen={isCommandPaletteOpen}
-          onClose={() => setIsCommandPaletteOpen(false)}
-          onSelectTab={setActiveTab}
-          dataset={dataset}
-        />
-      )}
 
       {/* Export Modal */}
       {dataset && (

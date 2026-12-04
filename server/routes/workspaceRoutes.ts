@@ -12,10 +12,17 @@ import {
   historicalBaselines,
   invitations,
   jobs,
+  savedInsights,
   workspaceMembers,
   workspaces,
 } from '../../src/db/schema.ts';
 import { getUserWorkspaceRole } from '../../src/db/users.ts';
+import {
+  buildNormalizedPersistedDataset,
+  deserializeDatasetFromServer,
+  saveDatasetRequestSchema,
+  type SaveDatasetRequestInput,
+} from '../../src/lib/datasetPersistence.ts';
 import { ROLE_PERMISSIONS } from '../../src/lib/rbacEngine.ts';
 import type { UserRole } from '../../src/types.ts';
 import { AuthRequest, hasMinimumRole, requireAuth } from '../middleware/auth.ts';
@@ -201,40 +208,8 @@ workspaceRouter.post('/workspaces', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. Datasets (PostgreSQL Authoritative, Staged Chunk Uploads, Normalized Zod)
+// 3. Datasets (PostgreSQL Authoritative, Versioned Contract, Atomic Tenant Writes)
 // ---------------------------------------------------------------------------
-const saveDatasetSchema = z.object({
-  id: z.string().trim().min(1).max(120).optional(),
-  workspaceId: z.string().trim().min(1).max(120).optional(),
-  filename: z.string().trim().min(1).max(180),
-  cleanedRows: z.array(z.record(z.string(), z.unknown())).optional().default([]),
-  columnProfiles: z.array(z.record(z.string(), z.unknown())).optional().default([]),
-  storageMode: z.enum(['INLINE_JSON', 'CHUNKED_DB']).optional().default('INLINE_JSON'),
-  totalRowCount: z.number().int().min(0).optional(),
-  chunkCount: z.number().int().min(0).max(500).optional().default(0),
-  expectedByteSize: z.number().int().min(0).max(100_000_000).optional().default(0),
-  checksum: z.string().trim().max(128).optional().nullable(),
-  // Normalized DatasetState analytical artifacts (explicit allowlist; unknown keys stripped)
-  rowCount: z.number().int().min(0).optional(),
-  columnCount: z.number().int().min(0).optional(),
-  uploadedAt: z.string().max(80).optional(),
-  domain: z.unknown().optional(),
-  cleaningActions: z.array(z.unknown()).max(500).optional(),
-  qualityIssues: z.array(z.unknown()).max(500).optional(),
-  dataQualityScore: z.number().min(0).max(100).optional(),
-  kpis: z.array(z.unknown()).max(200).optional(),
-  executiveSummary: z.unknown().optional(),
-  anomalies: z.array(z.unknown()).max(500).optional(),
-  correlations: z.array(z.unknown()).max(500).optional(),
-  segments: z.array(z.unknown()).max(500).optional(),
-  rootCauseInsights: z.array(z.unknown()).max(200).optional(),
-  forecasts: z.array(z.unknown()).max(200).optional(),
-  semanticModel: z.unknown().optional(),
-  dataModel: z.unknown().optional(),
-  qualityGateReport: z.unknown().optional(),
-  sourceMetadata: z.unknown().optional(),
-});
-
 const saveDatasetChunkSchema = z.object({
   workspaceId: z.string().trim().min(1).max(120).optional(),
   chunkIndex: z.number().int().min(0).max(500),
@@ -246,35 +221,120 @@ const finalizeDatasetSchema = z.object({
   checksum: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
 });
 
-function buildNormalizedDatasetPayload(
-  datasetId: string,
-  parsed: z.infer<typeof saveDatasetSchema>,
-  effectiveRowCount: number
-): Record<string, unknown> {
+export class CrossTenantWriteConflictError extends Error {
+  constructor(resourceType: 'DATASET' | 'DASHBOARD') {
+    super(`Forbidden: cannot overwrite ${resourceType.toLowerCase()} in another tenant workspace.`);
+    this.name = 'CrossTenantWriteConflictError';
+  }
+}
+
+/**
+ * Atomic workspace-scoped dataset write: eliminates TOCTOU cross-workspace overwrite races.
+ * Uses server-issued IDs for new records, or atomic UPDATE WHERE (id, workspace_id) + INSERT ON CONFLICT DO NOTHING.
+ */
+export async function upsertWorkspaceDatasetAtomic(params: {
+  parsed: SaveDatasetRequestInput;
+  workspaceId: string;
+  actorUid: string;
+  actorEmail: string;
+  actorRole: string;
+}) {
+  const { parsed, workspaceId, actorUid, actorEmail, actorRole } = params;
+  const suppliedId = parsed.id?.trim();
+  const datasetId = suppliedId || `ds-${crypto.randomBytes(8).toString('hex')}`;
+
+  const effectiveRowCount =
+    parsed.storageMode === 'CHUNKED_DB' && parsed.totalRowCount !== undefined
+      ? parsed.totalRowCount
+      : parsed.cleanedRows.length;
+
+  const normalizedPayload = buildNormalizedPersistedDataset(datasetId, parsed, effectiveRowCount);
+  const serializedInline = JSON.stringify(normalizedPayload);
+  const inlineByteSize = Buffer.byteLength(serializedInline, 'utf8');
+  const isChunked = parsed.storageMode === 'CHUNKED_DB';
+  const initialUploadState = isChunked ? 'UPLOADING' : 'READY';
+  const expectedByteSize = isChunked ? parsed.expectedByteSize : inlineByteSize;
+  const finalChecksum = isChunked ? parsed.checksum ?? null : sha256Hex(serializedInline);
+  const now = new Date();
+
+  await db.transaction(async (tx) => {
+    const updateValues = {
+      filename: parsed.filename,
+      rowCount: effectiveRowCount,
+      columnCount: parsed.columnProfiles.length,
+      storageMode: parsed.storageMode,
+      uploadState: initialUploadState,
+      chunkCount: 0,
+      expectedChunkCount: isChunked ? parsed.chunkCount : 0,
+      expectedRowCount: effectiveRowCount,
+      expectedByteSize,
+      checksum: finalChecksum,
+      schemaJson: parsed.columnProfiles,
+      payloadJson: normalizedPayload,
+      updatedAt: now,
+    };
+
+    const insertValues = {
+      id: datasetId,
+      workspaceId,
+      ownerUid: actorUid,
+      ...updateValues,
+    };
+
+    if (suppliedId) {
+      // Step 1: Atomic workspace-scoped UPDATE (only matches if owned by caller's workspace)
+      const updated = await tx
+        .update(datasets)
+        .set(updateValues)
+        .where(and(eq(datasets.id, datasetId), eq(datasets.workspaceId, workspaceId)))
+        .returning({ id: datasets.id });
+
+      if (updated.length === 0) {
+        // Step 2: Atomic INSERT with conflict guard — if another workspace already holds `id`, DO NOTHING
+        const inserted = await tx
+          .insert(datasets)
+          .values(insertValues)
+          .onConflictDoNothing({ target: datasets.id })
+          .returning({ id: datasets.id });
+
+        if (inserted.length === 0) {
+          throw new CrossTenantWriteConflictError('DATASET');
+        }
+      }
+    } else {
+      await tx.insert(datasets).values(insertValues);
+    }
+
+    if (isChunked) {
+      await tx
+        .delete(datasetChunks)
+        .where(and(eq(datasetChunks.datasetId, datasetId), eq(datasetChunks.workspaceId, workspaceId)));
+    }
+
+    if (!isChunked) {
+      await recordServerAuditLog(
+        {
+          workspaceId,
+          actorUid,
+          actorEmail,
+          actorRole,
+          action: 'SAVE_DATASET',
+          targetType: 'DATASET',
+          targetId: datasetId,
+          details: `Saved dataset "${parsed.filename}" (${effectiveRowCount} rows, mode=INLINE_JSON, schemaVersion=1).`,
+        },
+        { tx }
+      );
+    }
+  });
+
   return {
     id: datasetId,
-    filename: parsed.filename,
-    rowCount: effectiveRowCount,
-    columnCount: parsed.columnProfiles.length || parsed.columnCount || 0,
-    uploadedAt: parsed.uploadedAt || new Date().toISOString(),
-    cleanedRows: parsed.storageMode === 'CHUNKED_DB' ? [] : parsed.cleanedRows,
-    rawRows: [],
-    columnProfiles: parsed.columnProfiles,
-    domain: parsed.domain ?? null,
-    cleaningActions: parsed.cleaningActions ?? [],
-    qualityIssues: parsed.qualityIssues ?? [],
-    dataQualityScore: parsed.dataQualityScore ?? null,
-    kpis: parsed.kpis ?? [],
-    executiveSummary: parsed.executiveSummary ?? null,
-    anomalies: parsed.anomalies ?? [],
-    correlations: parsed.correlations ?? [],
-    segments: parsed.segments ?? [],
-    rootCauseInsights: parsed.rootCauseInsights ?? [],
-    forecasts: parsed.forecasts ?? [],
-    semanticModel: parsed.semanticModel ?? null,
-    dataModel: parsed.dataModel ?? null,
-    qualityGateReport: parsed.qualityGateReport ?? null,
-    sourceMetadata: parsed.sourceMetadata ?? null,
+    workspaceId,
+    storageMode: parsed.storageMode,
+    uploadState: initialUploadState,
+    status: isChunked ? 'STAGING' : 'SAVED',
+    updatedAt: now.toISOString(),
   };
 }
 
@@ -353,26 +413,25 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
       const chunks = await db
         .select({ rowsJson: datasetChunks.rowsJson })
         .from(datasetChunks)
-        .where(eq(datasetChunks.datasetId, record.id))
+        .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
         .orderBy(asc(datasetChunks.chunkIndex));
 
       const reassembledRows = chunks.flatMap((c) => (Array.isArray(c.rowsJson) ? c.rowsJson : []));
-      const basePayload =
-        record.payloadJson && typeof record.payloadJson === 'object'
-          ? (record.payloadJson as Record<string, unknown>)
-          : {};
-      return res.json({
-        ...basePayload,
+      const restored = deserializeDatasetFromServer(record.payloadJson, {
         id: record.id,
-        cleanedRows: reassembledRows,
+        reassembledRows,
       });
+      if (!restored) {
+        return res.status(500).json({ error: 'Stored dataset payload could not be restored.' });
+      }
+      return res.json(restored);
     }
 
-    const payload =
-      record.payloadJson && typeof record.payloadJson === 'object'
-        ? (record.payloadJson as Record<string, unknown>)
-        : {};
-    res.json({ ...payload, id: record.id });
+    const restored = deserializeDatasetFromServer(record.payloadJson, { id: record.id });
+    if (!restored) {
+      return res.status(500).json({ error: 'Stored dataset payload could not be restored.' });
+    }
+    res.json(restored);
   } catch (error) {
     console.error('Failed to fetch dataset:', error);
     res.status(500).json({ error: 'Failed to load dataset.' });
@@ -380,7 +439,7 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
 });
 
 workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
-  const parsed = saveDatasetSchema.safeParse(req.body);
+  const parsed = saveDatasetRequestSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
       error: 'Invalid dataset payload.',
@@ -401,97 +460,19 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to save datasets.' });
     }
 
-    const datasetId = parsed.data.id || `ds-${crypto.randomBytes(8).toString('hex')}`;
-
-    const [existing] = await db.select().from(datasets).where(eq(datasets.id, datasetId)).limit(1);
-    if (existing && existing.workspaceId !== targetWorkspaceId) {
-      return res.status(403).json({ error: 'Forbidden: cannot overwrite dataset in another tenant workspace.' });
-    }
-
-    const effectiveRowCount =
-      parsed.data.storageMode === 'CHUNKED_DB' && parsed.data.totalRowCount !== undefined
-        ? parsed.data.totalRowCount
-        : parsed.data.cleanedRows.length;
-
-    const normalizedPayload = buildNormalizedDatasetPayload(datasetId, parsed.data, effectiveRowCount);
-    const serializedInline = JSON.stringify(normalizedPayload);
-    const inlineByteSize = Buffer.byteLength(serializedInline, 'utf8');
-    const isChunked = parsed.data.storageMode === 'CHUNKED_DB';
-    const initialUploadState = isChunked ? 'UPLOADING' : 'READY';
-    const expectedByteSize = isChunked ? parsed.data.expectedByteSize : inlineByteSize;
-    const finalChecksum = isChunked ? parsed.data.checksum ?? null : sha256Hex(serializedInline);
-
-    const now = new Date();
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(datasets)
-        .values({
-          id: datasetId,
-          workspaceId: targetWorkspaceId,
-          ownerUid: user.uid,
-          filename: parsed.data.filename,
-          rowCount: effectiveRowCount,
-          columnCount: parsed.data.columnProfiles.length,
-          storageMode: parsed.data.storageMode,
-          uploadState: initialUploadState,
-          chunkCount: isChunked ? 0 : 0,
-          expectedChunkCount: isChunked ? parsed.data.chunkCount : 0,
-          expectedRowCount: effectiveRowCount,
-          expectedByteSize,
-          checksum: finalChecksum,
-          schemaJson: parsed.data.columnProfiles,
-          payloadJson: normalizedPayload,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: datasets.id,
-          set: {
-            filename: parsed.data.filename,
-            rowCount: effectiveRowCount,
-            columnCount: parsed.data.columnProfiles.length,
-            storageMode: parsed.data.storageMode,
-            uploadState: initialUploadState,
-            chunkCount: 0,
-            expectedChunkCount: isChunked ? parsed.data.chunkCount : 0,
-            expectedRowCount: effectiveRowCount,
-            expectedByteSize,
-            checksum: finalChecksum,
-            schemaJson: parsed.data.columnProfiles,
-            payloadJson: normalizedPayload,
-            updatedAt: now,
-          },
-        });
-
-      if (isChunked) {
-        await tx.delete(datasetChunks).where(eq(datasetChunks.datasetId, datasetId));
-      }
-
-      if (!isChunked) {
-        await recordServerAuditLog(
-          {
-            workspaceId: targetWorkspaceId,
-            actorUid: user.uid,
-            actorEmail: user.email,
-            actorRole: role,
-            action: 'SAVE_DATASET',
-            targetType: 'DATASET',
-            targetId: datasetId,
-            details: `Saved dataset "${parsed.data.filename}" (${effectiveRowCount} rows, mode=INLINE_JSON).`,
-          },
-          { tx }
-        );
-      }
-    });
-
-    res.status(201).json({
-      id: datasetId,
+    const result = await upsertWorkspaceDatasetAtomic({
+      parsed: parsed.data,
       workspaceId: targetWorkspaceId,
-      storageMode: parsed.data.storageMode,
-      uploadState: initialUploadState,
-      status: isChunked ? 'STAGING' : 'SAVED',
-      updatedAt: now.toISOString(),
+      actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
     });
+
+    res.status(201).json(result);
   } catch (error) {
+    if (error instanceof CrossTenantWriteConflictError) {
+      return res.status(403).json({ error: error.message });
+    }
     console.error('Failed to persist dataset:', error);
     res.status(500).json({ error: 'Failed to save dataset.' });
   }
@@ -1333,15 +1314,81 @@ workspaceRouter.post('/connectors/:id/test', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 8. Authenticated Dashboard Persistence (PostgreSQL Tenant-Isolated)
+// 8. Authenticated Dashboard Persistence (Atomic Tenant-Isolated Writes)
 // ---------------------------------------------------------------------------
 const saveDashboardSchema = z.object({
-  id: z.string().trim().min(1).max(140),
+  id: z.string().trim().min(1).max(140).optional(),
   workspaceId: z.string().trim().min(1).max(120).optional(),
   datasetKey: z.string().trim().min(1).max(200),
   name: z.string().trim().min(1).max(180),
   definitionJson: z.record(z.string(), z.unknown()),
 });
+
+export async function upsertWorkspaceDashboardAtomic(params: {
+  id?: string;
+  workspaceId: string;
+  ownerUid: string;
+  datasetKey: string;
+  name: string;
+  definitionJson: Record<string, unknown>;
+}) {
+  const suppliedId = params.id?.trim();
+  const dashboardId = suppliedId || `dash-${crypto.randomBytes(6).toString('hex')}`;
+  const now = new Date();
+
+  return db.transaction(async (tx) => {
+    if (suppliedId) {
+      const updated = await tx
+        .update(dashboards)
+        .set({
+          datasetKey: params.datasetKey,
+          name: params.name,
+          definitionJson: params.definitionJson,
+          updatedAt: now,
+        })
+        .where(and(eq(dashboards.id, dashboardId), eq(dashboards.workspaceId, params.workspaceId)))
+        .returning();
+
+      if (updated.length > 0) {
+        return updated[0];
+      }
+
+      const inserted = await tx
+        .insert(dashboards)
+        .values({
+          id: dashboardId,
+          workspaceId: params.workspaceId,
+          datasetKey: params.datasetKey,
+          ownerUid: params.ownerUid,
+          name: params.name,
+          definitionJson: params.definitionJson,
+          updatedAt: now,
+        })
+        .onConflictDoNothing({ target: dashboards.id })
+        .returning();
+
+      if (inserted.length === 0) {
+        throw new CrossTenantWriteConflictError('DASHBOARD');
+      }
+      return inserted[0];
+    }
+
+    const [inserted] = await tx
+      .insert(dashboards)
+      .values({
+        id: dashboardId,
+        workspaceId: params.workspaceId,
+        datasetKey: params.datasetKey,
+        ownerUid: params.ownerUid,
+        name: params.name,
+        definitionJson: params.definitionJson,
+        updatedAt: now,
+      })
+      .returning();
+
+    return inserted;
+  });
+}
 
 workspaceRouter.get('/dashboards', async (req: AuthRequest, res) => {
   try {
@@ -1377,7 +1424,7 @@ workspaceRouter.get('/dashboards', async (req: AuthRequest, res) => {
 workspaceRouter.post('/dashboards', async (req: AuthRequest, res) => {
   const parsed = saveDashboardSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Valid dashboard id, datasetKey, name, and definitionJson are required.' });
+    return res.status(400).json({ error: 'Valid dashboard datasetKey, name, and definitionJson are required.' });
   }
   const user = req.authUser!;
   const targetWorkspaceId = parsed.data.workspaceId || user.defaultWorkspaceId;
@@ -1388,43 +1435,164 @@ workspaceRouter.post('/dashboards', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to save dashboards.' });
     }
 
-    const [existing] = await db.select().from(dashboards).where(eq(dashboards.id, parsed.data.id)).limit(1);
-    if (existing && existing.workspaceId !== targetWorkspaceId) {
-      return res.status(403).json({ error: 'Forbidden: cannot overwrite dashboard in another workspace.' });
-    }
-
-    const now = new Date();
-    const [saved] = await db
-      .insert(dashboards)
-      .values({
-        id: parsed.data.id,
-        workspaceId: targetWorkspaceId,
-        datasetKey: parsed.data.datasetKey,
-        ownerUid: user.uid,
-        name: parsed.data.name,
-        definitionJson: parsed.data.definitionJson,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: dashboards.id,
-        set: {
-          datasetKey: parsed.data.datasetKey,
-          name: parsed.data.name,
-          definitionJson: parsed.data.definitionJson,
-          updatedAt: now,
-        },
-      })
-      .returning();
+    const saved = await upsertWorkspaceDashboardAtomic({
+      id: parsed.data.id,
+      workspaceId: targetWorkspaceId,
+      ownerUid: user.uid,
+      datasetKey: parsed.data.datasetKey,
+      name: parsed.data.name,
+      definitionJson: parsed.data.definitionJson,
+    });
 
     res.status(201).json({ dashboard: saved });
   } catch (error) {
+    if (error instanceof CrossTenantWriteConflictError) {
+      return res.status(403).json({ error: error.message });
+    }
     console.error('Failed to save dashboard:', error);
     res.status(500).json({ error: 'Failed to save dashboard.' });
   }
 });
 
 // ---------------------------------------------------------------------------
-// 9. Server-Side Audit Logs
+// 9. Saved Insights API (PostgreSQL Workspace-Isolated Bookmarks)
+// ---------------------------------------------------------------------------
+const createSavedInsightSchema = z.object({
+  workspaceId: z.string().trim().min(1).max(120).optional(),
+  datasetId: z.string().trim().max(180).optional().nullable(),
+  title: z.string().trim().min(1).max(200),
+  insightType: z
+    .enum(['INSIGHT', 'METRIC', 'DASHBOARD_STATE', 'QUESTION', 'SCENARIO', 'FORECAST'])
+    .default('INSIGHT'),
+  preview: z.string().trim().max(1000).optional().default(''),
+  targetTab: z.string().trim().min(1).max(60).default('overview'),
+  payload: z.record(z.string(), z.unknown()).optional().default({}),
+});
+
+workspaceRouter.get('/saved-insights', async (req: AuthRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const wsIds = await getAccessibleWorkspaceIds(user.uid);
+    if (!wsIds.length) return res.json({ savedInsights: [] });
+
+    const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : null;
+    if (requestedWs && !wsIds.includes(requestedWs)) {
+      return res.status(403).json({ error: 'Forbidden: cross-tenant saved insights access denied.' });
+    }
+
+    const datasetId = typeof req.query.datasetId === 'string' ? req.query.datasetId : null;
+    const filterIds = requestedWs ? [requestedWs] : wsIds;
+
+    const rows = await db
+      .select()
+      .from(savedInsights)
+      .where(
+        datasetId
+          ? and(inArray(savedInsights.workspaceId, filterIds), eq(savedInsights.datasetId, datasetId))
+          : inArray(savedInsights.workspaceId, filterIds)
+      )
+      .orderBy(desc(savedInsights.updatedAt))
+      .limit(100);
+
+    res.json({ savedInsights: rows });
+  } catch (error) {
+    console.error('Failed to list saved insights:', error);
+    res.status(500).json({ error: 'Failed to load saved insights.' });
+  }
+});
+
+workspaceRouter.post('/saved-insights', async (req: AuthRequest, res) => {
+  const parsed = createSavedInsightSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Valid insight title and metadata are required.' });
+  }
+  const user = req.authUser!;
+  const targetWorkspaceId = parsed.data.workspaceId || user.defaultWorkspaceId;
+
+  try {
+    const role = await getUserWorkspaceRole(targetWorkspaceId, user.uid);
+    if (!role) {
+      return res.status(403).json({ error: 'Forbidden: workspace membership required to save insights.' });
+    }
+
+    const id = `ins-${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date();
+    const [created] = await db
+      .insert(savedInsights)
+      .values({
+        id,
+        workspaceId: targetWorkspaceId,
+        userUid: user.uid,
+        datasetId: parsed.data.datasetId ?? null,
+        title: parsed.data.title,
+        insightType: parsed.data.insightType,
+        preview: parsed.data.preview,
+        targetTab: parsed.data.targetTab,
+        payloadJson: parsed.data.payload,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+
+    await recordServerAuditLog({
+      workspaceId: targetWorkspaceId,
+      actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
+      action: 'SAVE_INSIGHT',
+      targetType: 'SAVED_INSIGHT',
+      targetId: id,
+      details: `Bookmarked ${parsed.data.insightType}: "${parsed.data.title}".`,
+    });
+
+    res.status(201).json({ savedInsight: created });
+  } catch (error) {
+    console.error('Failed to save insight:', error);
+    res.status(500).json({ error: 'Failed to save insight.' });
+  }
+});
+
+workspaceRouter.delete('/saved-insights/:id', async (req: AuthRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const [record] = await db
+      .select()
+      .from(savedInsights)
+      .where(eq(savedInsights.id, req.params.id))
+      .limit(1);
+
+    if (!record) return res.status(404).json({ error: 'Saved insight not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    const canDelete = role && (record.userUid === user.uid || hasMinimumRole(role, 'Admin'));
+    if (!canDelete) {
+      return res.status(403).json({ error: 'Forbidden: cannot delete another user or workspace saved insight.' });
+    }
+
+    await db
+      .delete(savedInsights)
+      .where(and(eq(savedInsights.id, record.id), eq(savedInsights.workspaceId, record.workspaceId)));
+
+    await recordServerAuditLog({
+      workspaceId: record.workspaceId,
+      actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
+      action: 'DELETE_SAVED_INSIGHT',
+      targetType: 'SAVED_INSIGHT',
+      targetId: record.id,
+      details: `Removed saved insight "${record.title}".`,
+    });
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Failed to delete saved insight:', error);
+    res.status(500).json({ error: 'Failed to delete saved insight.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. Server-Side Audit Logs
 // ---------------------------------------------------------------------------
 workspaceRouter.get('/audit-logs', async (req: AuthRequest, res) => {
   try {

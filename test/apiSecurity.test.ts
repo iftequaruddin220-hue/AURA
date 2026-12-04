@@ -27,13 +27,36 @@ import {
   validateSafeExternalHost,
 } from '../server/services/connectorProbeService.ts';
 import { aiRouter, validateGeneratedCode } from '../server/routes/aiRoutes.ts';
+import {
+  CrossTenantWriteConflictError,
+  upsertWorkspaceDashboardAtomic,
+  upsertWorkspaceDatasetAtomic,
+} from '../server/routes/workspaceRoutes.ts';
 import { scanPii, maskPiiValue } from '../src/lib/piiDetector.ts';
 import { computeDataDrift, createBaselineSnapshot } from '../src/lib/connectorEngine.ts';
-import { chunkRowsByUtf8Bytes, measureUtf8Bytes } from '../src/lib/storageEngine.ts';
+import {
+  chunkRowsByUtf8Bytes,
+  computeSha256Hex,
+  measureUtf8Bytes,
+} from '../src/lib/storageEngine.ts';
+import {
+  buildNormalizedPersistedDataset,
+  deserializeDatasetFromServer,
+  isRestorableDataset,
+  saveDatasetRequestSchema,
+  serializeDatasetForServer,
+} from '../src/lib/datasetPersistence.ts';
 import { calculateDataTrustScore } from '../src/lib/autonomousOrchestrator.ts';
 import { evaluateProductionQualityGate } from '../src/lib/productionQualityGate.ts';
 import { db, isDatabaseConfigured, pool } from '../src/db/index.ts';
-import { datasets, datasetChunks, users, workspaceMembers } from '../src/db/schema.ts';
+import {
+  dashboards,
+  datasets,
+  datasetChunks,
+  savedInsights,
+  users,
+  workspaceMembers,
+} from '../src/db/schema.ts';
 import { getOrCreateUser } from '../src/db/users.ts';
 import { scanTextForSecrets } from '../scripts/checkSecrets.mjs';
 import type { ColumnProfile, DatasetState } from '../src/types.ts';
@@ -223,6 +246,8 @@ async function runTests() {
       { method: 'POST', path: '/api/v1/invitations', body: { email: 'a@b.com', role: 'Admin' } },
       { method: 'GET', path: '/api/v1/connectors' },
       { method: 'GET', path: '/api/v1/baselines' },
+      { method: 'GET', path: '/api/v1/saved-insights' },
+      { method: 'POST', path: '/api/v1/saved-insights', body: { title: 'Pinned KPI' } },
       { method: 'GET', path: '/api/v1/audit-logs' },
       { method: 'POST', path: '/api/analyze', body: { datasetSummary: { filename: 'a.csv' } } },
       { method: 'POST', path: '/api/ask', body: { question: 'Total revenue?', context: {} } },
@@ -628,10 +653,77 @@ async function runTests() {
     );
 
     // -----------------------------------------------------------------------
-    // SUITE 13: Live PostgreSQL Transactional Integration Tests
+    // SUITE 12B: Versioned Dataset Persistence, Legacy Migration & Strict SHA-256
+    // -----------------------------------------------------------------------
+    console.log('\n▶ SUITE 12B: Versioned Dataset Contract, Legacy Migration & Strict SHA-256');
+    const serializedInline = serializeDatasetForServer(fixture, { omitRows: false });
+    const parsedRequest = saveDatasetRequestSchema.parse({
+      ...serializedInline,
+      storageMode: 'INLINE_JSON',
+    });
+    const normalizedRecord = buildNormalizedPersistedDataset('ds-roundtrip-1', parsedRequest, 3);
+    const restoredInline = deserializeDatasetFromServer(normalizedRecord, { id: 'ds-roundtrip-1' });
+    assert(
+      restoredInline !== null &&
+        isRestorableDataset(restoredInline) &&
+        restoredInline.qualityReport.healthScore === 'EXCELLENT' &&
+        restoredInline.model.factTable.name === 'Fact_Sales' &&
+        restoredInline.domain.inferredDomain === 'Sales' &&
+        restoredInline.cleanedRows.length === 3,
+      'Inline PersistedDataset v1 round-trips completely through serializer, Zod validator, and isRestorableDataset'
+    );
+
+    const legacyPreV1Payload = {
+      id: 'ds-legacy-1',
+      filename: 'legacy_sales.csv',
+      cleanedRows: [{ region: 'North', revenue: 500 }],
+      columnProfiles: fixture.columnProfiles,
+      cleaningActions: [],
+      qualityIssues: [],
+      kpis: [],
+      domain: null,
+    };
+    const migratedLegacy = deserializeDatasetFromServer(legacyPreV1Payload, { id: 'ds-legacy-1' });
+    assert(
+      migratedLegacy !== null &&
+        isRestorableDataset(migratedLegacy) &&
+        migratedLegacy.qualityReport.rowCount === 1 &&
+        migratedLegacy.model.factTable.name === 'Fact_legacy_sales' &&
+        migratedLegacy.transformationLog.length === 0,
+      'Legacy pre-v1 PostgreSQL dataset payload migrates cleanly into a restorable DatasetState'
+    );
+
+    const realSha = await computeSha256Hex('aura-integrity-check');
+    const nodeSha = crypto.createHash('sha256').update('aura-integrity-check', 'utf8').digest('hex');
+    assert(realSha === nodeSha, 'computeSha256Hex matches genuine Node SHA-256 digest');
+
+    const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    let shaUnavailableThrew = false;
+    try {
+      Object.defineProperty(globalThis, 'crypto', {
+        value: {},
+        configurable: true,
+        writable: true,
+      });
+      await computeSha256Hex('must-fail-without-subtle');
+    } catch (err) {
+      shaUnavailableThrew =
+        err instanceof Error && err.message.includes('crypto.subtle');
+    } finally {
+      if (cryptoDescriptor) {
+        Object.defineProperty(globalThis, 'crypto', cryptoDescriptor);
+      }
+    }
+    assert(
+      shaUnavailableThrew,
+      'computeSha256Hex rejects loudly when crypto.subtle is unavailable (no fake FNV fallback)'
+    );
+
+    // -----------------------------------------------------------------------
+    // SUITE 13: Live PostgreSQL Transactional & Multi-Tenant Integration Tests
     // -----------------------------------------------------------------------
     if (isDatabaseConfigured() && readyBody.databaseReachable) {
-      console.log('\n▶ SUITE 13: Live PostgreSQL Transactional Integration Tests');
+      console.log('\n▶ SUITE 13: Live PostgreSQL Transactional & Multi-Tenant Integration Tests');
       const runSuffix = crypto.randomBytes(4).toString('hex');
       const ownerUid = `test-owner-${runSuffix}`;
       const inviteeUid = `test-invitee-${runSuffix}`;
@@ -691,45 +783,240 @@ async function runTests() {
           'Invitation transaction persisted workspace membership role cleanly'
         );
 
-        // 13C: Staged chunked dataset upload state visibility (UPLOADING hidden from READY query)
-        await db.insert(datasets).values({
+        // 13C: Staged chunked dataset upload state visibility + full chunked round-trip
+        const chunkedPayload = saveDatasetRequestSchema.parse({
+          ...serializeDatasetForServer(fixture, { omitRows: true }),
           id: stagedDatasetId,
-          workspaceId: ownerRecord.defaultWorkspaceId,
-          ownerUid,
-          filename: 'staged_test.csv',
-          rowCount: 2,
-          columnCount: 2,
           storageMode: 'CHUNKED_DB',
-          uploadState: 'UPLOADING',
-          chunkCount: 0,
-          expectedChunkCount: 1,
-          expectedRowCount: 2,
-          expectedByteSize: 64,
-          payloadJson: { filename: 'staged_test.csv', cleanedRows: [] },
+          totalRowCount: fixture.cleanedRows.length,
+          chunkCount: 2,
+          expectedByteSize: 256,
         });
-        await db.insert(datasetChunks).values({
-          datasetId: stagedDatasetId,
+        await upsertWorkspaceDatasetAtomic({
+          parsed: chunkedPayload,
           workspaceId: ownerRecord.defaultWorkspaceId,
-          chunkIndex: 0,
-          rowCount: 2,
-          byteSize: 64,
-          chunkHash: crypto.createHash('sha256').update('[{"a":1},{"a":2}]').digest('hex'),
-          rowsJson: [{ a: 1 }, { a: 2 }],
+          actorUid: ownerUid,
+          actorEmail: ownerEmail,
+          actorRole: 'Owner',
         });
 
-        const readyDatasets = await db
+        const chunk0 = fixture.cleanedRows.slice(0, 2);
+        const chunk1 = fixture.cleanedRows.slice(2);
+        await db.insert(datasetChunks).values([
+          {
+            datasetId: stagedDatasetId,
+            workspaceId: ownerRecord.defaultWorkspaceId,
+            chunkIndex: 0,
+            rowCount: chunk0.length,
+            byteSize: Buffer.byteLength(JSON.stringify(chunk0), 'utf8'),
+            chunkHash: crypto.createHash('sha256').update(JSON.stringify(chunk0), 'utf8').digest('hex'),
+            rowsJson: chunk0,
+          },
+          {
+            datasetId: stagedDatasetId,
+            workspaceId: ownerRecord.defaultWorkspaceId,
+            chunkIndex: 1,
+            rowCount: chunk1.length,
+            byteSize: Buffer.byteLength(JSON.stringify(chunk1), 'utf8'),
+            chunkHash: crypto.createHash('sha256').update(JSON.stringify(chunk1), 'utf8').digest('hex'),
+            rowsJson: chunk1,
+          },
+        ]);
+
+        const readyBeforeFinalize = await db
           .select({ id: datasets.id })
           .from(datasets)
           .where(eq(datasets.uploadState, 'READY'));
         assert(
-          !readyDatasets.some((d) => d.id === stagedDatasetId),
+          !readyBeforeFinalize.some((d) => d.id === stagedDatasetId),
           'Staged UPLOADING dataset is excluded from READY dataset queries until finalized'
         );
+
+        await db
+          .update(datasets)
+          .set({ uploadState: 'READY', chunkCount: 2 })
+          .where(eq(datasets.id, stagedDatasetId));
+
+        const [storedChunkedHeader] = await db
+          .select()
+          .from(datasets)
+          .where(eq(datasets.id, stagedDatasetId));
+        const storedChunks = await db
+          .select({ rowsJson: datasetChunks.rowsJson })
+          .from(datasetChunks)
+          .where(eq(datasetChunks.datasetId, stagedDatasetId));
+        const reassembled = deserializeDatasetFromServer(storedChunkedHeader.payloadJson, {
+          id: storedChunkedHeader.id,
+          reassembledRows: storedChunks.flatMap((c) => (Array.isArray(c.rowsJson) ? c.rowsJson : [])),
+        });
+        assert(
+          reassembled !== null &&
+            isRestorableDataset(reassembled) &&
+            reassembled.cleanedRows.length === 3 &&
+            reassembled.qualityReport.healthScore === 'EXCELLENT' &&
+            reassembled.model.factTable.name === 'Fact_Sales',
+          'Chunked dataset survives PostgreSQL persistence and reassembles into a restorable DatasetState'
+        );
+
+        // 13D: Inline dataset PostgreSQL round-trip
+        const inlineResult = await upsertWorkspaceDatasetAtomic({
+          parsed: saveDatasetRequestSchema.parse({
+            ...serializeDatasetForServer(fixture, { omitRows: false }),
+            id: undefined,
+            storageMode: 'INLINE_JSON',
+          }),
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          actorUid: ownerUid,
+          actorEmail: ownerEmail,
+          actorRole: 'Owner',
+        });
+        const [storedInline] = await db
+          .select()
+          .from(datasets)
+          .where(eq(datasets.id, inlineResult.id));
+        const restoredFromDb = deserializeDatasetFromServer(storedInline?.payloadJson, {
+          id: storedInline?.id,
+        });
+        assert(
+          restoredFromDb !== null &&
+            isRestorableDataset(restoredFromDb) &&
+            restoredFromDb.cleanedRows.length === 3 &&
+            restoredFromDb.qualityReport.healthScore === 'EXCELLENT' &&
+            restoredFromDb.model.factTable.name === 'Fact_Sales',
+          'Inline dataset survives PostgreSQL persistence and passes isRestorableDataset on reload'
+        );
+
+        // 13E: Concurrent cross-workspace write race on datasets (atomic conflict prevention)
+        const contestedDatasetId = `ds-race-${runSuffix}`;
+        const wsAPayload = saveDatasetRequestSchema.parse({
+          ...serializeDatasetForServer({ ...fixture, filename: 'tenant_a_secret.csv' }, { omitRows: false }),
+          id: contestedDatasetId,
+          storageMode: 'INLINE_JSON',
+        });
+        const wsBPayload = saveDatasetRequestSchema.parse({
+          ...serializeDatasetForServer({ ...fixture, filename: 'tenant_b_hijack.csv' }, { omitRows: false }),
+          id: contestedDatasetId,
+          storageMode: 'INLINE_JSON',
+        });
+
+        const datasetRace = await Promise.allSettled([
+          upsertWorkspaceDatasetAtomic({
+            parsed: wsAPayload,
+            workspaceId: ownerRecord.defaultWorkspaceId,
+            actorUid: ownerUid,
+            actorEmail: ownerEmail,
+            actorRole: 'Owner',
+          }),
+          upsertWorkspaceDatasetAtomic({
+            parsed: wsBPayload,
+            workspaceId: inviteeRecord.defaultWorkspaceId,
+            actorUid: inviteeUid,
+            actorEmail: inviteeEmail,
+            actorRole: 'Owner',
+          }),
+        ]);
+
+        const dsFulfilled = datasetRace.filter((r) => r.status === 'fulfilled');
+        const dsRejected = datasetRace.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+        assert(
+          dsFulfilled.length === 1 &&
+            dsRejected.length === 1 &&
+            dsRejected[0].reason instanceof CrossTenantWriteConflictError,
+          'Concurrent cross-workspace dataset write race allows exactly 1 winner and blocks the other atomically',
+          `fulfilled=${dsFulfilled.length}, rejected=${dsRejected.length}`
+        );
+
+        // Follow-up overwrite attempt by the losing workspace must also be blocked
+        const [winnerDs] = await db.select().from(datasets).where(eq(datasets.id, contestedDatasetId));
+        const loserWorkspaceId =
+          winnerDs.workspaceId === ownerRecord.defaultWorkspaceId
+            ? inviteeRecord.defaultWorkspaceId
+            : ownerRecord.defaultWorkspaceId;
+        let followUpBlocked = false;
+        try {
+          await upsertWorkspaceDatasetAtomic({
+            parsed: wsBPayload,
+            workspaceId: loserWorkspaceId,
+            actorUid: inviteeUid,
+            actorEmail: inviteeEmail,
+            actorRole: 'Owner',
+          });
+        } catch (err) {
+          followUpBlocked = err instanceof CrossTenantWriteConflictError;
+        }
+        assert(
+          followUpBlocked,
+          'Post-race cross-workspace dataset overwrite attempt is rejected atomically'
+        );
+
+        // 13F: Concurrent cross-workspace write race on dashboards
+        const contestedDashId = `dash-race-${runSuffix}`;
+        const dashRace = await Promise.allSettled([
+          upsertWorkspaceDashboardAtomic({
+            id: contestedDashId,
+            workspaceId: ownerRecord.defaultWorkspaceId,
+            ownerUid,
+            datasetKey: 'tenant_a.csv',
+            name: 'Tenant A Executive Board',
+            definitionJson: { tenant: 'A' },
+          }),
+          upsertWorkspaceDashboardAtomic({
+            id: contestedDashId,
+            workspaceId: inviteeRecord.defaultWorkspaceId,
+            ownerUid: inviteeUid,
+            datasetKey: 'tenant_b.csv',
+            name: 'Tenant B Hijack Board',
+            definitionJson: { tenant: 'B' },
+          }),
+        ]);
+        const dashFulfilled = dashRace.filter((r) => r.status === 'fulfilled');
+        const dashRejected = dashRace.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+        const [winnerDash] = await db.select().from(dashboards).where(eq(dashboards.id, contestedDashId));
+        assert(
+          dashFulfilled.length === 1 &&
+            dashRejected.length === 1 &&
+            dashRejected[0].reason instanceof CrossTenantWriteConflictError &&
+            Boolean(winnerDash),
+          'Concurrent cross-workspace dashboard write race prevents cross-tenant overwrite atomically'
+        );
+
+        // 13G: Saved Insights PostgreSQL persistence & workspace isolation
+        const insightId = `ins-test-${runSuffix}`;
+        await db.insert(savedInsights).values({
+          id: insightId,
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          userUid: ownerUid,
+          datasetId: inlineResult.id,
+          title: 'Q1 Revenue Surge',
+          insightType: 'INSIGHT',
+          preview: 'Revenue rose 35% in North region.',
+          targetTab: 'autonomous',
+          payloadJson: { metric: 'revenue' },
+        });
+        const ownerInsights = await db
+          .select()
+          .from(savedInsights)
+          .where(eq(savedInsights.workspaceId, ownerRecord.defaultWorkspaceId));
+        const otherWsInsights = await db
+          .select()
+          .from(savedInsights)
+          .where(eq(savedInsights.workspaceId, inviteeRecord.defaultWorkspaceId));
+        assert(
+          ownerInsights.some((i) => i.id === insightId) &&
+            !otherWsInsights.some((i) => i.id === insightId),
+          'saved_insights persists bookmarks in PostgreSQL isolated strictly to the owning workspace'
+        );
       } finally {
-        // Cascade-delete synthetic test users (cleans up workspaces, memberships, invitations, datasets, chunks)
+        // Cascade-delete synthetic test users (cleans up workspaces, memberships, invitations, datasets, chunks, dashboards, saved_insights)
         await db.delete(users).where(eq(users.uid, ownerUid));
         await db.delete(users).where(eq(users.uid, inviteeUid));
       }
+    } else if (process.env.REQUIRE_LIVE_DB_TESTS === 'true') {
+      assert(
+        false,
+        'REQUIRE_LIVE_DB_TESTS=true requires a reachable PostgreSQL database in CI',
+        `configured=${isDatabaseConfigured()}, reachable=${readyBody.databaseReachable}`
+      );
     } else {
       console.log('\n▶ SUITE 13: Skipped live PostgreSQL tests (database unavailable in this environment)');
     }
