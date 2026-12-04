@@ -1,8 +1,46 @@
-import React from 'react';
-import { ArrowRight, CheckCircle2, AlertTriangle, ShieldCheck, Trash2, Layers, GitMerge, ChevronRight, Sparkles } from 'lucide-react';
-import { DatasetState, ActiveTab } from '../types';
-import { TrendAnalysisWidget } from './TrendAnalysisWidget';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  ArrowDownRight,
+  ArrowRight,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronDown,
+  CircleHelp,
+  Database,
+  Download,
+  FileSpreadsheet,
+  GitMerge,
+  Layers3,
+  ShieldCheck,
+  Sparkles,
+  TriangleAlert,
+} from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  Cell,
+  CartesianGrid,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { DatasetState, ActiveTab, MetricKPI, RawRow } from '../types';
+import { parseDateDeterministic, formatMonthKey } from '../lib/calendarEngine';
 
+/**
+ * AURA clean bento-style overview.
+ *
+ * Drop-in replacement for src/components/OverviewTab.tsx.
+ * Preserves the OverviewTab props so App.tsx does not need to change.
+ * Every chart and summary below is calculated from the supplied DatasetState;
+ * this component does not inject sample business metrics or pretend integrations exist.
+ */
 interface OverviewTabProps {
   dataset: DatasetState;
   datasets?: DatasetState[];
@@ -11,6 +49,206 @@ interface OverviewTabProps {
   onNavigateTab: (tab: ActiveTab) => void;
   onOpenExport: () => void;
   onDeleteDuplicates?: (mode?: 'exact' | 'primaryKey', keyColumn?: string) => void;
+}
+
+type ChartPoint = { label: string; value: number; count: number };
+type DonutPoint = { name: string; value: number; color: string };
+
+const PALETTE = ['#6d28d9', '#db2777', '#2563eb', '#84cc16', '#0d9488', '#f59e0b'];
+const SEVERITY_COLORS: Record<string, string> = {
+  CRITICAL: '#e11d48',
+  WARNING: '#f59e0b',
+  INFO: '#64748b',
+};
+
+const numberValue = (value: unknown): number | null => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const normalized = value.replace(/[,\s]/g, '').replace(/^\((.*)\)$/, '-$1');
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+const clamp = (value: number, min = 0, max = 100) => Math.min(max, Math.max(min, value));
+
+const compactNumber = (value: number): string =>
+  new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
+
+const plainNumber = (value: number): string =>
+  new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value);
+
+const percent = (value: number): string => `${value.toFixed(1)}%`;
+
+const truncateAxisLabel = (value: unknown, maxLen = 13): string => {
+  const str = String(value ?? '');
+  return str.length > maxLen ? `${str.slice(0, maxLen - 1)}…` : str;
+};
+
+const formatTooltipValue = (
+  value: number | string | ReadonlyArray<number | string> | undefined,
+  label: string
+): [string, string] => {
+  const numeric = Array.isArray(value) ? Number(value[0]) : Number(value);
+  return [Number.isFinite(numeric) ? plainNumber(numeric) : '—', label];
+};
+
+function Sparkline({ values, color = '#7c3aed' }: { values?: number[]; color?: string }) {
+  if (!values || values.length < 2) return <div className="h-8" aria-hidden="true" />;
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min || 1;
+  const points = values
+    .map((value, index) => {
+      const x = (index / (values.length - 1)) * 100;
+      const y = 28 - ((value - min) / span) * 24;
+      return `${x},${y}`;
+    })
+    .join(' ');
+  return (
+    <svg viewBox="0 0 100 32" className="h-8 w-24 shrink-0 overflow-visible" role="img" aria-label="Metric trend sparkline">
+      <polyline points={points} fill="none" stroke={color} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function Card({
+  children,
+  className = '',
+  title,
+  subtitle,
+  action,
+}: {
+  children: React.ReactNode;
+  className?: string;
+  title?: string;
+  subtitle?: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <section className={`min-w-0 rounded-[26px] border border-white bg-white p-5 shadow-[0_10px_34px_rgba(25,20,45,0.045)] sm:p-6 ${className}`}>
+      {(title || subtitle || action) && (
+        <div className="mb-5 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            {title && <h2 className="text-[15px] font-semibold tracking-[-0.025em] text-[#191821]">{title}</h2>}
+            {subtitle && <p className="mt-1 text-xs leading-relaxed text-[#8b8995]">{subtitle}</p>}
+          </div>
+          {action}
+        </div>
+      )}
+      {children}
+    </section>
+  );
+}
+
+function EmptyChart({ message }: { message: string }) {
+  return (
+    <div className="flex h-full min-h-[190px] items-center justify-center rounded-2xl border border-dashed border-[#e8e6ed] bg-[#faf9fc] px-5 text-center text-xs leading-relaxed text-[#9793a2]">
+      {message}
+    </div>
+  );
+}
+
+function buildMonthlyTrend(rows: RawRow[], dateColumn: string | undefined, metricColumn: string): ChartPoint[] {
+  if (!dateColumn || !metricColumn) return [];
+  const totals = new Map<string, { value: number; count: number }>();
+  for (const row of rows) {
+    const date = parseDateDeterministic(row[dateColumn]);
+    const value = numberValue(row[metricColumn]);
+    if (!date || value === null) continue;
+    const key = formatMonthKey(date);
+    const current = totals.get(key) || { value: 0, count: 0 };
+    current.value += value;
+    current.count += 1;
+    totals.set(key, current);
+  }
+  return [...totals.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(-8)
+    .map(([key, item]) => {
+      const [year, month] = key.split('-').map(Number);
+      const monthLabel = new Date(year, month - 1, 1).toLocaleString(undefined, { month: 'short' });
+      return { label: `${monthLabel} '${String(year).slice(-2)}`, value: item.value, count: item.count };
+    });
+}
+
+function buildSegmentData(rows: RawRow[], dimensionColumn: string | undefined, metricColumn: string): ChartPoint[] {
+  if (!dimensionColumn || !metricColumn) return [];
+  const totals = new Map<string, { value: number; count: number }>();
+  for (const row of rows) {
+    const rawLabel = row[dimensionColumn];
+    const label = rawLabel === null || rawLabel === undefined || String(rawLabel).trim() === ''
+      ? 'Unassigned'
+      : String(rawLabel).trim();
+    const current = totals.get(label) || { value: 0, count: 0 };
+    const value = numberValue(row[metricColumn]);
+    if (value !== null) current.value += value;
+    current.count += 1;
+    totals.set(label, current);
+  }
+  return [...totals.entries()]
+    .map(([label, item]) => ({ label, value: item.value, count: item.count }))
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 6);
+}
+
+function getHealthPercent(dataset: DatasetState): number {
+  const nullRate = Number(dataset.qualityReport?.overallNullPct);
+  return Number.isFinite(nullRate) ? clamp(100 - nullRate) : 0;
+}
+
+function formatKpi(kpi: MetricKPI): string {
+  if (kpi.formattedValue) return kpi.formattedValue;
+  return plainNumber(kpi.value);
+}
+
+function KpiCard({ kpi, index }: { kpi: MetricKPI; index: number }) {
+  const colors = ['#6d28d9', '#db2777', '#2563eb', '#0d9488'];
+  const positive = kpi.trendDirection === 'up';
+  const negative = kpi.trendDirection === 'down';
+  return (
+    <div className="min-w-0 rounded-[24px] bg-white p-5 shadow-[0_8px_26px_rgba(25,20,45,0.04)] sm:p-6">
+      <div className="flex items-center justify-between gap-3">
+        <p className="truncate text-xs font-medium text-[#858291]">{kpi.name}</p>
+        <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: colors[index % colors.length] }} />
+      </div>
+      <div className="mt-3 flex items-end justify-between gap-3">
+        <p className="min-w-0 truncate text-[clamp(1.5rem,2.5vw,2rem)] font-semibold tracking-[-0.055em] text-[#191821]" title={formatKpi(kpi)}>
+          {formatKpi(kpi)}
+        </p>
+        <Sparkline values={kpi.sparkline} color={colors[index % colors.length]} />
+      </div>
+      <div className="mt-3 flex min-h-5 items-center gap-1.5 text-[11px]">
+        {kpi.periodChangePct !== undefined && Number.isFinite(kpi.periodChangePct) ? (
+          <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 font-semibold ${positive ? 'bg-[#eff9e9] text-[#4b8b27]' : negative ? 'bg-[#fff0f2] text-[#c43d5d]' : 'bg-[#f2f1f5] text-[#777482]'}`}>
+            {positive ? <ArrowUpRight className="h-3 w-3" /> : negative ? <ArrowDownRight className="h-3 w-3" /> : null}
+            {Math.abs(kpi.periodChangePct).toFixed(1)}%
+          </span>
+        ) : (
+          <span className="shrink-0 text-[#a19eaa]">Calculated from this dataset</span>
+        )}
+        <span className="truncate text-[#a19eaa]">{kpi.description}</span>
+      </div>
+    </div>
+  );
+}
+
+function SummaryCard({ title, value, note, icon, accent }: {
+  title: string;
+  value: string;
+  note: string;
+  icon: React.ReactNode;
+  accent: string;
+}) {
+  return (
+    <div className="min-w-0 rounded-[24px] bg-white p-5 shadow-[0_8px_26px_rgba(25,20,45,0.04)] sm:p-6">
+      <div className="flex items-center justify-between gap-3">
+        <p className="truncate text-xs font-medium text-[#858291]">{title}</p>
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl" style={{ backgroundColor: `${accent}15`, color: accent }}>{icon}</span>
+      </div>
+      <p className="mt-4 truncate text-3xl font-semibold tracking-[-0.055em] text-[#191821]">{value}</p>
+      <p className="mt-1 truncate text-[11px] text-[#a19eaa]">{note}</p>
+    </div>
+  );
 }
 
 export const OverviewTab: React.FC<OverviewTabProps> = ({
@@ -22,330 +260,367 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   onOpenExport,
   onDeleteDuplicates,
 }) => {
-  const {
-    filename,
-    cleanedRows,
-    rawRows,
-    qualityReport,
-    domain,
-    kpis,
-    assumptions,
-    transformationLog,
-  } = dataset;
+  const numericColumns = useMemo(
+    () => dataset.columnProfiles.filter((column) => column.inferredType === 'number'),
+    [dataset.columnProfiles]
+  );
+  const dateColumn = useMemo(
+    () => dataset.columnProfiles.find((column) => column.inferredType === 'date' || column.semanticCategory === 'DATE')?.name,
+    [dataset.columnProfiles]
+  );
+  const dimensionColumn = useMemo(
+    () => dataset.columnProfiles.find((column) => column.inferredType === 'string' && column.cardinality !== 'HIGH')?.name
+      || dataset.columnProfiles.find((column) => column.inferredType === 'string')?.name,
+    [dataset.columnProfiles]
+  );
+  const preferredMetric = useMemo(
+    () => numericColumns.find((column) => /revenue|sales|amount|profit|value|cost/i.test(column.name))?.name || numericColumns[0]?.name || '',
+    [numericColumns]
+  );
+  const [metricColumn, setMetricColumn] = useState(preferredMetric);
 
-  const topMetric = kpis[0];
-  const issuesCount = dataset.qualityIssues.length;
-  const duplicateCount = qualityReport.duplicateRowCount;
-  const duplicatesPurgedCount = transformationLog
-    .filter((item) => item.applied && (item.id === 'tf-dedup-rows' || item.id === 'tf-dedup-keys'))
-    .reduce((total, item) => total + item.rowsAffected, 0);
+  useEffect(() => {
+    setMetricColumn(preferredMetric);
+  }, [dataset.id, dataset.filename, preferredMetric]);
+
+  const trendData = useMemo(
+    () => buildMonthlyTrend(dataset.cleanedRows, dateColumn, metricColumn),
+    [dataset.cleanedRows, dateColumn, metricColumn]
+  );
+  const segmentData = useMemo(
+    () => buildSegmentData(dataset.cleanedRows, dimensionColumn, metricColumn),
+    [dataset.cleanedRows, dimensionColumn, metricColumn]
+  );
+
+  const quality = dataset.qualityReport;
+  const completeness = getHealthPercent(dataset);
+  const criticalCount = dataset.qualityIssues.filter((issue) => issue.severity === 'CRITICAL').length;
+  const warningCount = dataset.qualityIssues.filter((issue) => issue.severity === 'WARNING').length;
+  const infoCount = dataset.qualityIssues.filter((issue) => issue.severity === 'INFO').length;
+  const segmentTotal = segmentData.reduce((sum, item) => sum + Math.max(0, item.value), 0);
+  const segmentDonut = segmentData.map((item, index) => ({
+    name: item.label,
+    value: Math.max(0, item.value),
+    color: PALETTE[index % PALETTE.length],
+  })).filter((item) => item.value > 0);
+
+  const typeCounts = dataset.columnProfiles.reduce<Record<string, number>>((counts, column) => {
+    counts[column.inferredType] = (counts[column.inferredType] || 0) + 1;
+    return counts;
+  }, {});
+  const typeData: DonutPoint[] = Object.entries(typeCounts).map(([name, value], index) => ({
+    name: name.charAt(0).toUpperCase() + name.slice(1),
+    value,
+    color: PALETTE[index % PALETTE.length],
+  }));
+
+  const duplicateCount = quality.duplicateRowCount + quality.duplicateIdsCount;
+  const kpiCards = dataset.kpis.slice(0, 4);
+  const fallbackCards = [
+    { title: 'Rows analysed', value: compactNumber(dataset.cleanedRows.length), note: 'Records in the active dataset', icon: <Database className="h-4 w-4" />, accent: '#6d28d9' },
+    { title: 'Fields detected', value: String(dataset.columnProfiles.length), note: 'Columns profiled by AURA', icon: <Layers3 className="h-4 w-4" />, accent: '#2563eb' },
+    { title: 'Completeness', value: percent(completeness), note: `${percent(Number(quality.overallNullPct) || 0)} missing cells`, icon: <ShieldCheck className="h-4 w-4" />, accent: '#0d9488' },
+    { title: 'Quality findings', value: String(dataset.qualityIssues.length), note: 'Issues identified in the audit', icon: <Activity className="h-4 w-4" />, accent: '#db2777' },
+  ];
+
+  const issueSummary = dataset.qualityIssues.slice(0, 4);
+  const profileSummary = dataset.columnProfiles.slice(0, 6);
+  const hasDatasetRows = dataset.cleanedRows.length > 0;
+  const metricLabel = numericColumns.find((column) => column.name === metricColumn)?.name || metricColumn;
 
   return (
-    <div className="bg-[#f8f7f4] border border-[#e2e1de] shadow-sm rounded-none">
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr_1px_380px]">
-        {/* Main Content Area */}
-        <div className="p-6 sm:p-10 lg:p-14">
-          <div className="meta text-[#248a3d] font-bold mb-5 tracking-widest flex items-center space-x-2">
-            <span className="w-2 h-2 rounded-full bg-[#248a3d]" />
-            <span>[ Local Data Analysis ]</span>
+    <div className="min-h-[calc(100vh-110px)] -mx-4 -my-5 bg-[#f2f2f5] px-4 py-6 lg:-mx-6 lg:px-6">
+      <div className="mx-auto max-w-[1540px] space-y-6">
+        {/* Page heading and actions */}
+        <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
+          <div className="min-w-0">
+            <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.13em] text-[#817d90]">
+              <span className="h-2 w-2 rounded-full bg-[#84cc16]" /> AURA workspace
+            </div>
+            <h1 className="text-3xl font-semibold tracking-[-0.055em] text-[#191821] sm:text-[2.4rem]">Your data, at a glance.</h1>
+            <p className="mt-2 max-w-2xl text-sm text-[#858291]">
+              A clear view of your dataset, performance metrics, and data quality. All figures are derived from the active dataset.
+            </p>
           </div>
-
-          <h1 className="font-serif-cormorant text-4xl sm:text-5xl lg:text-6xl text-[#1a1a1a] leading-[1.02] tracking-tight mb-7 font-normal">
-            Dataset loaded.
-            <br />
-            Review the analysis.
-          </h1>
-
-          <p className="text-base sm:text-lg text-[#1a1a1a]/75 leading-relaxed max-w-2xl mb-8">
-            AURA has analyzed{' '}
-            <strong className="text-[#1a1a1a] font-semibold px-1.5 py-0.5 bg-[#1a1a1a]/5 border-b border-[#1a1a1a] inline-block tracking-tight font-mono-space text-[0.95em]">
-              {filename}
-            </strong>
-            : inferred a local schema, calculated available metrics, and prepared interactive dataset views. Review inferred mappings and results before using them for decisions.
-          </p>
-
-          {/* Multi-Dataset Workspace Quick Toggle & Merge Strip */}
-          {datasets.length > 1 && (
-            <div className="mb-8 p-4 border-2 border-[#1a1a1a] bg-[#fcfbf9] flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs">
-              <div className="flex items-center space-x-3">
-                <div className="w-8 h-8 bg-[#1a1a1a] text-white flex items-center justify-center shrink-0">
-                  <Layers className="w-4 h-4" />
-                </div>
-                <div>
-                  <div className="meta text-[#248a3d] font-bold">[ Multi-Dataset Workspace ]</div>
-                  <div className="text-xs font-mono-space text-[#1a1a1a] mt-0.5">
-                    <strong>{datasets.length} files loaded</strong> &bull; Active:{' '}
-                    <span className="font-bold underline">{filename}</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center space-x-2 shrink-0">
-                <button
-                  onClick={onOpenMergeModal}
-                  className="btn-black !py-1.5 !px-3 text-xs flex items-center space-x-1.5 cursor-pointer"
+          <div className="flex flex-wrap items-center gap-2">
+            {datasets.length > 1 && (
+              <label className="flex h-10 items-center gap-2 rounded-full border border-[#e7e5ec] bg-white px-4 text-xs font-medium text-[#514d5e] shadow-sm">
+                <FileSpreadsheet className="h-4 w-4 shrink-0 text-[#817d90]" />
+                <select
+                  value={dataset.filename}
+                  onChange={(event) => onSelectDataset?.(event.target.value)}
+                  className="max-w-[190px] bg-transparent outline-none"
+                  aria-label="Select active dataset"
                 >
-                  <GitMerge className="w-3.5 h-3.5" />
-                  <span>Manage / Merge Files</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Duplicate Data Governance Status & Direct Deletion Action */}
-          <div className="mb-10 p-4 border border-[#1a1a1a] bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs">
-            <div className="flex items-start sm:items-center space-x-3">
-              {duplicateCount > 0 ? (
-                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
-              ) : (
-                <CheckCircle2 className="w-5 h-5 text-[#248a3d] shrink-0 mt-0.5 sm:mt-0" />
-              )}
-              <div>
-                <div className="flex items-center space-x-2">
-                  <span className="meta font-bold text-[#1a1a1a] uppercase tracking-wider">
-                    {duplicateCount > 0 ? '[ Duplicate Rows Detected ]' : '[ Exact Duplicate Scan ]'}
-                  </span>
-                  {duplicatesPurgedCount > 0 && (
-                    <span className="text-[10px] px-2 py-0.2 bg-[#248a3d]/10 text-[#248a3d] font-mono-space font-bold border border-[#248a3d]/30">
-                      {duplicatesPurgedCount} duplicates removed by explicit request
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs text-[#1a1a1a]/75 font-mono-space mt-1 leading-relaxed">
-                  {duplicateCount > 0 ? (
-                    <>
-                      <strong className="text-[#1a1a1a] font-bold">{duplicateCount}</strong> exact duplicate row(s) were detected in the active dataset.
-                      {duplicatesPurgedCount > 0 ? ` ${duplicatesPurgedCount} rows were explicitly removed in the current cleaning run.` : ' They are retained in calculations until you choose to remove them.'}
-                    </>
-                  ) : (
-                    'No exact duplicate rows were found by the local scan of this active dataset.'
-                  )}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center space-x-2 shrink-0">
-              {duplicateCount > 0 && (
-                <button
-                  onClick={() => onDeleteDuplicates?.('exact')}
-                  className="btn-black !py-1.5 !px-3 text-xs flex items-center space-x-1.5 cursor-pointer"
-                  title="Remove exact duplicate rows from the active dataset after review"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-                  <span>Delete Duplicate Rows ({duplicateCount})</span>
-                </button>
-              )}
-              {qualityReport.duplicateIdsCount > 0 && (
-                <button
-                  onClick={() => onDeleteDuplicates?.('primaryKey')}
-                  className="btn-outline !py-1.5 !px-3 text-xs flex items-center space-x-1.5 border-amber-500 text-[#1a1a1a] cursor-pointer"
-                  title="Deduplicate primary key collisions"
-                >
-                  <Layers className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Deduplicate Keys ({qualityReport.duplicateIdsCount})</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Metric Cells List */}
-          <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-8 mb-14">
-            <div className="border-t border-[#1a1a1a] pt-4">
-              <div className="meta text-[#1a1a1a]/60">01 / Working Rows</div>
-              <div className="font-mono-space text-3xl sm:text-4xl font-light text-[#1a1a1a] mt-2 mb-1">
-                {cleanedRows.length.toLocaleString()}
-              </div>
-              <div className="meta text-[#1a1a1a]/50 flex items-center justify-between">
-                <span>{rawRows.length.toLocaleString()} source rows</span>
-                {duplicatesPurgedCount > 0 && <span className="text-[#248a3d] font-bold">-{duplicatesPurgedCount} duplicates</span>}
-              </div>
-            </div>
-
-            <div className="border-t border-[#1a1a1a] pt-4">
-              <div className="meta text-[#1a1a1a]/60">02 / Domain</div>
-              <div className="font-serif-cormorant text-2xl sm:text-3xl italic font-semibold text-[#1a1a1a] mt-2 mb-1 truncate" title={domain.inferredDomain}>
-                {domain.inferredDomain}
-              </div>
-              <div className="meta text-[#1a1a1a]/50">
-                Heuristic fit {Math.round(domain.confidence * 100)}%
-              </div>
-            </div>
-
-            <div className="border-t border-[#1a1a1a] pt-4">
-              <div className="meta text-[#1a1a1a]/60">03 / Discovery</div>
-              <div className="font-mono-space text-3xl sm:text-4xl font-light text-[#1a1a1a] mt-2 mb-1 truncate">
-                {topMetric ? topMetric.formattedValue : `${dataset.columnProfiles.length} Cols`}
-              </div>
-              <div className="meta text-[#1a1a1a]/50 truncate">
-                {topMetric ? topMetric.name : 'Dimension Columns'}
-              </div>
-            </div>
-
-            <div className="border-t border-[#1a1a1a] pt-4">
-              <div className="meta text-[#1a1a1a]/60">04 / KPIs</div>
-              <div className="font-mono-space text-3xl sm:text-4xl font-light text-[#1a1a1a] mt-2 mb-1">
-                {String(kpis.length).padStart(2, '0')}
-              </div>
-              <div className="meta text-[#1a1a1a]/50">
-                Primary Measures
-              </div>
-            </div>
-          </div>
-
-          {/* Automated Period Trend Analysis Widget */}
-          <TrendAnalysisWidget dataset={dataset} />
-
-          {/* Bottom Controls / Quality Status */}
-          <div className="border-t border-[#e2e1de] pt-8 flex flex-col sm:flex-row sm:items-center justify-between gap-6">
-            <div>
-              <div className="meta text-[#1a1a1a]/70 flex items-center space-x-2 mb-2">
-                <span className="w-2 h-2 rounded-full bg-[#248a3d]" />
-                <span>
-                  Quality Audit: {qualityReport.healthScore} &bull; {transformationLog.length} Transformations Applied
-                </span>
-              </div>
-              <div className="text-xs text-[#1a1a1a]/50 font-mono-space">
-                {issuesCount === 0
-                  ? 'Zero blocking anomalies detected'
-                  : `${issuesCount} non-blocking issues safely isolated`}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <button
-                onClick={() => onNavigateTab('autonomous')}
-                className="btn-black flex items-center space-x-1.5"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-[#248a3d]" />
-                <span>Autonomous Analysis</span>
-                <ArrowRight className="w-3.5 h-3.5" />
+                  {datasets.map((item) => <option key={item.id || item.filename} value={item.filename}>{item.filename}</option>)}
+                </select>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#aaa6b2]" />
+              </label>
+            )}
+            {onOpenMergeModal && datasets.length > 1 && (
+              <button type="button" onClick={onOpenMergeModal} className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-[#e7e5ec] bg-white px-4 text-xs font-semibold text-[#514d5e] transition hover:bg-[#faf9fc]">
+                <GitMerge className="h-3.5 w-3.5" /> Merge
               </button>
-
-              <button
-                onClick={() => onNavigateTab('ask')}
-                className="btn-outline flex items-center space-x-1.5 border-[#1a1a1a]"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-[#1a1a1a]" />
-                <span>Ask AURA</span>
-              </button>
-
-              <button
-                onClick={() => onNavigateTab('dashboard')}
-                className="btn-outline"
-              >
-                <span>View Dashboard</span>
-              </button>
-
-              <button
-                onClick={() => onNavigateTab('reports')}
-                className="btn-outline"
-              >
-                <span>Executive Brief</span>
-              </button>
-            </div>
+            )}
+            <button type="button" onClick={onOpenExport} className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full bg-[#201b2d] px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-[#352b48]">
+              <Download className="h-3.5 w-3.5" /> Export
+            </button>
           </div>
         </div>
 
-        {/* Vertical Divider */}
-        <div className="hidden lg:block bg-[#e2e1de]" />
-
-        {/* Right Sidebar: Assumptions & Actions */}
-        <div className="bg-white p-6 sm:p-10 lg:p-12 flex flex-col justify-between border-t lg:border-t-0 border-[#e2e1de]">
-          <div>
-            <div className="meta text-[#1a1a1a] font-bold mb-7 border-b border-[#e2e1de] pb-3">
-              Assumptions Register
-            </div>
-
-            <div className="flex flex-col space-y-7">
-              <div>
-                <div className="meta text-[#1a1a1a]/80 mb-1.5 font-bold">
-                  01 / Null Handling
-                </div>
-                <p className="text-xs sm:text-[13px] text-[#1a1a1a]/70 leading-relaxed">
-                  Numeric values treated as 0 for additive aggregation; rates and ratios use safe division guards (NULLIF / DIVIDE).
-                </p>
-              </div>
-
-              <div>
-                <div className="meta text-[#1a1a1a]/80 mb-1.5 font-bold">
-                  02 / Cleaning Policy
-                </div>
-                <p className="text-xs sm:text-[13px] text-[#1a1a1a]/70 leading-relaxed">
-                  Whitespace trimmed and casing unified into persistent analytical layer; source raw data preserved intact.
-                </p>
-              </div>
-
-              <div>
-                <div className="meta text-[#1a1a1a]/80 mb-1.5 font-bold">
-                  03 / Temporal Alignment
-                </div>
-                <p className="text-xs sm:text-[13px] text-[#1a1a1a]/70 leading-relaxed">
-                  Temporal analyses aligned with standard calendar years unless fiscal calendars are explicitly configured.
-                </p>
-              </div>
-
-              {assumptions[3] && (
-                <div>
-                  <div className="meta text-[#1a1a1a]/80 mb-1.5 font-bold">
-                    04 / Domain Ingestion
-                  </div>
-                  <p className="text-xs sm:text-[13px] text-[#1a1a1a]/70 leading-relaxed">
-                    {assumptions[3]}
-                  </p>
-                </div>
-              )}
+        {/* Dataset identity strip */}
+        <div className="flex flex-col justify-between gap-3 rounded-[22px] border border-white/80 bg-white/75 px-5 py-4 shadow-[0_6px_24px_rgba(25,20,45,0.025)] sm:flex-row sm:items-center">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#f0eaff] text-[#6d28d9]"><FileSpreadsheet className="h-5 w-5" /></div>
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold text-[#282432]" title={dataset.filename}>{dataset.filename}</p>
+              <p className="mt-0.5 truncate text-[11px] text-[#9692a0]">{dataset.domain.inferredDomain} · {dataset.cleanedRows.length.toLocaleString()} rows · {dataset.columnProfiles.length} fields</p>
             </div>
           </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="rounded-full bg-[#f1f0f5] px-3 py-1.5 text-[#6e6a78]">{dataset.fileType}</span>
+            <span className="rounded-full bg-[#eff9e9] px-3 py-1.5 font-semibold text-[#548b31]">{quality.healthScore || 'Not scored'}</span>
+            <button type="button" onClick={() => onNavigateTab('quality')} className="inline-flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 font-semibold text-[#6d28d9] transition hover:bg-[#f3edff]">
+              View quality report <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
 
-          <div className="mt-12 pt-8 border-t border-[#e2e1de]">
-            <div className="meta text-[#1a1a1a] font-bold mb-4">
-              Quick Actions
+        {/* KPI row */}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {kpiCards.map((kpi, index) => <KpiCard key={kpi.id} kpi={kpi} index={index} />)}
+          {kpiCards.length === 0 && fallbackCards.map((card) => (
+            <SummaryCard key={card.title} {...card} />
+          ))}
+          {kpiCards.length > 0 && kpiCards.length < 4 && fallbackCards.slice(0, 4 - kpiCards.length).map((card) => (
+            <SummaryCard key={card.title} {...card} />
+          ))}
+        </div>
+
+        {/* Bento chart grid */}
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+          <Card
+            className="xl:col-span-7"
+            title="Performance over time"
+            subtitle={dateColumn ? `Monthly ${metricLabel} across the latest available periods` : `Leading ${dimensionColumn || 'category'} groups by ${metricLabel || 'measure'}`}
+            action={numericColumns.length > 0 ? (
+              <label className="flex h-9 max-w-[180px] shrink-0 items-center gap-2 rounded-full bg-[#f5f4f8] px-3 text-[11px] text-[#777382]">
+                <span className="whitespace-nowrap">Measure</span>
+                <select value={metricColumn} onChange={(event) => setMetricColumn(event.target.value)} className="min-w-0 bg-transparent font-semibold text-[#353141] outline-none" aria-label="Choose chart measure">
+                  {numericColumns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}
+                </select>
+              </label>
+            ) : null}
+          >
+            <div className="h-[270px] w-full">
+              {dateColumn && trendData.length > 0 ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={trendData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="auraTrendFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#8b5cf6" stopOpacity={0.28} />
+                        <stop offset="95%" stopColor="#8b5cf6" stopOpacity={0.015} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid vertical={false} stroke="#eeecf2" strokeDasharray="4 5" />
+                    <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 11 }} dy={10} />
+                    <YAxis axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
+                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 14, boxShadow: '0 10px 30px rgba(25,20,45,.08)', fontSize: 12 }} />
+                    <Area type="monotone" dataKey="value" stroke="#7c3aed" strokeWidth={3} fill="url(#auraTrendFill)" activeDot={{ r: 5, fill: '#7c3aed', stroke: '#fff', strokeWidth: 2 }} />
+                  </AreaChart>
+                </ResponsiveContainer>
+              ) : !dateColumn && segmentData.length > 0 ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={segmentData.slice(0, 8)} margin={{ top: 8, right: 8, left: -18, bottom: 8 }}>
+                    <CartesianGrid vertical={false} stroke="#eeecf2" strokeDasharray="4 5" />
+                    <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} interval={0} angle={-12} textAnchor="end" height={44} tickFormatter={(v) => truncateAxisLabel(v, 14)} />
+                    <YAxis axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
+                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 14, fontSize: 12 }} />
+                    <Bar dataKey="value" fill="#7c3aed" radius={[8, 8, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : (
+                <EmptyChart message={!hasDatasetRows ? 'Upload a dataset to see a performance chart.' : !metricColumn ? 'No numeric measure was detected in this dataset.' : 'A usable date or segment and numeric measure are needed to build this chart.'} />
+              )}
             </div>
-
-            <div className="flex flex-col divide-y divide-[#e2e1de]">
-              <button
-                onClick={() => onNavigateTab('dashboard')}
-                className="flex items-center justify-between py-3.5 text-xs text-[#1a1a1a] font-mono-space uppercase tracking-wide hover:translate-x-1.5 transition-transform text-left"
-              >
-                <span>Explore Dashboard</span>
-                <span>&rarr;</span>
-              </button>
-
-              <button
-                onClick={() => onNavigateTab('ask')}
-                className="flex items-center justify-between py-3.5 text-xs text-[#1a1a1a] font-mono-space uppercase tracking-wide hover:translate-x-1.5 transition-transform text-left"
-              >
-                <span>Ask Data (Natural Language)</span>
-                <span>&rarr;</span>
-              </button>
-
-              <button
-                onClick={() => onNavigateTab('model')}
-                className="flex items-center justify-between py-3.5 text-xs text-[#1a1a1a] font-mono-space uppercase tracking-wide hover:translate-x-1.5 transition-transform text-left"
-              >
-                <span>Star Schema Model</span>
-                <span>&rarr;</span>
-              </button>
-
-              <button
-                onClick={() => onNavigateTab('dax-sql')}
-                className="flex items-center justify-between py-3.5 text-xs text-[#1a1a1a] font-mono-space uppercase tracking-wide hover:translate-x-1.5 transition-transform text-left"
-              >
-                <span>DAX &amp; SQL Studio</span>
-                <span>&rarr;</span>
-              </button>
-
-              <button
-                onClick={onOpenExport}
-                className="flex items-center justify-between py-3.5 text-xs text-[#1a1a1a] font-mono-space uppercase tracking-wide hover:translate-x-1.5 transition-transform text-left"
-              >
-                <span>Export Reports &amp; Data</span>
-                <span>&rarr;</span>
-              </button>
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#f0eef4] pt-4 text-[11px] text-[#9692a0]">
+              <span>{dateColumn ? `${trendData.reduce((sum, point) => sum + point.count, 0).toLocaleString()} dated records included` : `${segmentData.length} leading segments shown`}</span>
+              <button type="button" onClick={() => onNavigateTab('dashboard')} className="inline-flex cursor-pointer items-center gap-1 font-semibold text-[#6d28d9] hover:underline">Open dashboard <ArrowRight className="h-3 w-3" /></button>
             </div>
+          </Card>
+
+          <Card className="xl:col-span-5" title="Data completeness" subtitle="Share of populated cells in the active dataset">
+            <div className="flex min-h-[270px] flex-col items-center justify-center">
+              <div className="relative flex h-[178px] w-[178px] items-center justify-center">
+                <svg viewBox="0 0 180 180" className="h-full w-full -rotate-90" role="img" aria-label={`Data completeness ${completeness.toFixed(1)} percent`}>
+                  <circle cx="90" cy="90" r="72" fill="none" stroke="#f0edf5" strokeWidth="15" />
+                  <circle cx="90" cy="90" r="72" fill="none" stroke="#7c3aed" strokeWidth="15" strokeLinecap="round" strokeDasharray={`${(completeness / 100) * 452.4} 452.4`} />
+                  <circle cx="90" cy="90" r="53" fill="none" stroke="#f7f5fa" strokeWidth="1" />
+                </svg>
+                <div className="absolute text-center">
+                  <p className="text-[2.6rem] font-semibold tracking-[-0.07em] text-[#201b2d]">{Math.round(completeness)}%</p>
+                  <p className="text-[11px] text-[#9894a2]">complete</p>
+                </div>
+              </div>
+              <div className="mt-4 grid w-full grid-cols-3 gap-2 text-center">
+                <div className="rounded-2xl bg-[#f8f6fc] px-2 py-3"><p className="text-lg font-semibold text-[#201b2d]">{criticalCount}</p><p className="text-[10px] text-[#9692a0]">Critical</p></div>
+                <div className="rounded-2xl bg-[#fff8ec] px-2 py-3"><p className="text-lg font-semibold text-[#201b2d]">{warningCount}</p><p className="text-[10px] text-[#9692a0]">Warnings</p></div>
+                <div className="rounded-2xl bg-[#f1f3f8] px-2 py-3"><p className="text-lg font-semibold text-[#201b2d]">{infoCount}</p><p className="text-[10px] text-[#9692a0]">Info</p></div>
+              </div>
+            </div>
+          </Card>
+
+          <Card className="xl:col-span-4" title="Segment contribution" subtitle={dimensionColumn ? `Top groups by ${metricLabel}` : 'No categorical field detected'}>
+            {segmentDonut.length > 0 && segmentTotal > 0 ? (
+              <>
+                <div className="relative h-[190px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie data={segmentDonut} dataKey="value" nameKey="name" innerRadius={57} outerRadius={80} paddingAngle={3} stroke="none">
+                        {segmentDonut.map((entry) => <Cell key={entry.name} fill={entry.color} />)}
+                      </Pie>
+                      <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 12, fontSize: 11 }} />
+                    </PieChart>
+                  </ResponsiveContainer>
+                  <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+                    <span className="text-2xl font-semibold tracking-[-0.05em] text-[#201b2d]">{segmentData.length}</span>
+                    <span className="text-[10px] text-[#9692a0]">segments</span>
+                  </div>
+                </div>
+                <div className="mt-1 space-y-2">
+                  {segmentDonut.slice(0, 4).map((item) => (
+                    <div key={item.name} className="flex items-center justify-between gap-3 text-[11px]">
+                      <span className="flex min-w-0 items-center gap-2 text-[#777382]"><span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: item.color }} /><span className="truncate">{item.name}</span></span>
+                      <span className="shrink-0 font-semibold text-[#353141]">{segmentTotal > 0 ? percent((item.value / segmentTotal) * 100) : '—'}</span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : <EmptyChart message="A categorical field and numeric measure are required for contribution analysis." />}
+          </Card>
+
+          <Card className="xl:col-span-4" title="Top performing groups" subtitle={dimensionColumn ? `${dimensionColumn} ranked by ${metricLabel}` : 'Categorical breakdown unavailable'}>
+            {segmentData.length > 0 ? (
+              <div className="h-[260px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={segmentData.slice(0, 6)} layout="vertical" margin={{ top: 2, right: 12, left: 4, bottom: 2 }}>
+                    <CartesianGrid horizontal={false} stroke="#f0eef4" />
+                    <XAxis type="number" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
+                    <YAxis type="category" dataKey="label" width={86} axisLine={false} tickLine={false} tick={{ fill: '#797584', fontSize: 10 }} tickFormatter={(v) => truncateAxisLabel(v, 12)} />
+                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 12, fontSize: 11 }} />
+                    <Bar dataKey="value" radius={[0, 8, 8, 0]}>
+                      {segmentData.slice(0, 6).map((entry, index) => <Cell key={entry.label} fill={PALETTE[index % PALETTE.length]} />)}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : <EmptyChart message="No segment data available yet." />}
+            <div className="mt-3 border-t border-[#f0eef4] pt-3 text-[11px] text-[#9692a0]">
+              {segmentData.reduce((sum, point) => sum + point.count, 0).toLocaleString()} records across the displayed groups
+            </div>
+          </Card>
+
+          <Card className="xl:col-span-4" title="Column profile" subtitle="Detected field types in this dataset">
+            {typeData.length > 0 ? (
+              <>
+                <div className="flex flex-wrap items-center gap-4 sm:flex-nowrap">
+                  <div className="mx-auto h-[150px] w-[150px] shrink-0 sm:mx-0">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie data={typeData} dataKey="value" nameKey="name" innerRadius={42} outerRadius={65} paddingAngle={3} stroke="none">
+                          {typeData.map((item) => <Cell key={item.name} fill={item.color} />)}
+                        </Pie>
+                        <Tooltip contentStyle={{ border: '1px solid #eeecf2', borderRadius: 12, fontSize: 11 }} />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-3">
+                    {typeData.map((item) => (
+                      <div key={item.name} className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="flex min-w-0 items-center gap-2 text-[#777382]"><span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: item.color }} /><span className="truncate">{item.name}</span></span>
+                        <span className="shrink-0 font-semibold text-[#353141]">{item.value}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="mt-4 rounded-2xl bg-[#f8f7fb] px-4 py-3 text-[11px] text-[#888493]">
+                  {dataset.columnProfiles.length} fields profiled · {numericColumns.length} numeric measures
+                </div>
+              </>
+            ) : <EmptyChart message="Column profiling will appear after data ingestion." />}
+          </Card>
+
+          <Card className="xl:col-span-6" title="Quality findings" subtitle="Highest-priority observations from the current quality audit" action={<button type="button" onClick={() => onNavigateTab('quality')} className="shrink-0 cursor-pointer rounded-full bg-[#f3edff] px-3 py-2 text-[11px] font-semibold text-[#6d28d9] hover:bg-[#ebe1ff]">Full audit</button>}>
+            {issueSummary.length > 0 ? (
+              <div className="space-y-3">
+                {issueSummary.map((issue) => (
+                  <div key={issue.id} className="flex items-start gap-3 rounded-2xl bg-[#faf9fc] p-3.5">
+                    <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl" style={{ backgroundColor: `${SEVERITY_COLORS[issue.severity]}16`, color: SEVERITY_COLORS[issue.severity] }}>
+                      {issue.severity === 'CRITICAL' ? <TriangleAlert className="h-4 w-4" /> : issue.severity === 'WARNING' ? <Activity className="h-4 w-4" /> : <CircleHelp className="h-4 w-4" />}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="truncate text-xs font-semibold text-[#353141]" title={issue.column}>{issue.column}</p>
+                        <span className="shrink-0 rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide" style={{ backgroundColor: `${SEVERITY_COLORS[issue.severity]}14`, color: SEVERITY_COLORS[issue.severity] }}>{issue.severity}</span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[#8b8795]">{issue.description}</p>
+                      <p className="mt-1 text-[10px] text-[#aaa6b2]">{issue.affectedRowsCount.toLocaleString()} affected rows · {issue.type.replaceAll('_', ' ').toLowerCase()}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex min-h-[180px] flex-col items-center justify-center rounded-2xl bg-[#f5faef] px-5 text-center">
+                <CheckCircle2 className="h-8 w-8 text-[#65a331]" />
+                <p className="mt-3 text-sm font-semibold text-[#3f6927]">No quality findings recorded</p>
+                <p className="mt-1 text-xs text-[#829875]">AURA did not report any data quality issues for this dataset.</p>
+              </div>
+            )}
+            {onDeleteDuplicates && duplicateCount > 0 && (
+              <button type="button" onClick={() => onDeleteDuplicates('exact')} className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-full border border-[#eadde2] px-4 py-2 text-[11px] font-semibold text-[#b13d62] transition hover:bg-[#fff4f6]">
+                Review duplicate rows <ArrowRight className="h-3 w-3" />
+              </button>
+            )}
+          </Card>
+
+          <Card className="xl:col-span-6" title="Field-level profile" subtitle="Null rate and cardinality for the first six detected columns" action={<button type="button" onClick={() => onNavigateTab('data')} className="shrink-0 cursor-pointer rounded-full bg-[#f3edff] px-3 py-2 text-[11px] font-semibold text-[#6d28d9] hover:bg-[#ebe1ff]">Explore data</button>}>
+            {profileSummary.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[360px] text-left">
+                  <thead><tr className="border-b border-[#efedf3] text-[10px] uppercase tracking-[0.1em] text-[#aaa6b2]"><th className="pb-3 font-semibold">Field</th><th className="pb-3 font-semibold">Type</th><th className="pb-3 text-right font-semibold">Unique</th><th className="pb-3 text-right font-semibold">Null rate</th></tr></thead>
+                  <tbody>
+                    {profileSummary.map((column) => (
+                      <tr key={column.name} className="border-b border-[#f4f2f6] last:border-0">
+                        <td className="max-w-[160px] truncate py-3 pr-3 text-xs font-semibold text-[#4a4656]" title={column.name}>{column.name}</td>
+                        <td className="py-3 pr-3"><span className="rounded-full bg-[#f4f2f8] px-2.5 py-1 text-[10px] text-[#777382]">{column.inferredType}</span></td>
+                        <td className="py-3 text-right text-xs text-[#777382]">{column.uniqueCount.toLocaleString()}</td>
+                        <td className="py-3 text-right text-xs font-semibold text-[#4a4656]">{percent(column.nullPercentage)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <EmptyChart message="No field profile is available." />}
+          </Card>
+        </div>
+
+        {/* Footer call-to-action */}
+        <div className="flex flex-col justify-between gap-4 rounded-[26px] bg-[#211c2d] px-6 py-6 text-white sm:flex-row sm:items-center sm:px-8">
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-white/10 text-[#c4a7ff]"><Sparkles className="h-5 w-5" /></div>
+            <div>
+              <p className="text-sm font-semibold">Go deeper with AURA</p>
+              <p className="mt-1 max-w-xl text-xs leading-relaxed text-white/55">Ask questions about this dataset, inspect the semantic model, or open the full dashboard workspace.</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => onNavigateTab('ask')} className="cursor-pointer rounded-full bg-[#c4a7ff] px-4 py-2.5 text-xs font-semibold text-[#251c34] transition hover:bg-[#d2bdff]">Ask AURA</button>
+            <button type="button" onClick={() => onNavigateTab('dashboard')} className="cursor-pointer rounded-full border border-white/20 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-white/10">Open dashboard</button>
           </div>
         </div>
       </div>
     </div>
   );
 };
+
+export default OverviewTab;
