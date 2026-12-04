@@ -14,7 +14,8 @@
     "lint": "tsc --noEmit",
     "db:generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
     "db:migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts",
-    "test": "tsx test/edgeCases.test.ts && tsx test/dashboardEngine.test.ts && tsx test/apiSecurity.test.ts"
+    "check:secrets": "node scripts/checkSecrets.mjs",
+    "test": "node scripts/checkSecrets.mjs && tsx test/edgeCases.test.ts && tsx test/dashboardEngine.test.ts && tsx test/apiSecurity.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
