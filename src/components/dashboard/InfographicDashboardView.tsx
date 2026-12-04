@@ -23,7 +23,7 @@ import {
   Layers,
   Check,
 } from 'lucide-react';
-import { DatasetState } from '../../types';
+import { DatasetState, RawRow } from '../../types';
 import {
   computeInfographicDashboard,
   formatShortAxisTick,
@@ -38,6 +38,7 @@ import { InfographicHeroVisual } from './InfographicHeroVisual';
 
 interface InfographicDashboardViewProps {
   dataset: DatasetState;
+  filteredRows?: RawRow[];
 }
 
 /**
@@ -173,7 +174,10 @@ const GradientSplineTrend: React.FC<{
   );
 };
 
-export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> = ({ dataset }) => {
+export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> = ({
+  dataset,
+  filteredRows,
+}) => {
   const [selectedEntity, setSelectedEntity] = useState<string>('ALL');
   const [filter1Value, setFilter1Value] = useState<string>('ALL');
   const [filter2Value, setFilter2Value] = useState<string>('ALL');
@@ -196,13 +200,21 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
 
   const palette = INFOGRAPHIC_PALETTES[paletteId];
 
+  const effectiveDataset = useMemo<DatasetState>(() => {
+    if (!filteredRows) return dataset;
+    return {
+      ...dataset,
+      cleanedRows: filteredRows,
+    };
+  }, [dataset, filteredRows]);
+
   const data = useMemo(() => {
-    return computeInfographicDashboard(dataset, mappingOverrides, {
+    return computeInfographicDashboard(effectiveDataset, mappingOverrides, {
       selectedEntity,
       filter1Value,
       filter2Value,
     });
-  }, [dataset, mappingOverrides, selectedEntity, filter1Value, filter2Value]);
+  }, [effectiveDataset, mappingOverrides, selectedEntity, filter1Value, filter2Value]);
 
   const effectiveHeroStyle =
     heroOverride === 'auto' ? data.detectedHeroStyle : heroOverride;
@@ -526,47 +538,65 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
             </div>
           </div>
 
-          {/* Center Horizontal Segmented Entity Slicer Strip */}
-          {data.entities.length > 0 && (
-            <div
-              role="tablist"
-              aria-label={`Filter by ${prettifyColumnName(data.mapping.entityCol)}`}
-              className="flex flex-wrap sm:flex-nowrap items-stretch bg-white border border-slate-200/90 rounded-xl p-1 shadow-[0_2px_10px_rgba(15,23,42,0.04)] overflow-x-auto"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={selectedEntity === 'ALL'}
-                onClick={() => setSelectedEntity('ALL')}
-                className={`px-3.5 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                  selectedEntity === 'ALL'
-                    ? 'text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-                }`}
-                style={selectedEntity === 'ALL' ? { backgroundColor: palette.accent } : undefined}
+          {/* Center Horizontal Segmented Entity Slicer Strip + Full Entity Selector */}
+          {data.allEntities.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="tablist"
+                aria-label={`Filter by ${prettifyColumnName(data.mapping.entityCol)}`}
+                className="flex flex-wrap sm:flex-nowrap items-stretch bg-white border border-slate-200/90 rounded-xl p-1 shadow-[0_2px_10px_rgba(15,23,42,0.04)] overflow-x-auto"
               >
-                All
-              </button>
-              {data.entities.map((entity) => {
-                const isActive = selectedEntity === entity;
-                return (
-                  <button
-                    key={entity}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    onClick={() => toggleEntity(entity)}
-                    className={`px-4 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 border-l border-slate-100 first:border-l-0 ${
-                      isActive
-                        ? 'text-white shadow-xs'
-                        : 'text-slate-700 hover:text-slate-900 hover:bg-slate-50'
-                    }`}
-                    style={isActive ? { backgroundColor: palette.accent } : undefined}
-                  >
-                    {entity}
-                  </button>
-                );
-              })}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedEntity === 'ALL'}
+                  onClick={() => setSelectedEntity('ALL')}
+                  className={`px-3.5 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                    selectedEntity === 'ALL'
+                      ? 'text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                  style={selectedEntity === 'ALL' ? { backgroundColor: palette.accent } : undefined}
+                >
+                  All
+                </button>
+                {data.entities.map((entity) => {
+                  const isActive = selectedEntity === entity;
+                  return (
+                    <button
+                      key={entity}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => toggleEntity(entity)}
+                      className={`px-4 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 border-l border-slate-100 first:border-l-0 ${
+                        isActive
+                          ? 'text-white shadow-xs'
+                          : 'text-slate-700 hover:text-slate-900 hover:bg-slate-50'
+                      }`}
+                      style={isActive ? { backgroundColor: palette.accent } : undefined}
+                    >
+                      {entity}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {data.allEntities.length > data.entities.length && (
+                <select
+                  aria-label={`Select any ${prettifyColumnName(data.mapping.entityCol)}`}
+                  value={selectedEntity}
+                  onChange={(e) => setSelectedEntity(e.target.value)}
+                  className="bg-white border border-slate-200/90 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 outline-none cursor-pointer"
+                >
+                  <option value="ALL">All {data.allEntities.length} entities...</option>
+                  {data.allEntities.map((entity) => (
+                    <option key={entity} value={entity}>
+                      {entity}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
           )}
 
@@ -689,12 +719,18 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
             </div>
 
             {/* Quiet Attribution & Active Slice Footnote */}
-            <div className="flex items-center gap-2 text-xs text-slate-500 pt-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 pt-1">
               <span className="font-semibold text-slate-700">Prepared by {authorCredit || 'AURA Studio'}</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">
                 {data.activeRowCount.toLocaleString()} of {data.totalRowCount.toLocaleString()} records
               </span>
+              {data.currencyNotice && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-slate-400">{data.currencyNotice}</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -855,7 +891,12 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
                     strokeWidth={2}
                     label={renderDonutLabel}
                     labelLine={{ stroke: '#CBD5E1', strokeWidth: 1 }}
-                    onClick={(entry: any) => entry?.name && toggleEntity(entry.name)}
+                    onClick={(entry: any) => {
+                      const sliceName = String(entry?.name || '');
+                      if (sliceName && !sliceName.startsWith('Other (')) {
+                        toggleEntity(sliceName);
+                      }
+                    }}
                     className="cursor-pointer"
                   >
                     {data.shareSlices.map((entry, idx) => {

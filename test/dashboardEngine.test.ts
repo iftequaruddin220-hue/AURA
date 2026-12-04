@@ -14,6 +14,20 @@ import {
   detectCurrencySymbol,
   RECORD_COUNT_METRIC,
 } from '../src/lib/dashboardVisualEngine.ts';
+import { computeInfographicDashboard } from '../src/lib/infographicEngine.ts';
+import { computeDashboardEngine } from '../src/lib/dashboardEngine.ts';
+import {
+  buildDatasetSemanticProfile,
+  detectExplicitCurrency,
+  parseNumericOrNull,
+} from '../src/lib/dashboard/semanticProfile.ts';
+import { buildDashboardFacts } from '../src/lib/dashboard/dashboardFactEngine.ts';
+import { checkVisualFitness } from '../src/lib/dashboard/visualFitnessEngine.ts';
+import { SUPPORTED_VISUAL_TYPES, VISUAL_CATALOG } from '../src/lib/dashboard/visualCatalog.ts';
+import {
+  buildDeterministicDashboardSpec,
+  validateDashboardSpec,
+} from '../src/lib/dashboard/spec.ts';
 import type { DatasetState, RawRow } from '../src/types.ts';
 import type { VisualConfig } from '../src/components/dashboard/types.ts';
 
@@ -362,6 +376,319 @@ console.log('\n▶ SUITE 5: Filter Normalization, Invalid Dates & CSV Safety');
       lines[1].includes(`"'@SUM(A1:A5)"`),
     'CSV cells starting with =, +, -, @ are neutralized against spreadsheet formula injection',
     `row=${lines[1]}`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// SUITE 6: Infographic Engine Correctness (Multi-Year, Full-Denominator, Callouts, Currency)
+// ---------------------------------------------------------------------------
+console.log('\n▶ SUITE 6: Infographic Engine Correctness');
+{
+  const multiYearEntities = [
+    'Entity_A', 'Entity_B', 'Entity_C', 'Entity_D',
+    'Entity_E', 'Entity_F', 'Entity_G', 'Entity_H',
+  ];
+  const rows: RawRow[] = multiYearEntities.map((ent, idx) => ({
+    order_date: idx % 2 === 0 ? '2024-01-15' : '2025-01-15',
+    brand: ent,
+    region: idx < 4 ? 'North' : 'South',
+    revenue: (idx + 1) * 100, // 100..800 -> total 3600
+    rating: 4 + (idx % 2) * 0.5,
+  }));
+
+  const ds = {
+    filename: 'multiyear_sales.csv',
+    cleanedRows: rows,
+    columnProfiles: [
+      { name: 'order_date', inferredType: 'date', semanticCategory: 'DATE', sampleValues: ['2024-01-15', '2025-01-15'] },
+      { name: 'brand', inferredType: 'string', semanticCategory: 'CATEGORY', sampleValues: ['Entity_A'] },
+      { name: 'region', inferredType: 'string', semanticCategory: 'LOCATION', sampleValues: ['North'] },
+      { name: 'revenue', inferredType: 'number', semanticCategory: 'MEASURE', sampleValues: [100, 800] },
+      { name: 'rating', inferredType: 'number', semanticCategory: 'MEASURE', sampleValues: [4, 4.5] },
+    ],
+  } as unknown as DatasetState;
+
+  const info = computeInfographicDashboard(ds, {}, {
+    selectedEntity: 'ALL',
+    filter1Value: 'ALL',
+    filter2Value: 'ALL',
+  });
+
+  // Multi-year January buckets must stay separate (YYYY-MM), never merged into one "Jan"
+  const trendLabels = info.trendPoints.map((t) => t.label);
+  assert(
+    info.trendPoints.length === 2 &&
+      trendLabels.some((l) => l.includes('2024')) &&
+      trendLabels.some((l) => l.includes('2025')),
+    'Multi-year dates (2024-01 vs 2025-01) stay in separate YYYY-MM buckets',
+    `labels=${JSON.stringify(trendLabels)}`
+  );
+
+  // Full-denominator donut share + Other collapse across 8 entities
+  const otherSlice = info.shareSlices.find((s) => s.name.startsWith('Other'));
+  const shareSum = info.shareSlices.reduce((s, x) => s + x.sharePct, 0);
+  const topSlice = info.shareSlices[0];
+  assert(
+    Boolean(otherSlice) &&
+      Math.abs(shareSum - 100) <= 0.6 &&
+      Math.abs(topSlice.sharePct - (800 / 3600) * 100) < 0.5,
+    'Donut shares compute against the full denominator across 8 entities and collapse tail into Other',
+    `slices=${JSON.stringify(info.shareSlices.map((s) => ({ name: s.name, sharePct: s.sharePct })))}`
+  );
+
+  // Full ranked entity selector (not truncated to 6 alphabetically)
+  assert(
+    info.allEntities.length === 8 && info.allEntities[0] === 'Entity_H',
+    'allEntities includes all 8 entities sorted by primary metric descending',
+    `allEntities=${JSON.stringify(info.allEntities)}`
+  );
+
+  // Only 2 numeric columns exist -> must produce <= 2 unique callouts (never padded to 4 duplicates)
+  const calloutCols = info.callouts.map((c) => c.column);
+  assert(
+    info.callouts.length === 2 && new Set(calloutCols).size === 2,
+    'Dataset with 2 numeric columns produces 2 unique callouts (never padded with duplicates)',
+    `callouts=${JSON.stringify(calloutCols)}`
+  );
+
+  // Unitless revenue column must not fabricate "$"
+  assert(
+    !info.spotlightFormatted.includes('$') &&
+      !detectExplicitCurrency('revenue').currencySymbol &&
+      detectExplicitCurrency('revenue_usd').currencySymbol === '$',
+    'Unitless revenue avoids fabricated "$" while explicit revenue_usd detects "$"',
+    `spotlight=${info.spotlightFormatted}`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// SUITE 7: International Parsing, Data Completeness & Advanced Filters
+// ---------------------------------------------------------------------------
+console.log('\n▶ SUITE 7: International Parsing, Completeness & Advanced Filters');
+{
+  assert(parseNumericOrNull('$1,250.50') === 1250.5, 'Parses US currency "$1,250.50" -> 1250.5');
+  assert(parseNumericOrNull('1.250,50') === 1250.5, 'Parses EU format "1.250,50" -> 1250.5');
+  assert(parseNumericOrNull('(420.25)') === -420.25, 'Parses accounting negative "(420.25)" -> -420.25');
+  assert(parseNumericOrNull('') === null && parseNumericOrNull('N/A') === null, 'Blank and "N/A" return null instead of 0');
+
+  const engineData = computeDashboardEngine(
+    [
+      { order_date: '2025-01-10', category: 'A', sales: 100, profit: 30 },
+      { order_date: '2025-02-10', category: 'B', sales: 200, profit: 50 },
+    ],
+    'sales',
+    'profit',
+    'order_date',
+    'category'
+  );
+  assert(
+    engineData.strategic.completenessLabel === 'Data completeness' &&
+      engineData.strategic.completenessPct === 100,
+    'Dashboard engine reports honest "Data completeness" instead of fabricated executive health score',
+    `label=${engineData.strategic.completenessLabel}, pct=${engineData.strategic.completenessPct}`
+  );
+
+  // Numeric range + custom date range filters
+  const filterRows: RawRow[] = [
+    { order_date: '2025-01-05', amount: 50, region: 'North' },
+    { order_date: '2025-02-15', amount: 150, region: 'North' },
+    { order_date: '2025-03-25', amount: 300, region: 'South' },
+  ];
+  const numericFiltered = filterDashboardRows(
+    filterRows,
+    [{ id: 'f-num', column: 'amount', label: 'Amount', type: 'numeric', selectedValues: [], numericRange: { min: 100, max: 250 } }],
+    null
+  );
+  assert(
+    numericFiltered.rows.length === 1 && numericFiltered.rows[0].amount === 150,
+    'Numeric range filter enforces min/max bounds accurately'
+  );
+
+  const dateRangeFiltered = filterDashboardRows(
+    filterRows,
+    [{ id: 'f-dr', column: 'order_date', label: 'Date', type: 'date', selectedValues: [], dateRange: { start: '2025-02-01', end: '2025-03-31' } }],
+    null
+  );
+  assert(
+    dateRangeFiltered.rows.length === 2,
+    'Custom dateRange filter enforces start/end bounds accurately',
+    `matched=${dateRangeFiltered.rows.length}`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// SUITE 8: Semantic Profile, Fact Engine & Visual Fitness
+// ---------------------------------------------------------------------------
+console.log('\n▶ SUITE 8: Semantic Profile, Fact Engine & Visual Fitness');
+{
+  const richRows: RawRow[] = [
+    { order_id: 1001, order_date: '2025-01-10', region: 'North', revenue: 500, profit: -40, margin_pct: 12 },
+    { order_id: 1002, order_date: '2025-02-10', region: 'South', revenue: 700, profit: 120, margin_pct: 17 },
+  ];
+  const ds = {
+    filename: 'orders_semantics.csv',
+    cleanedRows: richRows,
+    columnProfiles: [
+      { name: 'order_id', inferredType: 'number', semanticCategory: 'ID', sampleValues: [1001, 1002] },
+      { name: 'order_date', inferredType: 'date', semanticCategory: 'DATE', sampleValues: ['2025-01-10'] },
+      { name: 'region', inferredType: 'string', semanticCategory: 'LOCATION', sampleValues: ['North'] },
+      { name: 'revenue', inferredType: 'number', semanticCategory: 'MEASURE', sampleValues: [500, 700] },
+      { name: 'profit', inferredType: 'number', semanticCategory: 'MEASURE', sampleValues: [-40, 120] },
+      { name: 'margin_pct', inferredType: 'number', semanticCategory: 'PERCENTAGE', sampleValues: [12, 17] },
+    ],
+  } as unknown as DatasetState;
+
+  const profile = buildDatasetSemanticProfile(ds);
+  const idCol = profile.columns.find((c) => c.name === 'order_id');
+  const ratioCol = profile.columns.find((c) => c.name === 'margin_pct');
+  assert(
+    idCol?.role === 'id' && idCol.isAdditive === false,
+    'Semantic profile classifies order_id as non-additive ID',
+    `role=${idCol?.role}, isAdditive=${idCol?.isAdditive}`
+  );
+  assert(
+    ratioCol?.role === 'ratio' && ratioCol.isAdditive === false,
+    'Semantic profile classifies margin_pct as non-additive ratio',
+    `role=${ratioCol?.role}, isAdditive=${ratioCol?.isAdditive}`
+  );
+
+  const facts = buildDashboardFacts(richRows, profile);
+  const lineCheck = checkVisualFitness('line', profile, facts, {
+    dimensionCol: 'order_date',
+    metricCol: 'revenue',
+    aggregation: 'SUM',
+  });
+  assert(
+    lineCheck.eligible === false,
+    'VisualFitnessEngine rejects line chart when dataset has fewer than 4 chronological periods',
+    `rationale=${lineCheck.rationale}`
+  );
+
+  const donutCheck = checkVisualFitness('donut', profile, facts, {
+    dimensionCol: 'region',
+    metricCol: 'profit',
+    aggregation: 'SUM',
+  });
+  assert(
+    donutCheck.eligible === false,
+    'VisualFitnessEngine rejects donut chart when metric contains negative values',
+    `rationale=${donutCheck.rationale}`
+  );
+
+  const sumIdCheck = checkVisualFitness('bar', profile, facts, {
+    dimensionCol: 'region',
+    metricCol: 'order_id',
+    aggregation: 'SUM',
+  });
+  assert(
+    sumIdCheck.eligible === false,
+    'VisualFitnessEngine rejects SUM aggregation on identifier column'
+  );
+
+  assert(
+    SUPPORTED_VISUAL_TYPES.length === 11 &&
+      VISUAL_CATALOG.some((v) => v.type === 'kpi') &&
+      VISUAL_CATALOG.some((v) => v.type === 'stacked-bar') &&
+      VISUAL_CATALOG.some((v) => v.type === 'histogram') &&
+      VISUAL_CATALOG.some((v) => v.type === 'ai-insight'),
+    'VISUAL_CATALOG exposes all 11 supported visual types including kpi, stacked-bar, histogram, and ai-insight',
+    `count=${SUPPORTED_VISUAL_TYPES.length}`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// SUITE 9: DashboardSpec Validator & Deterministic Fallback
+// ---------------------------------------------------------------------------
+console.log('\n▶ SUITE 9: DashboardSpec Validator & Deterministic Fallback');
+{
+  const months = ['2025-01', '2025-02', '2025-03', '2025-04', '2025-05'];
+  const rows: RawRow[] = months.flatMap((m, i) => [
+    { order_id: i * 2 + 1, order_date: `${m}-10`, category: 'Cloud', region: 'North', revenue_usd: 1000 + i * 200, margin_pct: 25 + i },
+    { order_id: i * 2 + 2, order_date: `${m}-20`, category: 'AI', region: 'South', revenue_usd: 800 + i * 150, margin_pct: 30 + i },
+  ]);
+  const ds = {
+    filename: 'saas_metrics.csv',
+    cleanedRows: rows,
+    columnProfiles: [
+      { name: 'order_id', inferredType: 'number', semanticCategory: 'ID', sampleValues: [1, 2] },
+      { name: 'order_date', inferredType: 'date', semanticCategory: 'DATE', sampleValues: ['2025-01-10'] },
+      { name: 'category', inferredType: 'string', semanticCategory: 'CATEGORY', sampleValues: ['Cloud'] },
+      { name: 'region', inferredType: 'string', semanticCategory: 'LOCATION', sampleValues: ['North'] },
+      { name: 'revenue_usd', inferredType: 'number', semanticCategory: 'CURRENCY', sampleValues: [1000] },
+      { name: 'margin_pct', inferredType: 'number', semanticCategory: 'PERCENTAGE', sampleValues: [25] },
+    ],
+  } as unknown as DatasetState;
+
+  const profile = buildDatasetSemanticProfile(ds);
+  const facts = buildDashboardFacts(rows, profile);
+  const detSpec = buildDeterministicDashboardSpec(ds, 'EXECUTIVE_BENTO', {
+    profile,
+    factBundle: facts,
+  });
+
+  const validRes = validateDashboardSpec(detSpec, profile, facts);
+  assert(
+    validRes.valid === true,
+    'validateDashboardSpec accepts buildDeterministicDashboardSpec output',
+    `errors=${JSON.stringify(validRes.errors)}`
+  );
+
+  // Reject unknown factId
+  const badFactSpec = {
+    ...detSpec,
+    kpis: [{ ...detSpec.kpis[0], factId: 'fact_does_not_exist' }],
+  };
+  assert(
+    validateDashboardSpec(badFactSpec, profile, facts).valid === false,
+    'validateDashboardSpec rejects unknown factId'
+  );
+
+  // Reject unknown column
+  const badColSpec = {
+    ...detSpec,
+    visuals: [{ ...detSpec.visuals[0], metricCol: 'non_existent_col' }],
+  };
+  assert(
+    validateDashboardSpec(badColSpec, profile, facts).valid === false,
+    'validateDashboardSpec rejects unknown column'
+  );
+
+  // Reject duplicate KPI metricCol
+  const dupKpiSpec = {
+    ...detSpec,
+    kpis: [
+      detSpec.kpis[0],
+      { ...detSpec.kpis[0], id: 'kpi-dup' },
+    ],
+  };
+  assert(
+    validateDashboardSpec(dupKpiSpec, profile, facts).valid === false,
+    'validateDashboardSpec rejects duplicate KPI metricCol'
+  );
+
+  // Reject unsupported visual type
+  const badTypeSpec = {
+    ...detSpec,
+    visuals: [{ ...detSpec.visuals[0], type: 'radar_3d_unsupported' }],
+  };
+  assert(
+    validateDashboardSpec(badTypeSpec, profile, facts).valid === false,
+    'validateDashboardSpec rejects unsupported visual type'
+  );
+
+  // Reject SUM on ID or ratio column
+  const sumIdSpec = {
+    ...detSpec,
+    visuals: [{ ...detSpec.visuals[0], metricCol: 'order_id', aggregation: 'SUM' }],
+  };
+  const sumRatioSpec = {
+    ...detSpec,
+    visuals: [{ ...detSpec.visuals[0], metricCol: 'margin_pct', aggregation: 'SUM' }],
+  };
+  assert(
+    validateDashboardSpec(sumIdSpec, profile, facts).valid === false &&
+      validateDashboardSpec(sumRatioSpec, profile, facts).valid === false,
+    'validateDashboardSpec rejects SUM on ID and ratio columns'
   );
 }
 

@@ -7,6 +7,7 @@ import {
   auditLogs,
   connectors,
   dashboards,
+  dashboardVersions,
   datasetChunks,
   datasets,
   historicalBaselines,
@@ -1314,15 +1315,42 @@ workspaceRouter.post('/connectors/:id/test', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 8. Authenticated Dashboard Persistence (Atomic Tenant-Isolated Writes)
+// 8. Authenticated Dashboard Persistence (CRUD, Optimistic Locking & Versions)
 // ---------------------------------------------------------------------------
+const dashboardStatusEnum = z.enum(['DRAFT', 'SAVED', 'PUBLISHED']);
+
 const saveDashboardSchema = z.object({
   id: z.string().trim().min(1).max(140).optional(),
   workspaceId: z.string().trim().min(1).max(120).optional(),
   datasetKey: z.string().trim().min(1).max(200),
   name: z.string().trim().min(1).max(180),
+  status: dashboardStatusEnum.optional().default('SAVED'),
+  expectedVersion: z.number().int().min(1).optional(),
+  versionComment: z.string().trim().max(240).optional(),
   definitionJson: z.record(z.string(), z.unknown()),
 });
+
+const patchDashboardSchema = z.object({
+  name: z.string().trim().min(1).max(180).optional(),
+  status: dashboardStatusEnum.optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+  versionComment: z.string().trim().max(240).optional(),
+  definitionJson: z.record(z.string(), z.unknown()).optional(),
+});
+
+const createDashboardVersionSchema = z.object({
+  comment: z.string().trim().min(1).max(240),
+  definitionJson: z.record(z.string(), z.unknown()).optional(),
+});
+
+export class OptimisticLockConflictError extends Error {
+  currentVersion: number;
+  constructor(currentVersion: number) {
+    super(`Dashboard version conflict: expected a different version, current version is ${currentVersion}.`);
+    this.name = 'OptimisticLockConflictError';
+    this.currentVersion = currentVersion;
+  }
+}
 
 export async function upsertWorkspaceDashboardAtomic(params: {
   id?: string;
@@ -1330,27 +1358,64 @@ export async function upsertWorkspaceDashboardAtomic(params: {
   ownerUid: string;
   datasetKey: string;
   name: string;
+  status?: 'DRAFT' | 'SAVED' | 'PUBLISHED';
+  expectedVersion?: number;
+  versionComment?: string;
   definitionJson: Record<string, unknown>;
 }) {
   const suppliedId = params.id?.trim();
   const dashboardId = suppliedId || `dash-${crypto.randomBytes(6).toString('hex')}`;
+  const status = params.status || 'SAVED';
   const now = new Date();
 
   return db.transaction(async (tx) => {
     if (suppliedId) {
-      const updated = await tx
-        .update(dashboards)
-        .set({
-          datasetKey: params.datasetKey,
-          name: params.name,
-          definitionJson: params.definitionJson,
-          updatedAt: now,
-        })
+      const [existing] = await tx
+        .select()
+        .from(dashboards)
         .where(and(eq(dashboards.id, dashboardId), eq(dashboards.workspaceId, params.workspaceId)))
-        .returning();
+        .limit(1);
 
-      if (updated.length > 0) {
-        return updated[0];
+      if (existing) {
+        if (params.expectedVersion !== undefined && existing.version !== params.expectedVersion) {
+          throw new OptimisticLockConflictError(existing.version);
+        }
+        const nextVersion = existing.version + 1;
+        const [updated] = await tx
+          .update(dashboards)
+          .set({
+            datasetKey: params.datasetKey,
+            name: params.name,
+            status,
+            version: nextVersion,
+            definitionJson: params.definitionJson,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(dashboards.id, dashboardId),
+              eq(dashboards.workspaceId, params.workspaceId),
+              eq(dashboards.version, existing.version)
+            )
+          )
+          .returning();
+
+        if (!updated) {
+          throw new OptimisticLockConflictError(existing.version);
+        }
+
+        await tx.insert(dashboardVersions).values({
+          id: `dver-${crypto.randomBytes(6).toString('hex')}`,
+          dashboardId,
+          workspaceId: params.workspaceId,
+          versionNumber: nextVersion,
+          comment: params.versionComment || `Saved revision v${nextVersion}`,
+          savedByUid: params.ownerUid,
+          definitionJson: params.definitionJson,
+          createdAt: now,
+        });
+
+        return updated;
       }
 
       const inserted = await tx
@@ -1361,6 +1426,8 @@ export async function upsertWorkspaceDashboardAtomic(params: {
           datasetKey: params.datasetKey,
           ownerUid: params.ownerUid,
           name: params.name,
+          status,
+          version: 1,
           definitionJson: params.definitionJson,
           updatedAt: now,
         })
@@ -1370,6 +1437,18 @@ export async function upsertWorkspaceDashboardAtomic(params: {
       if (inserted.length === 0) {
         throw new CrossTenantWriteConflictError('DASHBOARD');
       }
+
+      await tx.insert(dashboardVersions).values({
+        id: `dver-${crypto.randomBytes(6).toString('hex')}`,
+        dashboardId,
+        workspaceId: params.workspaceId,
+        versionNumber: 1,
+        comment: params.versionComment || 'Initial saved dashboard snapshot',
+        savedByUid: params.ownerUid,
+        definitionJson: params.definitionJson,
+        createdAt: now,
+      });
+
       return inserted[0];
     }
 
@@ -1381,12 +1460,90 @@ export async function upsertWorkspaceDashboardAtomic(params: {
         datasetKey: params.datasetKey,
         ownerUid: params.ownerUid,
         name: params.name,
+        status,
+        version: 1,
         definitionJson: params.definitionJson,
         updatedAt: now,
       })
       .returning();
 
+    await tx.insert(dashboardVersions).values({
+      id: `dver-${crypto.randomBytes(6).toString('hex')}`,
+      dashboardId,
+      workspaceId: params.workspaceId,
+      versionNumber: 1,
+      comment: params.versionComment || 'Initial saved dashboard snapshot',
+      savedByUid: params.ownerUid,
+      definitionJson: params.definitionJson,
+      createdAt: now,
+    });
+
     return inserted;
+  });
+}
+
+export async function patchWorkspaceDashboardAtomic(params: {
+  id: string;
+  workspaceId: string;
+  actorUid: string;
+  name?: string;
+  status?: 'DRAFT' | 'SAVED' | 'PUBLISHED';
+  expectedVersion?: number;
+  versionComment?: string;
+  definitionJson?: Record<string, unknown>;
+}) {
+  const now = new Date();
+  return db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(dashboards)
+      .where(and(eq(dashboards.id, params.id), eq(dashboards.workspaceId, params.workspaceId)))
+      .limit(1);
+
+    if (!existing) {
+      return null;
+    }
+
+    if (params.expectedVersion !== undefined && existing.version !== params.expectedVersion) {
+      throw new OptimisticLockConflictError(existing.version);
+    }
+
+    const nextVersion = existing.version + 1;
+    const nextDefinition = (params.definitionJson ?? existing.definitionJson) as Record<string, unknown>;
+    const [updated] = await tx
+      .update(dashboards)
+      .set({
+        name: params.name ?? existing.name,
+        status: params.status ?? existing.status,
+        version: nextVersion,
+        definitionJson: nextDefinition,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(dashboards.id, existing.id),
+          eq(dashboards.workspaceId, existing.workspaceId),
+          eq(dashboards.version, existing.version)
+        )
+      )
+      .returning();
+
+    if (!updated) {
+      throw new OptimisticLockConflictError(existing.version);
+    }
+
+    await tx.insert(dashboardVersions).values({
+      id: `dver-${crypto.randomBytes(6).toString('hex')}`,
+      dashboardId: existing.id,
+      workspaceId: existing.workspaceId,
+      versionNumber: nextVersion,
+      comment: params.versionComment || `Updated to v${nextVersion} (${updated.status})`,
+      savedByUid: params.actorUid,
+      definitionJson: nextDefinition,
+      createdAt: now,
+    });
+
+    return updated;
   });
 }
 
@@ -1441,7 +1598,21 @@ workspaceRouter.post('/dashboards', async (req: AuthRequest, res) => {
       ownerUid: user.uid,
       datasetKey: parsed.data.datasetKey,
       name: parsed.data.name,
+      status: parsed.data.status,
+      expectedVersion: parsed.data.expectedVersion,
+      versionComment: parsed.data.versionComment,
       definitionJson: parsed.data.definitionJson,
+    });
+
+    await recordServerAuditLog({
+      workspaceId: targetWorkspaceId,
+      actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
+      action: 'SAVE_DASHBOARD',
+      targetType: 'DASHBOARD',
+      targetId: saved.id,
+      details: `Saved dashboard "${saved.name}" (v${saved.version}, status=${saved.status}).`,
     });
 
     res.status(201).json({ dashboard: saved });
@@ -1449,8 +1620,199 @@ workspaceRouter.post('/dashboards', async (req: AuthRequest, res) => {
     if (error instanceof CrossTenantWriteConflictError) {
       return res.status(403).json({ error: error.message });
     }
+    if (error instanceof OptimisticLockConflictError) {
+      return res.status(409).json({
+        code: 'VERSION_CONFLICT',
+        error: error.message,
+        currentVersion: error.currentVersion,
+      });
+    }
     console.error('Failed to save dashboard:', error);
     res.status(500).json({ error: 'Failed to save dashboard.' });
+  }
+});
+
+workspaceRouter.patch('/dashboards/:id', async (req: AuthRequest, res) => {
+  const parsed = patchDashboardSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid dashboard update payload.' });
+  }
+  const user = req.authUser!;
+
+  try {
+    const [record] = await db
+      .select()
+      .from(dashboards)
+      .where(eq(dashboards.id, req.params.id))
+      .limit(1);
+
+    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to update dashboards.' });
+    }
+
+    const updated = await patchWorkspaceDashboardAtomic({
+      id: record.id,
+      workspaceId: record.workspaceId,
+      actorUid: user.uid,
+      name: parsed.data.name,
+      status: parsed.data.status,
+      expectedVersion: parsed.data.expectedVersion,
+      versionComment: parsed.data.versionComment,
+      definitionJson: parsed.data.definitionJson,
+    });
+
+    if (!updated) return res.status(404).json({ error: 'Dashboard not found.' });
+
+    await recordServerAuditLog({
+      workspaceId: record.workspaceId,
+      actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
+      action: 'UPDATE_DASHBOARD',
+      targetType: 'DASHBOARD',
+      targetId: updated.id,
+      details: `Updated dashboard "${updated.name}" to v${updated.version} (status=${updated.status}).`,
+    });
+
+    res.json({ dashboard: updated });
+  } catch (error) {
+    if (error instanceof OptimisticLockConflictError) {
+      return res.status(409).json({
+        code: 'VERSION_CONFLICT',
+        error: error.message,
+        currentVersion: error.currentVersion,
+      });
+    }
+    console.error('Failed to update dashboard:', error);
+    res.status(500).json({ error: 'Failed to update dashboard.' });
+  }
+});
+
+workspaceRouter.delete('/dashboards/:id', async (req: AuthRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const [record] = await db
+      .select()
+      .from(dashboards)
+      .where(eq(dashboards.id, req.params.id))
+      .limit(1);
+
+    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    const canDelete = role && (record.ownerUid === user.uid || hasMinimumRole(role, 'Admin'));
+    if (!canDelete) {
+      return res.status(403).json({
+        error: 'Forbidden: only the dashboard owner or a workspace Admin can delete this dashboard.',
+      });
+    }
+
+    await db
+      .delete(dashboards)
+      .where(and(eq(dashboards.id, record.id), eq(dashboards.workspaceId, record.workspaceId)));
+
+    await recordServerAuditLog({
+      workspaceId: record.workspaceId,
+      actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
+      action: 'DELETE_DASHBOARD',
+      targetType: 'DASHBOARD',
+      targetId: record.id,
+      details: `Deleted dashboard "${record.name}".`,
+    });
+
+    res.json({ success: true, id: record.id });
+  } catch (error) {
+    console.error('Failed to delete dashboard:', error);
+    res.status(500).json({ error: 'Failed to delete dashboard.' });
+  }
+});
+
+workspaceRouter.get('/dashboards/:id/versions', async (req: AuthRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const [record] = await db
+      .select()
+      .from(dashboards)
+      .where(eq(dashboards.id, req.params.id))
+      .limit(1);
+
+    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    if (!role) {
+      return res.status(403).json({ error: 'Forbidden: cross-tenant dashboard version access denied.' });
+    }
+
+    const versions = await db
+      .select()
+      .from(dashboardVersions)
+      .where(
+        and(
+          eq(dashboardVersions.dashboardId, record.id),
+          eq(dashboardVersions.workspaceId, record.workspaceId)
+        )
+      )
+      .orderBy(desc(dashboardVersions.versionNumber))
+      .limit(50);
+
+    res.json({ versions });
+  } catch (error) {
+    console.error('Failed to load dashboard versions:', error);
+    res.status(500).json({ error: 'Failed to load dashboard versions.' });
+  }
+});
+
+workspaceRouter.post('/dashboards/:id/versions', async (req: AuthRequest, res) => {
+  const parsed = createDashboardVersionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'A version comment is required.' });
+  }
+  const user = req.authUser!;
+
+  try {
+    const [record] = await db
+      .select()
+      .from(dashboards)
+      .where(eq(dashboards.id, req.params.id))
+      .limit(1);
+
+    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to snapshot versions.' });
+    }
+
+    const updated = await patchWorkspaceDashboardAtomic({
+      id: record.id,
+      workspaceId: record.workspaceId,
+      actorUid: user.uid,
+      versionComment: parsed.data.comment,
+      definitionJson: parsed.data.definitionJson,
+    });
+
+    if (!updated) return res.status(404).json({ error: 'Dashboard not found.' });
+
+    const [latestVersion] = await db
+      .select()
+      .from(dashboardVersions)
+      .where(
+        and(
+          eq(dashboardVersions.dashboardId, record.id),
+          eq(dashboardVersions.versionNumber, updated.version)
+        )
+      )
+      .limit(1);
+
+    res.status(201).json({ dashboard: updated, version: latestVersion });
+  } catch (error) {
+    console.error('Failed to create dashboard version snapshot:', error);
+    res.status(500).json({ error: 'Failed to create dashboard version snapshot.' });
   }
 });
 

@@ -6,6 +6,7 @@ import {
   parseDateDeterministic,
 } from './calendarEngine';
 import { sanitizeForCsvExport } from './numberParser';
+import { parseNumericOrNull } from './dashboard/semanticProfile';
 import {
   VisualConfig,
   AggregationType,
@@ -232,9 +233,9 @@ export function computeVisualData(
     const validEntries: { row: RawRow; sourceRowIndex: number; xVal: number; yVal: number }[] = [];
     for (let i = 0; i < activeRows.length; i++) {
       const r = activeRows[i];
-      const xVal = Number(r[xCol]);
-      const yVal = Number(r[yCol]);
-      if (Number.isFinite(xVal) && Number.isFinite(yVal)) {
+      const xVal = parseNumericOrNull(r[xCol]);
+      const yVal = parseNumericOrNull(r[yCol]);
+      if (xVal !== null && yVal !== null) {
         validEntries.push({ row: r, sourceRowIndex: i, xVal, yVal });
       }
     }
@@ -288,8 +289,8 @@ export function computeVisualData(
   if (config.type === 'histogram') {
     const targetCol = useRecordCount ? activeDim : config.metricCol;
     const numericVals = activeRows
-      .map((r) => Number(r[targetCol]))
-      .filter((v) => Number.isFinite(v));
+      .map((r) => parseNumericOrNull(r[targetCol]))
+      .filter((v): v is number => v !== null);
 
     if (numericVals.length === 0) {
       return {
@@ -373,15 +374,15 @@ export function computeVisualData(
     for (const r of activeRows) {
       const dimVal = String(r[activeDim] ?? '').trim() || 'Unspecified';
       const stackVal = String(r[stackCol] ?? '').trim() || 'Other';
-      const numeric = useRecordCount ? 1 : Number(r[config.metricCol]);
-      const val = Number.isFinite(numeric) ? numeric : 0;
+      const numeric = useRecordCount ? 1 : parseNumericOrNull(r[config.metricCol]);
+      if (numeric === null) continue;
 
       if (!bucketMap.has(dimVal)) bucketMap.set(dimVal, new Map());
       const inner = bucketMap.get(dimVal)!;
       if (!inner.has(stackVal)) inner.set(stackVal, []);
-      inner.get(stackVal)!.push(val);
+      inner.get(stackVal)!.push(numeric);
       bucketCounts.set(dimVal, (bucketCounts.get(dimVal) || 0) + 1);
-      seriesTotals.set(stackVal, (seriesTotals.get(stackVal) || 0) + val);
+      seriesTotals.set(stackVal, (seriesTotals.get(stackVal) || 0) + numeric);
     }
 
     const topSeries = Array.from(seriesTotals.entries())
@@ -453,17 +454,15 @@ export function computeVisualData(
       rawDimVal = 'Unspecified';
     }
 
-    const pNum = useRecordCount ? 1 : Number(r[config.metricCol]);
-    const pVal = Number.isFinite(pNum) ? pNum : 0;
-    const sNum = config.secondaryMetricCol ? Number(r[config.secondaryMetricCol]) : 0;
-    const sVal = Number.isFinite(sNum) ? sNum : 0;
+    const pNum = useRecordCount ? 1 : parseNumericOrNull(r[config.metricCol]);
+    const sNum = config.secondaryMetricCol ? parseNumericOrNull(r[config.secondaryMetricCol]) : null;
 
     if (!groups.has(rawDimVal)) {
       groups.set(rawDimVal, { primaryVals: [], secondaryVals: [], count: 0, sortTimestamp });
     }
     const entry = groups.get(rawDimVal)!;
-    entry.primaryVals.push(pVal);
-    if (config.secondaryMetricCol) entry.secondaryVals.push(sVal);
+    if (pNum !== null) entry.primaryVals.push(pNum);
+    if (config.secondaryMetricCol && sNum !== null) entry.secondaryVals.push(sNum);
     entry.count += 1;
   }
 
@@ -525,12 +524,36 @@ export function computeVisualData(
     computedPoints.sort((a, b) => b.value - a.value);
   }
 
-  // Limit window: for chronological ascending time series, keep the LATEST N periods
+  // Limit window: for chronological ascending time series, keep the LATEST N periods;
+  // for donuts with SUM/COUNT, collapse remaining categories into an explicit "Other" slice so shares total 100%.
   if (config.limit && config.limit > 0 && computedPoints.length > config.limit) {
-    computedPoints =
-      isDateDim && config.sort !== 'DESC'
-        ? computedPoints.slice(-config.limit)
-        : computedPoints.slice(0, config.limit);
+    if (
+      config.type === 'donut' &&
+      !isDateDim &&
+      (useRecordCount || (config.aggregation || 'SUM') === 'SUM' || config.aggregation === 'COUNT')
+    ) {
+      const visibleCount = Math.max(1, config.limit - 1);
+      const head = computedPoints.slice(0, visibleCount);
+      const tail = computedPoints.slice(visibleCount);
+      const otherVal = tail.reduce((s, p) => s + p.value, 0);
+      const otherCount = tail.reduce((s, p) => s + p.count, 0);
+      computedPoints = [
+        ...head,
+        {
+          name: `Other (${tail.length})`,
+          value: otherVal,
+          count: otherCount,
+          sharePct: sumAll !== 0 ? Number(((otherVal / sumAll) * 100).toFixed(1)) : 0,
+          formattedValue: formatSmartNumber(otherVal, isCurrency, isPercent, 1, currencySymbol),
+          rawKey: '__OTHER__',
+        },
+      ];
+    } else {
+      computedPoints =
+        isDateDim && config.sort !== 'DESC'
+          ? computedPoints.slice(-config.limit)
+          : computedPoints.slice(0, config.limit);
+    }
   }
 
   return {
@@ -601,14 +624,21 @@ export function computeKpiMetrics(
   const isCurrency = !useRecordCount && isCurrencyMetricName(metricColName);
   const isPercent = !useRecordCount && isPercentMetricName(metricColName);
 
-  const rowValue = (r: RawRow): number => {
+  const rowValueOrNull = (r: RawRow): number | null => {
     if (useRecordCount) return 1;
-    const n = Number(r[metricColName]);
-    return Number.isFinite(n) ? n : 0;
+    return parseNumericOrNull(r[metricColName]);
   };
 
-  const totalSum = rows.reduce((s, r) => s + rowValue(r), 0);
-  const effectiveTotal = isPercent && !useRecordCount ? totalSum / rows.length : totalSum;
+  let totalSum = 0;
+  let validCount = 0;
+  for (const r of rows) {
+    const val = rowValueOrNull(r);
+    if (val !== null) {
+      totalSum += val;
+      validCount++;
+    }
+  }
+  const effectiveTotal = isPercent && !useRecordCount ? (validCount > 0 ? totalSum / validCount : 0) : totalSum;
 
   const isNegativeMetric =
     metricColName.toLowerCase().includes('churn') ||
@@ -642,7 +672,8 @@ export function computeKpiMetrics(
   for (const r of rows) {
     const parsedDate = parseDateDeterministic(r[dateColName]);
     if (!parsedDate) continue;
-    const val = rowValue(r);
+    const val = rowValueOrNull(r);
+    if (val === null) continue;
     const mKey = formatMonthKey(parsedDate);
     const dKey = formatDateKey(parsedDate);
 
@@ -1366,6 +1397,41 @@ export function filterDashboardRows(
     if (filter.type === 'dimension' && filter.selectedValues?.length > 0) {
       const selectedValues = new Set(filter.selectedValues.map(normalizeFilterToken));
       rows = rows.filter((row) => selectedValues.has(normalizeFilterToken(row[filter.column])));
+    }
+
+    if (filter.type === 'numeric' && filter.numericRange) {
+      const { min, max } = filter.numericRange;
+      if (min !== undefined || max !== undefined) {
+        rows = rows.filter((row) => {
+          const val = parseNumericOrNull(row[filter.column]);
+          if (val === null) return false;
+          if (min !== undefined && Number.isFinite(min) && val < min) return false;
+          if (max !== undefined && Number.isFinite(max) && val > max) return false;
+          return true;
+        });
+      }
+    }
+
+    if (filter.type === 'date' && (filter.dateRange?.start || filter.dateRange?.end)) {
+      const startDate = filter.dateRange.start ? parseDateDeterministic(filter.dateRange.start) : null;
+      const endDate = filter.dateRange.end ? parseDateDeterministic(filter.dateRange.end) : null;
+      const dateRows = rows
+        .map((row) => ({ row, date: parseDateDeterministic(row[filter.column]) }))
+        .filter((item): item is { row: RawRow; date: Date } => item.date !== null);
+
+      if (dateRows.length === 0) {
+        dateFilterNotice = `Custom date range matched 0 rows because column "${filter.column}" contains no valid parseable dates.`;
+        rows = [];
+        break;
+      }
+
+      rows = dateRows
+        .filter((item) => {
+          if (startDate && item.date.getTime() < startDate.getTime()) return false;
+          if (endDate && item.date.getTime() > endDate.getTime() + 86_400_000 - 1) return false;
+          return true;
+        })
+        .map((item) => item.row);
     }
 
     if (filter.type === 'date' && filter.datePreset && filter.datePreset !== 'ALL') {

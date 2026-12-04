@@ -26,44 +26,44 @@ interface StrategicViewProps {
 }
 
 export const StrategicView: React.FC<StrategicViewProps> = ({ data, revenueLabel }) => {
-  const { healthScore, healthStatus, strategicKpis, longTermTrajectory, strategicGoals, riskRadar } = data;
+  const { completenessPct, completenessStatus, strategicKpis, longTermTrajectory, riskRadar } = data;
 
   return (
     <div className="space-y-6">
-      {/* Executive Strategic Health Header */}
+      {/* Data Completeness Header */}
       <div className="bg-white border border-[#e2e1de] p-6 flex flex-col md:flex-row md:items-center justify-between gap-6">
         <div className="flex items-start space-x-4">
-          <div className="w-12 h-12 bg-[#1a1a1a] text-white flex items-center justify-center shrink-0 font-serif-cormorant text-2xl font-bold">
-            {healthScore}
+          <div className="w-12 h-12 bg-[#1a1a1a] text-white flex items-center justify-center shrink-0 font-mono-space text-xl font-bold tabular-nums">
+            {completenessPct}%
           </div>
           <div>
             <div className="flex items-center space-x-2">
-              <span className="meta text-[#248a3d] font-bold">[ Dataset Completeness ]</span>
+              <span className="meta text-[#248a3d] font-bold">[ Data completeness ]</span>
               <span
                 className={`tag text-[10px] ${
-                  healthStatus === 'OPTIMAL'
+                  completenessStatus === 'OPTIMAL'
                     ? 'border-[#248a3d] text-[#248a3d] bg-[#248a3d]/10'
-                    : healthStatus === 'STABLE'
+                    : completenessStatus === 'STABLE'
                     ? 'border-[#1a1a1a] text-[#1a1a1a] bg-[#f8f7f4]'
                     : 'border-amber-600 text-amber-700 bg-amber-50'
                 }`}
               >
-                {healthStatus}
+                {completenessStatus}
               </span>
             </div>
             <h3 className="font-serif-cormorant text-2xl font-normal text-[#1a1a1a] mt-0.5">
-              Dataset Coverage &amp; Observed Trends
+              Data Completeness &amp; Observed Trends
             </h3>
             <p className="text-xs text-[#1a1a1a]/60 font-mono-space mt-1 max-w-2xl">
-              Completeness is measured from populated cells. Period trends use uploaded dates; no targets or projections are inferred.
+              Data completeness measures populated cells only (not business health). Period trends use uploaded dates; no targets or projections are inferred.
             </p>
           </div>
         </div>
 
         <div className="flex items-center space-x-4 shrink-0 border-t md:border-t-0 md:border-l border-[#e2e1de] pt-4 md:pt-0 md:pl-6">
           <div className="text-right">
-            <span className="meta text-[#1a1a1a]/50 block">Dataset Signal</span>
-            <span className="font-mono-space text-xs font-bold text-[#1a1a1a]">{healthScore}% populated cells</span>
+            <span className="meta text-[#1a1a1a]/50 block">Data completeness</span>
+            <span className="font-mono-space text-xs font-bold text-[#1a1a1a] tabular-nums">{completenessPct}% populated cells</span>
           </div>
           <ShieldCheck className="w-6 h-6 text-[#248a3d]" />
         </div>

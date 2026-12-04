@@ -1,5 +1,6 @@
 import { DatasetState, RawRow } from '../types';
-import { parseInternationalNumber } from './numberParser';
+import { parseDateDeterministic } from './calendarEngine';
+import { detectExplicitCurrency, parseNumericOrNull } from './dashboard/semanticProfile';
 
 export type InfographicHeroStyle =
   | 'auto'
@@ -90,7 +91,7 @@ export interface InfographicColumnMapping {
   filter2Col: string;
   dateCol: string;
   spotlightMetricCol: string;
-  calloutCols: [string, string, string, string];
+  calloutCols: string[];
   ratingCol: string;
   volumeCol: string;
   shareCol: string;
@@ -112,9 +113,11 @@ export interface RankedEntityBar {
   formattedValue: string;
   sharePct: number;
   count: number;
+  isOther?: boolean;
 }
 
 export interface TrendPoint {
+  periodKey: string;
   label: string;
   shortLabel: string;
   value: number;
@@ -130,11 +133,13 @@ export interface InfographicComputedData {
   headlinePrimary: string;
   headlineAccent: string;
   description: string;
+  currencyNotice?: string;
   mapping: InfographicColumnMapping;
   availableCategoricalCols: string[];
   availableNumericCols: string[];
   availableDateCols: string[];
   entities: string[];
+  allEntities: string[];
   filter1Options: string[];
   filter2Options: string[];
   activeRowCount: number;
@@ -232,19 +237,24 @@ function pickIconKey(colName: string): InfographicCalloutMetric['iconKey'] {
   return 'activity';
 }
 
-export function formatInfographicNumber(value: number, colName = '', compact = false): string {
+const SHORT_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function formatInfographicNumber(
+  value: number,
+  colName = '',
+  compact = false,
+  explicitCurrencySymbol?: string
+): string {
   if (!Number.isFinite(value)) return '0';
   const lower = colName.toLowerCase();
-  const isCurrency =
-    lower.includes('revenue') ||
-    lower.includes('sales') ||
-    lower.includes('amount') ||
-    lower.includes('budget') ||
-    lower.includes('spend');
+  const currencyMeta = detectExplicitCurrency(colName);
   const isMillionsCol = lower.endsWith('_m') || lower.includes('(m)') || lower.includes('millions');
   const isPercent = lower.includes('pct') || lower.includes('percent') || lower.includes('margin_pct');
 
-  const prefix = isCurrency && !isMillionsCol ? '$' : '';
+  // Never infer "$" from generic words like revenue/sales/amount; require explicit currency metadata.
+  const symbol = explicitCurrencySymbol !== undefined ? explicitCurrencySymbol : (currencyMeta.currencySymbol || '');
+  const prefix = symbol && !isMillionsCol ? symbol : '';
+  const sign = value < 0 ? '-' : '';
   const abs = Math.abs(value);
 
   if (isPercent) {
@@ -253,17 +263,17 @@ export function formatInfographicNumber(value: number, colName = '', compact = f
   }
 
   if (isMillionsCol) {
-    return `${value.toFixed(2)}M`;
+    return `${sign}${symbol}${abs.toFixed(2)}M`;
   }
 
   if (compact) {
-    if (abs >= 1_000_000_000) return `${prefix}${(value / 1_000_000_000).toFixed(2)}B`;
-    if (abs >= 1_000_000) return `${prefix}${(value / 1_000_000).toFixed(2)}M`;
-    if (abs >= 10_000) return `${prefix}${(value / 1_000).toFixed(1)}K`;
-    if (abs >= 1_000) return `${prefix}${(value / 1_000).toFixed(2)}K`;
+    if (abs >= 1_000_000_000) return `${sign}${prefix}${(abs / 1_000_000_000).toFixed(2)}B`;
+    if (abs >= 1_000_000) return `${sign}${prefix}${(abs / 1_000_000).toFixed(2)}M`;
+    if (abs >= 10_000) return `${sign}${prefix}${(abs / 1_000).toFixed(1)}K`;
+    if (abs >= 1_000) return `${sign}${prefix}${(abs / 1_000).toFixed(2)}K`;
   } else {
-    if (abs >= 1_000_000_000) return `${prefix}${(value / 1_000_000_000).toFixed(2)}B`;
-    if (abs >= 1_000_000) return `${prefix}${(value / 1_000_000).toFixed(2)}M`;
+    if (abs >= 1_000_000_000) return `${sign}${prefix}${(abs / 1_000_000_000).toFixed(2)}B`;
+    if (abs >= 1_000_000) return `${sign}${prefix}${(abs / 1_000_000).toFixed(2)}M`;
   }
 
   if (lower.includes('rating') || lower.includes('score')) {
@@ -273,9 +283,9 @@ export function formatInfographicNumber(value: number, colName = '', compact = f
     return value.toFixed(1);
   }
   if (abs < 1000) {
-    return `${prefix}${value.toFixed(2)}`;
+    return `${sign}${prefix}${abs.toFixed(2)}`;
   }
-  return `${prefix}${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  return `${sign}${prefix}${abs.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
 }
 
 export function formatShortAxisTick(value: number): string {
@@ -288,10 +298,7 @@ export function formatShortAxisTick(value: number): string {
 
 function getNumericValue(row: RawRow, col: string): number | null {
   if (!col) return null;
-  const raw = row[col];
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  const parsed = parseInternationalNumber(raw);
-  return parsed.isValid ? parsed.value : null;
+  return parseNumericOrNull(row[col]);
 }
 
 function aggregateRows(rows: RawRow[], col: string, mode?: 'sum' | 'avg'): number {
@@ -358,7 +365,9 @@ function detectHeroStyleFromDataset(dataset: DatasetState, columns: string[]): E
   return 'retail';
 }
 
-function parseMonthOrPeriod(val: unknown): { label: string; shortLabel: string; order: number } | null {
+function parseMonthOrPeriod(
+  val: unknown
+): { key: string; label: string; shortLabel: string; order: number } | null {
   if (val === null || val === undefined) return null;
   const str = String(val).trim();
   if (!str) return null;
@@ -367,35 +376,38 @@ function parseMonthOrPeriod(val: unknown): { label: string; shortLabel: string; 
   if (MONTH_ORDER[lower]) {
     const m = MONTH_ORDER[lower];
     return {
+      key: `M-${String(m).padStart(2, '0')}`,
       label: FULL_MONTH_NAMES[m - 1],
-      shortLabel: FULL_MONTH_NAMES[m - 1],
+      shortLabel: SHORT_MONTH_NAMES[m - 1],
       order: m,
     };
   }
 
-  // ISO or standard date string
+  // ISO or YYYY-MM / YYYY/MM date string — preserve year in key & label so multi-year months never merge
   const isoMatch = /^(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?/.exec(str);
   if (isoMatch) {
     const year = Number(isoMatch[1]);
     const month = Number(isoMatch[2]);
     if (month >= 1 && month <= 12) {
+      const mm = String(month).padStart(2, '0');
       return {
-        label: FULL_MONTH_NAMES[month - 1],
-        shortLabel: FULL_MONTH_NAMES[month - 1],
+        key: `${year}-${mm}`,
+        label: `${SHORT_MONTH_NAMES[month - 1]} ${year}`,
+        shortLabel: `${SHORT_MONTH_NAMES[month - 1]} '${String(year).slice(2)}`,
         order: year * 100 + month,
       };
     }
   }
 
-  // Try Date.parse for formats like "Aug 2025", "08/15/2025"
-  const parsedMs = Date.parse(str);
-  if (!Number.isNaN(parsedMs)) {
-    const d = new Date(parsedMs);
-    const m = d.getUTCMonth();
-    const y = d.getUTCFullYear();
+  const parsedDate = parseDateDeterministic(str);
+  if (parsedDate) {
+    const m = parsedDate.getUTCMonth();
+    const y = parsedDate.getUTCFullYear();
+    const mm = String(m + 1).padStart(2, '0');
     return {
-      label: FULL_MONTH_NAMES[m],
-      shortLabel: FULL_MONTH_NAMES[m],
+      key: `${y}-${mm}`,
+      label: `${SHORT_MONTH_NAMES[m]} ${y}`,
+      shortLabel: `${SHORT_MONTH_NAMES[m]} '${String(y).slice(2)}`,
       order: y * 100 + (m + 1),
     };
   }
@@ -444,7 +456,7 @@ export function inferInfographicMapping(dataset: DatasetState): {
     // Check numeric
     const numHits = sampleValues.filter((v) => {
       if (typeof v === 'number') return Number.isFinite(v);
-      return parseInternationalNumber(v).isValid;
+      return parseNumericOrNull(v) !== null;
     }).length;
     const isIdCol = lower === 'id' || lower.endsWith('_id') || lower.includes('zip') || lower.includes('postal');
 
@@ -546,9 +558,8 @@ export function inferInfographicMapping(dataset: DatasetState): {
       calloutPool.push(c);
     }
   }
-  while (calloutPool.length < 4) {
-    calloutPool.push(numericCols[calloutPool.length % Math.max(1, numericCols.length)] || '');
-  }
+  // Never duplicate existing columns to pad 4 callouts; render only unique supported metrics.
+  const uniqueCalloutCols = calloutPool.filter(Boolean).slice(0, 4);
 
   return {
     mapping: {
@@ -557,7 +568,7 @@ export function inferInfographicMapping(dataset: DatasetState): {
       filter2Col,
       dateCol,
       spotlightMetricCol,
-      calloutCols: [calloutPool[0], calloutPool[1], calloutPool[2], calloutPool[3]],
+      calloutCols: uniqueCalloutCols,
       ratingCol,
       volumeCol,
       shareCol,
@@ -588,18 +599,18 @@ export function computeInfographicDashboard(
   const allCols = baseRows.length > 0 ? Object.keys(baseRows[0]) : [];
   const detectedHeroStyle = detectHeroStyleFromDataset(dataset, allCols);
 
-  // Extract entity list & secondary filter options from base rows
+  // Extract ALL entities ordered by primary metric descending (never drop categories alphabetically at 6)
   const entityTotalsForOrder = new Map<string, number>();
   for (const r of baseRows) {
     const name = mapping.entityCol ? String(r[mapping.entityCol] ?? 'Unassigned').trim() || 'Unassigned' : 'All Records';
-    const v = getNumericValue(r, mapping.volumeCol) ?? 1;
+    const v = mapping.volumeCol ? (getNumericValue(r, mapping.volumeCol) ?? 0) : 1;
     entityTotalsForOrder.set(name, (entityTotalsForOrder.get(name) || 0) + v);
   }
 
-  const entities = Array.from(entityTotalsForOrder.entries())
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .slice(0, 6)
+  const allEntities = Array.from(entityTotalsForOrder.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([name]) => name);
+  const entities = allEntities;
 
   const filter1Options = mapping.filter1Col
     ? Array.from(new Set(baseRows.map((r) => String(r[mapping.filter1Col] ?? '').trim()).filter(Boolean))).sort()
@@ -608,6 +619,27 @@ export function computeInfographicDashboard(
   const filter2Options = mapping.filter2Col
     ? Array.from(new Set(baseRows.map((r) => String(r[mapping.filter2Col] ?? '').trim()).filter(Boolean))).sort()
     : [];
+
+  // Detect explicit currency metadata from sample values + column names
+  const currencySymbolForCol = (col: string): string => {
+    if (!col) return '';
+    const profile = dataset.columnProfiles.find((p) => p.name === col);
+    const samples = [
+      ...(profile?.sampleValues || []),
+      ...baseRows.slice(0, 25).map((r) => r[col]),
+    ];
+    return detectExplicitCurrency(col, samples).currencySymbol || '';
+  };
+
+  const financialColsMissingCurrency = inferred.numericCols.filter((col) => {
+    const profile = dataset.columnProfiles.find((p) => p.name === col);
+    const meta = detectExplicitCurrency(col, profile?.sampleValues || []);
+    return meta.financialNameWithoutCurrency && !meta.currencySymbol;
+  });
+  const currencyNotice =
+    financialColsMissingCurrency.length > 0
+      ? `Currency not specified for ${financialColsMissingCurrency.slice(0, 3).map(prettifyColumnName).join(', ')}; showing unitless values.`
+      : undefined;
 
   // Rows filtered only by secondary slicers (used for cross-entity comparison charts so all entities stay visible)
   const slicerRows = baseRows.filter((r) => {
@@ -620,7 +652,7 @@ export function computeInfographicDashboard(
     return true;
   });
 
-  // Rows filtered by entity + secondary slicers (used for Spotlight, 4 Hero Callouts, and Trend curve)
+  // Rows filtered by entity + secondary slicers (used for Spotlight, Hero Callouts, and Trend curve)
   const activeRows = slicerRows.filter((r) => {
     if (filters.selectedEntity !== 'ALL' && mapping.entityCol) {
       return (String(r[mapping.entityCol] ?? 'Unassigned').trim() || 'Unassigned') === filters.selectedEntity;
@@ -637,26 +669,40 @@ export function computeInfographicDashboard(
       ? `Total ${spotlightBaseLabel}`
       : spotlightBaseLabel;
   const spotlightFormatted = mapping.spotlightMetricCol
-    ? formatInfographicNumber(spotlightValue, mapping.spotlightMetricCol, false)
+    ? formatInfographicNumber(
+        spotlightValue,
+        mapping.spotlightMetricCol,
+        false,
+        currencySymbolForCol(mapping.spotlightMetricCol)
+      )
     : activeRows.length.toLocaleString();
 
-  // 4 Hero Callout KPIs
-  const callouts: InfographicCalloutMetric[] = mapping.calloutCols.map((col, idx) => {
+  // Unique Hero Callout KPIs (1..4 unique metrics only; never duplicate columns)
+  const uniqueCalloutCols = Array.from(new Set(mapping.calloutCols.filter(Boolean)));
+  const callouts: InfographicCalloutMetric[] = uniqueCalloutCols.map((col, idx) => {
     const agg: 'sum' | 'avg' = shouldUseAverage(col) ? 'avg' : 'sum';
-    const val = col ? aggregateRows(activeRows, col, agg) : 0;
+    const val = aggregateRows(activeRows, col, agg);
     return {
       id: `callout-${idx}`,
       column: col,
-      label: prettifyColumnName(col || `Metric ${idx + 1}`),
+      label: prettifyColumnName(col),
       value: val,
-      formattedValue: col ? formatInfographicNumber(val, col, false) : '—',
+      formattedValue: formatInfographicNumber(val, col, false, currencySymbolForCol(col)),
       aggregation: agg,
       iconKey: pickIconKey(col),
     };
   });
 
-  // Helper to aggregate per entity over slicerRows
-  const groupByEntity = (col: string, mode: 'sum' | 'avg'): RankedEntityBar[] => {
+  // Helper to aggregate per entity over slicerRows with TRUE full-dataset denominator
+  const groupByEntity = (
+    col: string,
+    mode: 'sum' | 'avg',
+    options: { maxVisible?: number; includeOtherBucket?: boolean } = {}
+  ): { bars: RankedEntityBar[]; fullTotal: number } => {
+    const maxVisible = options.maxVisible ?? 6;
+    const includeOtherBucket = options.includeOtherBucket ?? false;
+    const sym = currencySymbolForCol(col);
+
     const buckets = new Map<string, RawRow[]>();
     for (const r of slicerRows) {
       const name = mapping.entityCol ? String(r[mapping.entityCol] ?? 'Unassigned').trim() || 'Unassigned' : 'Dataset';
@@ -671,21 +717,48 @@ export function computeInfographicDashboard(
     }));
 
     rawList.sort((a, b) => b.value - a.value);
-    const topList = rawList.slice(0, 6);
-    const total = topList.reduce((acc, item) => acc + Math.max(0, item.value), 0);
 
-    return topList.map((item) => ({
+    // Compute denominator across ALL categories before slicing
+    const fullTotal = rawList.reduce((acc, item) => acc + Math.max(0, item.value), 0);
+
+    const formatItem = (item: { name: string; value: number; count: number; isOther?: boolean }): RankedEntityBar => ({
       name: item.name,
       value: item.value,
-      formattedValue: col ? formatInfographicNumber(item.value, col, mode === 'sum') : item.count.toLocaleString(),
-      sharePct: total > 0 ? (Math.max(0, item.value) / total) * 100 : 0,
+      formattedValue: col ? formatInfographicNumber(item.value, col, mode === 'sum', sym) : item.count.toLocaleString(),
+      sharePct: fullTotal > 0 ? Number(((Math.max(0, item.value) / fullTotal) * 100).toFixed(2)) : 0,
       count: item.count,
-    }));
+      isOther: item.isOther,
+    });
+
+    if (includeOtherBucket && mode === 'sum' && rawList.length > maxVisible) {
+      const visibleCount = Math.max(1, maxVisible - 1);
+      const head = rawList.slice(0, visibleCount);
+      const tail = rawList.slice(visibleCount);
+      const otherValue = tail.reduce((acc, item) => acc + item.value, 0);
+      const otherCount = tail.reduce((acc, item) => acc + item.count, 0);
+      return {
+        bars: [
+          ...head.map(formatItem),
+          formatItem({
+            name: `Other (${tail.length})`,
+            value: otherValue,
+            count: otherCount,
+            isOther: true,
+          }),
+        ],
+        fullTotal,
+      };
+    }
+
+    return {
+      bars: rawList.slice(0, maxVisible).map(formatItem),
+      fullTotal,
+    };
   };
 
   // Card 1: Ranked horizontal bars (Rating / Score / Secondary KPI)
   const ratingAgg: 'sum' | 'avg' = shouldUseAverage(mapping.ratingCol) ? 'avg' : 'sum';
-  const ratingBars = groupByEntity(mapping.ratingCol, ratingAgg);
+  const ratingBars = groupByEntity(mapping.ratingCol, ratingAgg, { maxVisible: 6 }).bars;
   const ratingTitle = mapping.entityCol && mapping.ratingCol
     ? `${prettifyColumnName(mapping.entityCol)} ${prettifyColumnName(mapping.ratingCol)}s`.replace(/ss$/i, 's')
     : prettifyColumnName(mapping.ratingCol || 'Performance Score');
@@ -694,14 +767,15 @@ export function computeInfographicDashboard(
       ? `Average ${prettifyColumnName(mapping.ratingCol).toLowerCase()} by ${prettifyColumnName(mapping.entityCol || 'segment').toLowerCase()}`
       : `Total ${prettifyColumnName(mapping.ratingCol).toLowerCase()} by ${prettifyColumnName(mapping.entityCol || 'segment').toLowerCase()}`;
 
-  // Card 2: Smooth Gradient Spline Trend
-  const trendMap = new Map<string, { label: string; shortLabel: string; order: number; rows: RawRow[] }>();
+  // Card 2: Smooth Gradient Spline Trend — multi-year safe YYYY-MM keys
+  const trendMap = new Map<string, { periodKey: string; label: string; shortLabel: string; order: number; rows: RawRow[] }>();
   if (mapping.dateCol) {
     for (const r of activeRows) {
       const parsed = parseMonthOrPeriod(r[mapping.dateCol]);
-      const key = parsed ? parsed.label : String(r[mapping.dateCol] ?? 'Period').trim() || 'Period';
+      const key = parsed ? parsed.key : String(r[mapping.dateCol] ?? 'Period').trim() || 'Period';
       if (!trendMap.has(key)) {
         trendMap.set(key, {
+          periodKey: key,
           label: parsed ? parsed.label : key,
           shortLabel: parsed ? parsed.shortLabel : key.slice(0, 10),
           order: parsed ? parsed.order : trendMap.size + 1,
@@ -711,11 +785,11 @@ export function computeInfographicDashboard(
       trendMap.get(key)!.rows.push(r);
     }
   } else if (mapping.filter1Col) {
-    // Fallback to secondary dimension so the spline card is always informative
     for (const r of activeRows) {
       const key = String(r[mapping.filter1Col] ?? 'Group').trim() || 'Group';
       if (!trendMap.has(key)) {
         trendMap.set(key, {
+          periodKey: key,
           label: key,
           shortLabel: key.length > 10 ? `${key.slice(0, 9)}…` : key,
           order: trendMap.size + 1,
@@ -728,10 +802,11 @@ export function computeInfographicDashboard(
 
   const trendPoints: TrendPoint[] = Array.from(trendMap.values())
     .sort((a, b) => a.order - b.order)
-    .slice(0, 8)
+    .slice(-12)
     .map((bucket) => {
       const val = mapping.volumeCol ? aggregateRows(bucket.rows, mapping.volumeCol, spotlightAgg) : bucket.rows.length;
       return {
+        periodKey: bucket.periodKey,
         label: bucket.label,
         shortLabel: bucket.shortLabel,
         value: Number(val.toFixed(2)),
@@ -743,19 +818,25 @@ export function computeInfographicDashboard(
   const trendTitle = mapping.dateCol
     ? `Monthly ${prettifyColumnName(mapping.volumeCol || 'Activity')} Trend`
     : `${prettifyColumnName(mapping.volumeCol || 'Activity')} by ${prettifyColumnName(mapping.filter1Col || 'Group')}`;
-  const trendSubtitle = `${spotlightLabel} across ${mapping.dateCol ? 'observed periods' : prettifyColumnName(mapping.filter1Col || 'segments').toLowerCase()}`;
+  const trendSubtitle = `${spotlightLabel} across ${mapping.dateCol ? 'observed chronological periods' : prettifyColumnName(mapping.filter1Col || 'segments').toLowerCase()}`;
 
   // Card 3: Ranked Vertical Columns
-  const volumeBars = groupByEntity(mapping.volumeCol, 'sum');
+  const volumeBars = groupByEntity(mapping.volumeCol, 'sum', { maxVisible: 6 }).bars;
   const volumeTitle = `${prettifyColumnName(mapping.volumeCol || 'Records')} by ${prettifyColumnName(mapping.entityCol || 'Category')}`;
   const volumeSubtitle = `Comparative ${prettifyColumnName(mapping.volumeCol || 'volume').toLowerCase()} across ${prettifyColumnName(mapping.entityCol || 'entities').toLowerCase()}s`;
 
-  // Card 4: Center-Total Ring Donut
-  const shareBars = groupByEntity(mapping.shareCol, 'sum');
-  const shareTotal = shareBars.reduce((acc, s) => acc + Math.max(0, s.value), 0);
-  const shareTotalFormatted = formatInfographicNumber(shareTotal, mapping.shareCol, true);
+  // Card 4: Center-Total Ring Donut (true full-dataset total + Other bucket when > 5 categories)
+  const shareGrouped = groupByEntity(mapping.shareCol, 'sum', { maxVisible: 5, includeOtherBucket: true });
+  const shareBars = shareGrouped.bars;
+  const shareTotal = shareGrouped.fullTotal;
+  const shareTotalFormatted = formatInfographicNumber(
+    shareTotal,
+    mapping.shareCol,
+    true,
+    currencySymbolForCol(mapping.shareCol)
+  );
   const shareTitle = `${prettifyColumnName(mapping.shareCol || 'Value')} by ${prettifyColumnName(mapping.entityCol || 'Category')}`;
-  const shareSubtitle = `Share of ${prettifyColumnName(mapping.shareCol || 'total').toLowerCase()} by each ${prettifyColumnName(mapping.entityCol || 'segment').toLowerCase()}`;
+  const shareSubtitle = `Full-total share of ${prettifyColumnName(mapping.shareCol || 'total').toLowerCase()} across all ${allEntities.length} ${prettifyColumnName(mapping.entityCol || 'segment').toLowerCase()}s`;
 
   // Clean editorial brand & headline generation
   const cleanFileBase = dataset.filename
@@ -785,11 +866,13 @@ export function computeInfographicDashboard(
     headlinePrimary,
     headlineAccent,
     description: `Compare performance, ${prettifyColumnName(mapping.volumeCol).toLowerCase()}, ${prettifyColumnName(mapping.ratingCol).toLowerCase()} and more across ${brandSource.toLowerCase()}.`,
+    currencyNotice,
     mapping,
     availableCategoricalCols: inferred.categoricalCols,
     availableNumericCols: inferred.numericCols,
     availableDateCols: inferred.dateCols,
     entities,
+    allEntities,
     filter1Options,
     filter2Options,
     activeRowCount: activeRows.length,

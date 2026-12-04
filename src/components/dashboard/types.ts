@@ -64,6 +64,8 @@ export interface VisualConfig {
   drillHierarchy?: string[];
   currentDrillIndex?: number;
   currentDrillValue?: string;
+  rationale?: string;
+  factId?: string;
 }
 
 export interface DashboardFilter {
@@ -74,7 +76,7 @@ export interface DashboardFilter {
   selectedValues: string[];
   datePreset?: string;
   dateRange?: { start: string; end: string };
-  numericRange?: { min: number; max: number };
+  numericRange?: { min?: number; max?: number };
 }
 
 export interface DashboardVersion {
@@ -96,10 +98,19 @@ export interface DashboardDefinition {
   description: string;
   datasetFilename: string;
   type: DashboardCategoryType;
+  preset?:
+    | 'EXECUTIVE_BENTO'
+    | 'STORY_INFOGRAPHIC'
+    | 'ANALYST_EXPLORER'
+    | 'OPERATIONS_MONITOR'
+    | 'FINANCE_REVIEW';
+  specSource?: 'AI_PLANNED' | 'DETERMINISTIC_FALLBACK' | 'USER_EDITED';
+  fallbackReason?: string;
   owner: string;
   lastUpdated?: string;
   updatedAt?: string;
-  status: 'Live' | 'Verified' | 'Draft';
+  status: 'Draft' | 'Saved' | 'Published' | 'Live' | 'Verified';
+  version?: number;
   isFavorite?: boolean;
   theme: DashboardTheme;
   filters: DashboardFilter[];

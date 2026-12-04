@@ -1,4 +1,4 @@
-import { RawRow, FunctionalDashboardType } from '../types';
+import { RawRow } from '../types';
 import {
   extractDatasetDateBounds,
   computeCalendarTimeIntelligence,
@@ -9,10 +9,12 @@ import {
   computeBivariateAnalysis,
   computeUnivariateStatistics,
 } from './statisticalEngine';
+import { parseNumericOrNull } from './dashboard/semanticProfile';
 
 export interface StrategicDashboardData {
-  healthScore: number;
-  healthStatus: 'OPTIMAL' | 'STABLE' | 'ATTENTION_REQUIRED';
+  completenessPct: number;
+  completenessLabel: 'Data completeness';
+  completenessStatus: 'OPTIMAL' | 'STABLE' | 'ATTENTION_REQUIRED';
   strategicKpis: {
     id: string;
     label: string;
@@ -121,13 +123,19 @@ export function computeDashboardEngine(
   const count = rows.length;
   const cols = count > 0 ? Object.keys(rows[0]) : [];
 
-  // Compute actual total revenue and profit strictly from dataset
+  // Compute actual total revenue and profit strictly from dataset using international number parsing
   const totalRevenue = revenueCol
-    ? rows.reduce((s, r) => s + (Number(r[revenueCol]) || 0), 0)
+    ? rows.reduce((s, r) => {
+        const n = parseNumericOrNull(r[revenueCol]);
+        return n !== null ? s + n : s;
+      }, 0)
     : 0;
 
   const totalProfit = profitCol
-    ? rows.reduce((s, r) => s + (Number(r[profitCol]) || 0), 0)
+    ? rows.reduce((s, r) => {
+        const n = parseNumericOrNull(r[profitCol]);
+        return n !== null ? s + n : s;
+      }, 0)
     : 0;
 
   const grossMargin = totalRevenue > 0 ? totalProfit / totalRevenue : 0;
@@ -149,9 +157,9 @@ export function computeDashboardEngine(
     const value = row[col];
     return value !== null && value !== undefined && String(value).trim() !== '';
   }).length, 0);
-  const healthScore = cellCount ? Math.round((populatedCells / cellCount) * 100) : 0;
-  const healthStatus: 'OPTIMAL' | 'STABLE' | 'ATTENTION_REQUIRED' =
-    healthScore >= 98 ? 'OPTIMAL' : healthScore >= 90 ? 'STABLE' : 'ATTENTION_REQUIRED';
+  const completenessPct = cellCount ? Math.round((populatedCells / cellCount) * 100) : 0;
+  const completenessStatus: 'OPTIMAL' | 'STABLE' | 'ATTENTION_REQUIRED' =
+    completenessPct >= 98 ? 'OPTIMAL' : completenessPct >= 90 ? 'STABLE' : 'ATTENTION_REQUIRED';
   const validDatedRows = effectiveDateCol
     ? rows.reduce((sum, row) => sum + (parseDateDeterministic(row[effectiveDateCol]) ? 1 : 0), 0)
     : 0;
@@ -178,7 +186,10 @@ export function computeDashboardEngine(
   // Historical monthly observations only. Forecasts require a separately validated model.
   const strategicTrajectory = periodBuckets.map((bucket) => {
     const bRev = revenueCol
-      ? bucket.rows.reduce((s, r) => s + (Number(r[revenueCol]) || 0), 0)
+      ? bucket.rows.reduce((s, r) => {
+          const n = parseNumericOrNull(r[revenueCol]);
+          return n !== null ? s + n : s;
+        }, 0)
       : bucket.rows.length;
 
     const actual = Math.round(bRev);
@@ -194,7 +205,8 @@ export function computeDashboardEngine(
 
   for (const r of rows) {
     const cat = String(r[primaryCatCol] || 'Unassigned');
-    const val = revenueCol ? Number(r[revenueCol]) || 0 : 1;
+    const val = revenueCol ? parseNumericOrNull(r[revenueCol]) : 1;
+    if (val === null) continue;
     catRevMap.set(cat, (catRevMap.get(cat) || 0) + val);
   }
 
@@ -216,13 +228,17 @@ export function computeDashboardEngine(
 
   // Loss-making records count
   const lossRowsCount = profitCol
-    ? rows.filter((r) => Number(r[profitCol]) < 0).length
+    ? rows.filter((r) => {
+        const n = parseNumericOrNull(r[profitCol]);
+        return n !== null && n < 0;
+      }).length
     : 0;
 
   // 1. STRATEGIC DASHBOARD DATA
   const strategicData: StrategicDashboardData = {
-    healthScore,
-    healthStatus,
+    completenessPct,
+    completenessLabel: 'Data completeness',
+    completenessStatus,
     strategicKpis: [
       {
         id: 'skpi-rev',

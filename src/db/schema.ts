@@ -111,11 +111,37 @@ export const dashboards = pgTable(
       .references(() => users.uid, { onDelete: 'cascade' })
       .notNull(),
     name: text('name').notNull(),
+    status: text('status').notNull().default('DRAFT'),
+    version: integer('version').notNull().default(1),
     definitionJson: jsonb('definition_json').notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
   (table) => [
     index('dashboards_workspace_updated_idx').on(table.workspaceId, table.updatedAt),
+  ]
+);
+
+export const dashboardVersions = pgTable(
+  'dashboard_versions',
+  {
+    id: text('id').primaryKey(),
+    dashboardId: text('dashboard_id')
+      .references(() => dashboards.id, { onDelete: 'cascade' })
+      .notNull(),
+    workspaceId: text('workspace_id')
+      .references(() => workspaces.id, { onDelete: 'cascade' })
+      .notNull(),
+    versionNumber: integer('version_number').notNull(),
+    comment: text('comment').notNull().default(''),
+    savedByUid: text('saved_by_uid')
+      .references(() => users.uid, { onDelete: 'cascade' })
+      .notNull(),
+    definitionJson: jsonb('definition_json').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('dashboard_versions_dash_ver_unique').on(table.dashboardId, table.versionNumber),
+    index('dashboard_versions_workspace_created_idx').on(table.workspaceId, table.createdAt),
   ]
 );
 

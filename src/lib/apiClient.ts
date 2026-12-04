@@ -12,7 +12,7 @@ export interface ApiRequestOptions {
 }
 
 async function requestJson<T>(
-  method: 'GET' | 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   path: string,
   body?: unknown,
   options: ApiRequestOptions = {}
@@ -72,6 +72,15 @@ export async function postJson<T>(
   const options: ApiRequestOptions =
     typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
   return requestJson<T>('POST', path, body, options);
+}
+
+/** Patch JSON on a same-origin endpoint with optional Bearer auth. */
+export async function patchJson<T>(
+  path: string,
+  body: unknown,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  return requestJson<T>('PATCH', path, body, options);
 }
 
 /** Delete a resource on a same-origin JSON endpoint with optional Bearer auth. */

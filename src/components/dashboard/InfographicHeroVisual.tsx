@@ -427,25 +427,37 @@ export const InfographicHeroVisual: React.FC<InfographicHeroVisualProps> = ({
         className="hidden md:block absolute inset-0 w-full h-full pointer-events-none z-10"
         aria-hidden="true"
       >
-        {/* Top-left callout line -> fuselage/wing root */}
-        <line x1="215" y1="84" x2="275" y2="178" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
-        <circle cx="275" cy="178" r="7" fill={palette.accent} fillOpacity="0.2" />
-        <circle cx="275" cy="178" r="3.5" fill={palette.accent} />
+        {c0 && (
+          <>
+            <line x1="215" y1="84" x2="275" y2="178" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
+            <circle cx="275" cy="178" r="7" fill={palette.accent} fillOpacity="0.2" />
+            <circle cx="275" cy="178" r="3.5" fill={palette.accent} />
+          </>
+        )}
 
-        {/* Top-right callout line -> tail/peak */}
-        <line x1="565" y1="78" x2="624" y2="148" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
-        <circle cx="624" cy="148" r="7" fill={palette.accent} fillOpacity="0.2" />
-        <circle cx="624" cy="148" r="3.5" fill={palette.accent} />
+        {c1 && (
+          <>
+            <line x1="565" y1="78" x2="624" y2="148" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
+            <circle cx="624" cy="148" r="7" fill={palette.accent} fillOpacity="0.2" />
+            <circle cx="624" cy="148" r="3.5" fill={palette.accent} />
+          </>
+        )}
 
-        {/* Bottom-left callout line -> engine/core */}
-        <line x1="295" y1="312" x2="368" y2="255" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
-        <circle cx="368" cy="255" r="7" fill={palette.accent} fillOpacity="0.2" />
-        <circle cx="368" cy="255" r="3.5" fill={palette.accent} />
+        {c2 && (
+          <>
+            <line x1="295" y1="312" x2="368" y2="255" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
+            <circle cx="368" cy="255" r="7" fill={palette.accent} fillOpacity="0.2" />
+            <circle cx="368" cy="255" r="3.5" fill={palette.accent} />
+          </>
+        )}
 
-        {/* Bottom-right callout line -> rear wing/duration */}
-        <line x1="650" y1="304" x2="578" y2="236" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
-        <circle cx="578" cy="236" r="7" fill={palette.accent} fillOpacity="0.2" />
-        <circle cx="578" cy="236" r="3.5" fill={palette.accent} />
+        {c3 && (
+          <>
+            <line x1="650" y1="304" x2="578" y2="236" stroke={palette.accent} strokeWidth="1.4" strokeOpacity="0.65" />
+            <circle cx="578" cy="236" r="7" fill={palette.accent} fillOpacity="0.2" />
+            <circle cx="578" cy="236" r="3.5" fill={palette.accent} />
+          </>
+        )}
       </svg>
 
       {/* Centerpiece Domain Illustration */}

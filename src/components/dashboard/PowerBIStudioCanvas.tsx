@@ -53,19 +53,8 @@ export const PowerBIStudioCanvas: React.FC<PowerBIStudioCanvasProps> = ({
 }) => {
   const { cleanedRows } = dataset;
 
-  // STRICT DEDUPLICATION: Ensure no duplicate record exists in the working set
-  const deduplicatedRows = useMemo(() => {
-    const seen = new Set<string>();
-    const unique: RawRow[] = [];
-    for (const r of cleanedRows) {
-      const sig = JSON.stringify(r);
-      if (!seen.has(sig)) {
-        seen.add(sig);
-        unique.push(r);
-      }
-    }
-    return unique;
-  }, [cleanedRows]);
+  // Preserve all working rows without silent deduplication.
+  const deduplicatedRows = cleanedRows;
 
   // Power BI Theme State
   const [theme, setTheme] = useState<PbiTheme>('CLASSIC');

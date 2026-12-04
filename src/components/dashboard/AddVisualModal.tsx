@@ -1,7 +1,21 @@
 import React, { useState } from 'react';
-import { X, BarChart3, LineChart, PieChart, ScatterChart, Table as TableIcon, Plus } from 'lucide-react';
+import {
+  X,
+  BarChart3,
+  LineChart,
+  PieChart,
+  ScatterChart,
+  Table as TableIcon,
+  Plus,
+  Hash,
+  Layers,
+  AreaChart,
+  BarChart2,
+  Sparkles,
+} from 'lucide-react';
 import { VisualType, VisualConfig } from './types';
 import { DatasetState } from '../../types';
+import { VISUAL_CATALOG } from '../../lib/dashboard/visualCatalog';
 
 interface AddVisualModalProps {
   isOpen: boolean;
@@ -9,6 +23,20 @@ interface AddVisualModalProps {
   onClose: () => void;
   onAddVisual: (visual: VisualConfig) => void;
 }
+
+const ICON_MAP: Record<VisualType, React.ComponentType<{ className?: string }>> = {
+  kpi: Hash,
+  bar: BarChart3,
+  'horizontal-bar': BarChart2,
+  'stacked-bar': Layers,
+  line: LineChart,
+  area: AreaChart,
+  donut: PieChart,
+  scatter: ScatterChart,
+  histogram: BarChart3,
+  table: TableIcon,
+  'ai-insight': Sparkles,
+};
 
 export const AddVisualModal: React.FC<AddVisualModalProps> = ({
   isOpen,
@@ -18,7 +46,12 @@ export const AddVisualModal: React.FC<AddVisualModalProps> = ({
 }) => {
   const { columnProfiles } = dataset;
   const measureCols = columnProfiles
-    .filter((p) => p.semanticCategory === 'MEASURE' || p.semanticCategory === 'CURRENCY' || p.inferredType === 'number')
+    .filter(
+      (p) =>
+        p.semanticCategory === 'MEASURE' ||
+        p.semanticCategory === 'CURRENCY' ||
+        p.inferredType === 'number'
+    )
     .map((p) => p.name);
 
   const dimensionCols = columnProfiles
@@ -27,86 +60,99 @@ export const AddVisualModal: React.FC<AddVisualModalProps> = ({
 
   const [title, setTitle] = useState('');
   const [selectedType, setSelectedType] = useState<VisualType>('bar');
-  const [dimension, setDimension] = useState(dimensionCols[0] || 'Category');
-  const [metric, setMetric] = useState(measureCols[0] || 'Sales');
+  const [dimension, setDimension] = useState(
+    dimensionCols[0] || columnProfiles[0]?.name || 'Category'
+  );
+  const [secondaryDimension, setSecondaryDimension] = useState(
+    dimensionCols[1] || dimensionCols[0] || ''
+  );
+  const [metric, setMetric] = useState(measureCols[0] || '__RECORD_COUNT__');
   const [width, setWidth] = useState<1 | 2 | 3 | 4>(2);
 
   if (!isOpen) return null;
 
-  const visualTypes: { type: VisualType; label: string; desc: string; icon: any }[] = [
-    { type: 'bar', label: 'Vertical Column', desc: 'Ranked comparisons & discrete categories', icon: BarChart3 },
-    { type: 'horizontal-bar', label: 'Horizontal Bar', desc: 'Long category labels & rankings', icon: BarChart3 },
-    { type: 'area', label: 'Area Trend', desc: 'Time series & cumulative run-rate trajectories', icon: LineChart },
-    { type: 'line', label: 'Line Trajectory', desc: 'Continuous temporal trends & rates', icon: LineChart },
-    { type: 'donut', label: 'Donut Composition', desc: 'Part-to-whole dimensional distribution', icon: PieChart },
-    { type: 'table', label: 'Matrix Table', desc: 'High-density multi-metric scorecards', icon: TableIcon },
-    { type: 'scatter', label: 'Scatter Correlation', desc: 'Bivariate dispersion & cluster analysis', icon: ScatterChart },
-  ];
+  const selectedEntry = VISUAL_CATALOG.find((v) => v.type === selectedType) || VISUAL_CATALOG[0];
+  const needsSecondaryDimension = selectedType === 'stacked-bar';
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const isCount = metric === '__RECORD_COUNT__';
+    const metricDisplay = isCount ? 'Record Count' : metric;
     const newVisual: VisualConfig = {
       id: `vis-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      title: title.trim() || `${metric} by ${dimension}`,
-      subtitle: `${selectedType.toUpperCase()} breakdown evaluated deterministically`,
+      title: title.trim() || `${metricDisplay} by ${dimension}`,
+      subtitle: `${selectedEntry.label} evaluated deterministically`,
       type: selectedType,
       metricCol: metric,
       dimensionCol: dimension,
-      aggregation: 'SUM',
-      sort: 'DESC',
+      secondaryDimensionCol: needsSecondaryDimension ? secondaryDimension || undefined : undefined,
+      aggregation: isCount ? 'COUNT' : 'SUM',
+      sort: selectedType === 'line' || selectedType === 'area' ? 'ALPHA_ASC' : 'DESC',
       width,
-      showLegend: selectedType === 'donut',
+      showLegend: selectedType === 'donut' || selectedType === 'stacked-bar',
       showDataLabels: selectedType === 'bar' || selectedType === 'horizontal-bar',
+      rationale: selectedEntry.description,
     };
     onAddVisual(newVisual);
     onClose();
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 backdrop-blur-xs animate-in fade-in">
-      <div className="bg-white border-2 border-[#1a1a1a] shadow-2xl max-w-xl w-full">
+    <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4 backdrop-blur-xs animate-in fade-in">
+      <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="p-4 border-b border-[#e2e1de] bg-[#f8f7f4] flex items-center justify-between">
-          <div className="flex items-center space-x-2">
-            <div className="p-1 bg-[#1a1a1a] text-white">
+        <div className="px-5 py-4 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+          <div className="flex items-center space-x-2.5">
+            <div className="w-7 h-7 rounded-lg bg-violet-600 text-white flex items-center justify-center">
               <Plus className="w-4 h-4" />
             </div>
-            <h3 className="font-serif-cormorant text-xl font-normal text-[#1a1a1a]">
-              Add New Visualization
-            </h3>
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">Add Visualization</h3>
+              <p className="text-xs text-slate-500">
+                All {VISUAL_CATALOG.length} registered visual patterns backed by deterministic computation
+              </p>
+            </div>
           </div>
-          <button onClick={onClose} className="p-1 hover:bg-[#eae8e3] text-[#1a1a1a] cursor-pointer">
-            <X className="w-5 h-5" />
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-600 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Form */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs font-mono-space">
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto text-xs">
           {/* Visual Type Picker */}
           <div>
-            <label className="block text-[#1a1a1a]/60 uppercase tracking-wider text-[10px] mb-2 font-bold">
-              Select Chart Pattern
+            <label className="block text-slate-500 uppercase tracking-wider text-[10px] mb-2 font-semibold">
+              Select Visual Pattern ({VISUAL_CATALOG.length})
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {visualTypes.map((vt) => {
-                const Icon = vt.icon;
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {VISUAL_CATALOG.map((vt) => {
+                const Icon = ICON_MAP[vt.type] || BarChart3;
                 const isSelected = selectedType === vt.type;
                 return (
                   <button
                     type="button"
                     key={vt.type}
                     onClick={() => setSelectedType(vt.type)}
-                    className={`p-2.5 border text-left flex items-start space-x-2.5 transition-all cursor-pointer ${
+                    className={`p-2.5 rounded-xl border text-left flex items-start space-x-2 transition-all cursor-pointer ${
                       isSelected
-                        ? 'border-[#1a1a1a] bg-[#1a1a1a] text-white'
-                        : 'border-[#e2e1de] bg-[#f8f7f4] text-[#1a1a1a] hover:border-[#1a1a1a]'
+                        ? 'border-violet-600 bg-violet-600 text-white'
+                        : 'border-slate-200 bg-slate-50/60 text-slate-800 hover:border-slate-400'
                     }`}
                   >
                     <Icon className="w-4 h-4 mt-0.5 shrink-0" />
-                    <div>
-                      <div className="font-bold">{vt.label}</div>
-                      <div className={`text-[10px] ${isSelected ? 'text-white/70' : 'text-[#1a1a1a]/50'}`}>
-                        {vt.desc}
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate">{vt.label}</div>
+                      <div
+                        className={`text-[10px] leading-snug line-clamp-2 ${
+                          isSelected ? 'text-violet-100' : 'text-slate-500'
+                        }`}
+                      >
+                        {vt.description}
                       </div>
                     </div>
                   </button>
@@ -118,13 +164,13 @@ export const AddVisualModal: React.FC<AddVisualModalProps> = ({
           {/* Dimension & Metric Selectors */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-[#1a1a1a]/60 uppercase tracking-wider text-[10px] mb-1 font-bold">
-                Dimension (X-Axis)
+              <label className="block text-slate-500 uppercase tracking-wider text-[10px] mb-1 font-semibold">
+                {selectedType === 'scatter' ? 'X-Axis Metric' : 'Dimension (Axis / Groups)'}
               </label>
               <select
                 value={dimension}
                 onChange={(e) => setDimension(e.target.value)}
-                className="w-full bg-[#f8f7f4] border border-[#1a1a1a] p-2 text-xs font-mono-space outline-none"
+                className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs text-slate-800 outline-none focus:border-violet-500"
               >
                 {columnProfiles.map((c) => (
                   <option key={c.name} value={c.name}>
@@ -135,14 +181,15 @@ export const AddVisualModal: React.FC<AddVisualModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-[#1a1a1a]/60 uppercase tracking-wider text-[10px] mb-1 font-bold">
-                Metric (Y-Axis)
+              <label className="block text-slate-500 uppercase tracking-wider text-[10px] mb-1 font-semibold">
+                {selectedType === 'scatter' ? 'Y-Axis Metric' : 'Metric (Measure)'}
               </label>
               <select
                 value={metric}
                 onChange={(e) => setMetric(e.target.value)}
-                className="w-full bg-[#f8f7f4] border border-[#1a1a1a] p-2 text-xs font-mono-space outline-none"
+                className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs text-slate-800 outline-none focus:border-violet-500"
               >
+                <option value="__RECORD_COUNT__">Record Count (Row Volume)</option>
                 {measureCols.map((m) => (
                   <option key={m} value={m}>
                     {m}
@@ -152,29 +199,48 @@ export const AddVisualModal: React.FC<AddVisualModalProps> = ({
             </div>
           </div>
 
+          {needsSecondaryDimension && (
+            <div>
+              <label className="block text-slate-500 uppercase tracking-wider text-[10px] mb-1 font-semibold">
+                Stack Series Dimension
+              </label>
+              <select
+                value={secondaryDimension}
+                onChange={(e) => setSecondaryDimension(e.target.value)}
+                className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs text-slate-800 outline-none focus:border-violet-500"
+              >
+                {columnProfiles.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name} ({c.inferredType})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* Title & Width */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="sm:col-span-2">
-              <label className="block text-[#1a1a1a]/60 uppercase tracking-wider text-[10px] mb-1 font-bold">
+              <label className="block text-slate-500 uppercase tracking-wider text-[10px] mb-1 font-semibold">
                 Custom Title (Optional)
               </label>
               <input
                 type="text"
-                placeholder={`${metric} by ${dimension}`}
+                placeholder={`${metric === '__RECORD_COUNT__' ? 'Record Count' : metric} by ${dimension}`}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                className="w-full bg-[#f8f7f4] border border-[#1a1a1a] p-2 text-xs font-mono-space outline-none"
+                className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs text-slate-800 outline-none focus:border-violet-500"
               />
             </div>
 
             <div>
-              <label className="block text-[#1a1a1a]/60 uppercase tracking-wider text-[10px] mb-1 font-bold">
+              <label className="block text-slate-500 uppercase tracking-wider text-[10px] mb-1 font-semibold">
                 Width
               </label>
               <select
                 value={width}
-                onChange={(e) => setWidth(Number(e.target.value) as any)}
-                className="w-full bg-[#f8f7f4] border border-[#1a1a1a] p-2 text-xs font-mono-space outline-none"
+                onChange={(e) => setWidth(Number(e.target.value) as 1 | 2 | 3 | 4)}
+                className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs text-slate-800 outline-none focus:border-violet-500"
               >
                 <option value={1}>25% (1 col)</option>
                 <option value={2}>50% (2 cols)</option>
@@ -185,17 +251,17 @@ export const AddVisualModal: React.FC<AddVisualModalProps> = ({
           </div>
 
           {/* Footer */}
-          <div className="pt-4 border-t border-[#e2e1de] flex justify-end space-x-2">
+          <div className="pt-4 border-t border-slate-200 flex justify-end space-x-2">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 border border-[#1a1a1a] text-xs font-mono-space font-bold hover:bg-[#f8f7f4] cursor-pointer"
+              className="px-4 py-2 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-5 py-2 bg-[#1a1a1a] text-white text-xs font-mono-space font-bold hover:bg-black cursor-pointer"
+              className="px-5 py-2 bg-violet-600 text-white rounded-xl text-xs font-semibold hover:bg-violet-700 cursor-pointer"
             >
               Add Visual to Canvas
             </button>

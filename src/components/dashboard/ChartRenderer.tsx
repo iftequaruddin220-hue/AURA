@@ -17,6 +17,7 @@ import {
   Tooltip,
   Legend,
   CartesianGrid,
+  LabelList,
 } from 'recharts';
 import { VisualConfig, CrossFilterState } from './types';
 import { computeVisualData, formatSmartNumber } from '../../lib/dashboardVisualEngine';
@@ -33,21 +34,21 @@ interface ChartRendererProps {
 }
 
 const LIGHT_PALETTE = [
-  '#1a1a1a',
-  '#248a3d',
-  '#2563eb',
-  '#d97706',
   '#7c3aed',
-  '#0d9488',
-  '#dc2626',
-  '#475569',
+  '#2563eb',
+  '#0ea5e9',
+  '#10b981',
+  '#f59e0b',
+  '#6366f1',
+  '#ec4899',
+  '#64748b',
 ];
 
 const DARK_PALETTE = [
+  '#a78bfa',
   '#38bdf8',
   '#34d399',
   '#fbbf24',
-  '#a78bfa',
   '#fb7185',
   '#2dd4bf',
   '#60a5fa',
@@ -59,15 +60,16 @@ function getChartThemeTokens(theme?: string) {
   return {
     isDark,
     palette: isDark ? DARK_PALETTE : LIGHT_PALETTE,
-    primaryStroke: isDark ? '#38bdf8' : '#1a1a1a',
-    primaryBar: isDark ? '#38bdf8' : '#1a1a1a',
-    secondaryBar: isDark ? '#94a3b8' : '#2b2b2b',
-    accentSelected: '#248a3d',
-    gridStroke: isDark ? '#334155' : '#e2e1de',
-    tickFill: isDark ? '#cbd5e1' : '#1a1a1a',
+    primaryStroke: isDark ? '#a78bfa' : '#7c3aed',
+    primaryBar: isDark ? '#a78bfa' : '#7c3aed',
+    secondaryBar: isDark ? '#60a5fa' : '#2563eb',
+    accentSelected: '#10b981',
+    gridStroke: isDark ? '#334155' : '#e2e8f0',
+    tickFill: isDark ? '#cbd5e1' : '#334155',
+    labelFill: isDark ? '#e2e8f0' : '#0f172a',
     emptyBox: isDark
       ? 'border-[#334155] bg-[#0f172a] text-slate-400'
-      : 'border-[#e2e1de] bg-[#fcfbf9] text-[#1a1a1a]/40',
+      : 'border-slate-200 bg-slate-50/70 text-slate-500',
   };
 }
 
@@ -168,15 +170,82 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
     );
     return (
       <div className="h-64 flex flex-col items-center justify-center text-center p-6">
-        <span className="text-xs font-mono-space uppercase tracking-wider opacity-60 mb-2">
+        <span className="text-xs font-medium uppercase tracking-wider text-slate-500 mb-2">
           {activeMetric} ({config.aggregation})
         </span>
-        <div className="font-mono-space text-5xl font-bold tracking-tight">
+        <div className="text-5xl font-bold tracking-tight text-slate-900 tabular-nums">
           {formattedTotal}
         </div>
-        <span className="text-xs font-mono-space opacity-50 mt-3">
+        <span className="text-xs text-slate-500 mt-3 tabular-nums">
           Across {data.length.toLocaleString()} {activeDimension} groups ({rows.length.toLocaleString()} records)
         </span>
+      </div>
+    );
+  }
+
+  // Deterministic Analytical Insight Card
+  if (config.type === 'ai-insight') {
+    const topItem = data[0];
+    const secondItem = data[1];
+    const formattedTotal = formatSmartNumber(
+      totalValue,
+      Boolean(config.currencySymbol),
+      false,
+      1,
+      config.currencySymbol || ''
+    );
+    return (
+      <div className="min-h-64 flex flex-col justify-between p-5 bg-slate-50/70 rounded-xl border border-slate-200/80">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500">
+            <span>Verified Summary · {config.aggregation}({activeMetric})</span>
+            <span className="tabular-nums">{rows.length.toLocaleString()} records</span>
+          </div>
+
+          <p className="text-sm text-slate-800 leading-relaxed">
+            {topItem ? (
+              <>
+                <span className="font-semibold text-slate-900">{topItem.name}</span> leads{' '}
+                <span className="font-medium">{activeDimension}</span> at{' '}
+                <span className="font-semibold text-violet-700 tabular-nums">{topItem.formattedValue}</span>
+                {topItem.sharePct !== undefined ? (
+                  <> ({topItem.sharePct}% of total)</>
+                ) : null}
+                {secondItem ? (
+                  <>
+                    , ahead of <span className="font-medium">{secondItem.name}</span> at{' '}
+                    <span className="tabular-nums">{secondItem.formattedValue}</span>.
+                  </>
+                ) : (
+                  '.'
+                )}
+              </>
+            ) : (
+              <>Evaluated {formattedTotal} across active records.</>
+            )}
+          </p>
+
+          {config.rationale && (
+            <p className="text-xs text-slate-500 leading-relaxed">{config.rationale}</p>
+          )}
+        </div>
+
+        <div className="grid grid-cols-3 gap-2 pt-4 mt-4 border-t border-slate-200/80 text-xs">
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">Aggregate</div>
+            <div className="font-bold text-slate-900 tabular-nums mt-0.5">{formattedTotal}</div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">Groups</div>
+            <div className="font-bold text-slate-900 tabular-nums mt-0.5">{data.length}</div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">Top Share</div>
+            <div className="font-bold text-slate-900 tabular-nums mt-0.5">
+              {topItem?.sharePct !== undefined ? `${topItem.sharePct}%` : '—'}
+            </div>
+          </div>
+        </div>
       </div>
     );
   }
@@ -211,9 +280,23 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
               cx="50%"
               cy="50%"
               innerRadius={55}
-              outerRadius={85}
+              outerRadius={82}
               paddingAngle={2}
-              onClick={(entry: any) => onSelectDataPoint(activeDimension, String(entry?.name || ''), config.id)}
+              label={
+                config.showDataLabels
+                  ? (entry: any) =>
+                      entry?.sharePct !== undefined && entry.sharePct >= 4
+                        ? `${String(entry.name).slice(0, 12)} ${entry.sharePct}%`
+                        : ''
+                  : false
+              }
+              labelLine={config.showDataLabels}
+              onClick={(entry: any) => {
+                const sliceName = String(entry?.name || '');
+                if (sliceName && !sliceName.startsWith('Other (')) {
+                  onSelectDataPoint(activeDimension, sliceName, config.id);
+                }
+              }}
               className="cursor-pointer"
             >
               {data.map((entry, index) => {
@@ -296,7 +379,15 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
             />
             <YAxis tick={{ fontSize: 10, fill: tokens.tickFill }} />
             <Tooltip content={<CustomTooltip />} />
-            <Bar dataKey="value" fill={tokens.primaryBar} />
+            <Bar dataKey="value" fill={tokens.primaryBar} radius={[4, 4, 0, 0]}>
+              {config.showDataLabels && (
+                <LabelList
+                  dataKey="formattedValue"
+                  position="top"
+                  style={{ fontSize: 10, fill: tokens.labelFill, fontWeight: 600 }}
+                />
+              )}
+            </Bar>
           </BarChart>
         </ResponsiveContainer>
       </div>
@@ -332,7 +423,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
               width={80}
             />
             <Tooltip content={<CustomTooltip />} />
-            <Bar dataKey="value" className="cursor-pointer">
+            <Bar dataKey="value" className="cursor-pointer" radius={[0, 4, 4, 0]}>
               {data.map((entry, index) => {
                 const isSelected = isPointSelected(entry.name);
                 const isDimmed = activeValue !== undefined && !isSelected;
@@ -344,6 +435,13 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
                   />
                 );
               })}
+              {config.showDataLabels && (
+                <LabelList
+                  dataKey="formattedValue"
+                  position="right"
+                  style={{ fontSize: 10, fill: tokens.labelFill, fontWeight: 600 }}
+                />
+              )}
             </Bar>
           </BarChart>
         </ResponsiveContainer>
@@ -392,12 +490,20 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
                 fillOpacity={1}
                 fill={`url(#grad-${config.id})`}
                 className="cursor-pointer"
-              />
+              >
+                {config.showDataLabels && (
+                  <LabelList
+                    dataKey="formattedValue"
+                    position="top"
+                    style={{ fontSize: 10, fill: tokens.labelFill, fontWeight: 600 }}
+                  />
+                )}
+              </Area>
             </AreaChart>
           ) : (
             <LineChart
               data={data}
-              margin={{ top: 10, right: 20, left: 0, bottom: 20 }}
+              margin={{ top: 18, right: 20, left: 0, bottom: 20 }}
               onClick={(e: any) => {
                 if (e && e.activePayload && e.activePayload[0]) {
                   const p = e.activePayload[0].payload;
@@ -417,7 +523,15 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
                 dot={{ r: 3, fill: tokens.primaryStroke }}
                 activeDot={{ r: 6 }}
                 className="cursor-pointer"
-              />
+              >
+                {config.showDataLabels && (
+                  <LabelList
+                    dataKey="formattedValue"
+                    position="top"
+                    style={{ fontSize: 10, fill: tokens.labelFill, fontWeight: 600 }}
+                  />
+                )}
+              </Line>
             </LineChart>
           )}
         </ResponsiveContainer>
@@ -495,7 +609,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
             tick={{ fontSize: 10, fill: tokens.tickFill, opacity: 0.85 }}
           />
           <Tooltip content={<CustomTooltip />} />
-          <Bar dataKey="value" className="cursor-pointer">
+          <Bar dataKey="value" className="cursor-pointer" radius={[4, 4, 0, 0]}>
             {data.map((entry, index) => {
               const isSelected = isPointSelected(entry.name);
               const isDimmed = activeValue !== undefined && !isSelected;
@@ -507,6 +621,13 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
                 />
               );
             })}
+            {config.showDataLabels && (
+              <LabelList
+                dataKey="formattedValue"
+                position="top"
+                style={{ fontSize: 10, fill: tokens.labelFill, fontWeight: 600 }}
+              />
+            )}
           </Bar>
         </BarChart>
       </ResponsiveContainer>

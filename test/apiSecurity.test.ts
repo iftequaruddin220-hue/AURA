@@ -29,6 +29,8 @@ import {
 import { aiRouter, validateGeneratedCode } from '../server/routes/aiRoutes.ts';
 import {
   CrossTenantWriteConflictError,
+  OptimisticLockConflictError,
+  patchWorkspaceDashboardAtomic,
   upsertWorkspaceDashboardAtomic,
   upsertWorkspaceDatasetAtomic,
 } from '../server/routes/workspaceRoutes.ts';
@@ -51,6 +53,7 @@ import { evaluateProductionQualityGate } from '../src/lib/productionQualityGate.
 import { db, isDatabaseConfigured, pool } from '../src/db/index.ts';
 import {
   dashboards,
+  dashboardVersions,
   datasets,
   datasetChunks,
   savedInsights,
@@ -240,6 +243,12 @@ async function runTests() {
       { method: 'POST', path: '/api/v1/datasets/ds-test/finalize', body: {} },
       { method: 'GET', path: '/api/v1/dashboards' },
       { method: 'POST', path: '/api/v1/dashboards', body: { id: 'd1', name: 'Test', datasetKey: 'a.csv', definitionJson: {} } },
+      { method: 'PATCH', path: '/api/v1/dashboards/d1', body: { name: 'Renamed', expectedVersion: 1 } },
+      { method: 'DELETE', path: '/api/v1/dashboards/d1' },
+      { method: 'GET', path: '/api/v1/dashboards/d1/versions' },
+      { method: 'POST', path: '/api/v1/dashboards/d1/versions', body: { comment: 'Snapshot v2' } },
+      { method: 'POST', path: '/api/ai/dashboards/generate', body: { preset: 'EXECUTIVE_BENTO' } },
+      { method: 'POST', path: '/api/ai/dashboards/refine', body: { instruction: 'Add breakdown' } },
       { method: 'GET', path: '/api/v1/jobs' },
       { method: 'POST', path: '/api/v1/jobs', body: { jobType: 'DATASET_AUDIT' } },
       { method: 'GET', path: '/api/v1/invitations' },
@@ -1005,6 +1014,84 @@ async function runTests() {
           ownerInsights.some((i) => i.id === insightId) &&
             !otherWsInsights.some((i) => i.id === insightId),
           'saved_insights persists bookmarks in PostgreSQL isolated strictly to the owning workspace'
+        );
+
+        // 13H: Dashboard CRUD, Optimistic Locking (409 conflict), Revision History & Cascade Delete
+        const versionedDashId = `dash-ver-${runSuffix}`;
+        const createdDash = await upsertWorkspaceDashboardAtomic({
+          id: versionedDashId,
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          ownerUid,
+          datasetKey: 'fixture_sales.csv',
+          name: 'Q1 Executive Board',
+          status: 'SAVED',
+          versionComment: 'Initial save',
+          definitionJson: { specVersion: 1, title: 'Q1 Executive Board', visuals: [] },
+        });
+        assert(
+          createdDash.version === 1 && createdDash.status === 'SAVED',
+          'upsertWorkspaceDashboardAtomic initializes dashboard at v1 with SAVED status',
+          `version=${createdDash.version}, status=${createdDash.status}`
+        );
+
+        const patchedDash = await patchWorkspaceDashboardAtomic({
+          id: versionedDashId,
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          actorUid: ownerUid,
+          name: 'Q1 Executive Board (Published)',
+          status: 'PUBLISHED',
+          expectedVersion: 1,
+          versionComment: 'Published for board review',
+          definitionJson: { specVersion: 1, title: 'Q1 Executive Board (Published)', visuals: [] },
+        });
+        assert(
+          patchedDash !== null && patchedDash.version === 2 && patchedDash.status === 'PUBLISHED',
+          'patchWorkspaceDashboardAtomic increments version 1 -> 2 and updates status to PUBLISHED',
+          `version=${patchedDash?.version}, status=${patchedDash?.status}`
+        );
+
+        let optimisticConflictCaught = false;
+        let conflictCurrentVersion = 0;
+        try {
+          await patchWorkspaceDashboardAtomic({
+            id: versionedDashId,
+            workspaceId: ownerRecord.defaultWorkspaceId,
+            actorUid: ownerUid,
+            name: 'Stale Overwrite Attempt',
+            expectedVersion: 1,
+          });
+        } catch (err) {
+          if (err instanceof OptimisticLockConflictError) {
+            optimisticConflictCaught = true;
+            conflictCurrentVersion = err.currentVersion;
+          }
+        }
+        assert(
+          optimisticConflictCaught && conflictCurrentVersion === 2,
+          'Stale expectedVersion triggers OptimisticLockConflictError reporting currentVersion=2',
+          `caught=${optimisticConflictCaught}, currentVersion=${conflictCurrentVersion}`
+        );
+
+        const persistedVersions = await db
+          .select()
+          .from(dashboardVersions)
+          .where(eq(dashboardVersions.dashboardId, versionedDashId));
+        assert(
+          persistedVersions.length === 2 &&
+            persistedVersions.some((v) => v.versionNumber === 1) &&
+            persistedVersions.some((v) => v.versionNumber === 2),
+          'dashboard_versions persists immutable v1 and v2 snapshots in PostgreSQL',
+          `versions=${JSON.stringify(persistedVersions.map((v) => v.versionNumber))}`
+        );
+
+        await db.delete(dashboards).where(eq(dashboards.id, versionedDashId));
+        const versionsAfterDelete = await db
+          .select()
+          .from(dashboardVersions)
+          .where(eq(dashboardVersions.dashboardId, versionedDashId));
+        assert(
+          versionsAfterDelete.length === 0,
+          'Deleting a dashboard cascades and removes its dashboard_versions rows'
         );
       } finally {
         // Cascade-delete synthetic test users (cleans up workspaces, memberships, invitations, datasets, chunks, dashboards, saved_insights)
