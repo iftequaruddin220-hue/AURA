@@ -14,9 +14,15 @@ export interface AuditEventInput {
   status?: 'SUCCESS' | 'BLOCKED' | 'FAILED';
 }
 
-export async function recordServerAuditLog(event: AuditEventInput): Promise<void> {
+type DbExecutor = Pick<typeof db, 'insert'>;
+
+export async function recordServerAuditLog(
+  event: AuditEventInput,
+  options?: { tx?: DbExecutor; required?: boolean }
+): Promise<void> {
+  const executor = options?.tx ?? db;
   try {
-    await db.insert(auditLogs).values({
+    await executor.insert(auditLogs).values({
       id: `aud-${crypto.randomBytes(8).toString('hex')}`,
       workspaceId: event.workspaceId ?? null,
       actorUid: event.actorUid,
@@ -29,6 +35,9 @@ export async function recordServerAuditLog(event: AuditEventInput): Promise<void
       status: event.status ?? 'SUCCESS',
     });
   } catch (error) {
-    console.error('Failed to persist server audit log:', error);
+    console.error('Failed to persist server audit log:', error instanceof Error ? error.message : 'Unknown error');
+    if (options?.required) {
+      throw new Error('Audit log persistence failed.', { cause: error });
+    }
   }
 }

@@ -322,6 +322,7 @@ export type ConnectorType = 'POSTGRESQL' | 'MYSQL' | 'GOOGLE_SHEETS' | 'REST_API
 export type ConnectorStatus =
   | 'NOT_IMPLEMENTED'
   | 'CONFIGURED_UNVERIFIED'
+  | 'NETWORK_REACHABLE'
   | 'CONNECTED_VERIFIED'
   | 'FAILED'
   | 'TESTING'
@@ -525,7 +526,8 @@ export interface DataTrustScoreComponent {
   score: number;
   weight: number;
   details: string;
-  status: 'EXCELLENT' | 'GOOD' | 'WARNING' | 'CRITICAL';
+  status: 'EXCELLENT' | 'GOOD' | 'WARNING' | 'CRITICAL' | 'NOT_EVALUATED';
+  evaluated?: boolean;
 }
 
 export interface DataTrustScore {
@@ -675,9 +677,15 @@ export interface AiObservabilityMetrics {
 
 export type QualityGateVerdict = 'PASS' | 'PASS_WITH_WARNINGS' | 'BLOCKED';
 
+export type QualityGateDomainCategory =
+  | 'DATASET_QUALITY'
+  | 'ANALYTICAL_VALIDATION'
+  | 'PLATFORM_READINESS';
+
 export interface QualityGateDomainResult {
   domain: string;
-  status: 'PASS' | 'WARNING' | 'BLOCKED';
+  category?: QualityGateDomainCategory;
+  status: 'PASS' | 'WARNING' | 'BLOCKED' | 'NOT_EVALUATED' | 'NOT_IMPLEMENTED';
   score: number;
   summary: string;
   issues: string[];

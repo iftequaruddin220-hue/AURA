@@ -28,6 +28,8 @@ export const workspaceRouter = Router();
 // All /api/v1/* routes require verified Firebase authentication — zero header-spoofing fallback.
 workspaceRouter.use(requireAuth);
 
+const MAX_CHUNK_BYTE_SIZE = 1_500_000;
+
 async function getAccessibleWorkspaceIds(userUid: string): Promise<string[]> {
   const owned = await db
     .select({ id: workspaces.id })
@@ -40,35 +42,76 @@ async function getAccessibleWorkspaceIds(userUid: string): Promise<string[]> {
   return Array.from(new Set([...owned.map((w) => w.id), ...memberOf.map((m) => m.workspaceId)]));
 }
 
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function toUserRole(role: string | null | undefined): UserRole {
+  if (role === 'Owner' || role === 'Admin' || role === 'Editor' || role === 'Analyst' || role === 'Viewer') {
+    return role;
+  }
+  return 'Viewer';
+}
+
 // ---------------------------------------------------------------------------
-// 1. Verified Identity & Server-Issued Permissions
+// 1. Verified Identity & Per-Workspace Server-Issued Permissions
 // ---------------------------------------------------------------------------
 workspaceRouter.get('/auth/me', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
     const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    const userWorkspaces = wsIds.length
-      ? await db.select().from(workspaces).where(inArray(workspaces.id, wsIds))
-      : [];
+    const [userWorkspaces, memberships] = await Promise.all([
+      wsIds.length ? db.select().from(workspaces).where(inArray(workspaces.id, wsIds)) : Promise.resolve([]),
+      wsIds.length
+        ? db
+            .select({
+              workspaceId: workspaceMembers.workspaceId,
+              role: workspaceMembers.role,
+            })
+            .from(workspaceMembers)
+            .where(and(eq(workspaceMembers.userUid, user.uid), inArray(workspaceMembers.workspaceId, wsIds)))
+        : Promise.resolve([]),
+    ]);
 
-    const role = (user.role as UserRole) || 'Analyst';
-    res.json({
-      user: {
-        uid: user.uid,
-        email: user.email,
-        displayName: user.displayName,
-        role,
-        defaultWorkspaceId: user.defaultWorkspaceId,
-      },
-      permissions: ROLE_PERMISSIONS[role] || ROLE_PERMISSIONS.Viewer,
-      workspaces: userWorkspaces.map((w) => ({
+    const membershipMap = new Map<string, UserRole>();
+    for (const m of memberships) {
+      membershipMap.set(m.workspaceId, toUserRole(m.role));
+    }
+
+    const enrichedWorkspaces = userWorkspaces.map((w) => {
+      const wsRole: UserRole = w.ownerUid === user.uid ? 'Owner' : membershipMap.get(w.id) ?? 'Viewer';
+      return {
         id: w.id,
         name: w.name,
         slug: w.slug,
         description: w.description,
         isOwner: w.ownerUid === user.uid,
+        role: wsRole,
+        permissions: ROLE_PERMISSIONS[wsRole] || ROLE_PERMISSIONS.Viewer,
         createdAt: w.createdAt.toISOString(),
-      })),
+      };
+    });
+
+    const requestedWsId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : null;
+    const activeWorkspace =
+      (requestedWsId && enrichedWorkspaces.find((w) => w.id === requestedWsId)) ||
+      enrichedWorkspaces.find((w) => w.id === user.defaultWorkspaceId) ||
+      enrichedWorkspaces[0];
+
+    const effectiveRole: UserRole = activeWorkspace?.role ?? 'Viewer';
+    const effectivePermissions = activeWorkspace?.permissions ?? ROLE_PERMISSIONS.Viewer;
+
+    res.json({
+      user: {
+        uid: user.uid,
+        email: user.email,
+        displayName: user.displayName,
+        role: effectiveRole,
+        globalRole: toUserRole(user.role),
+        defaultWorkspaceId: user.defaultWorkspaceId,
+      },
+      permissions: effectivePermissions,
+      workspaces: enrichedWorkspaces,
     });
   } catch (error) {
     console.error('Failed to load authenticated profile:', error);
@@ -77,7 +120,7 @@ workspaceRouter.get('/auth/me', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. Workspaces (Tenant-Isolated)
+// 2. Workspaces (Tenant-Isolated, Transactional)
 // ---------------------------------------------------------------------------
 const createWorkspaceSchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -108,35 +151,49 @@ workspaceRouter.post('/workspaces', async (req: AuthRequest, res) => {
   const slug = parsed.data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 50) || id;
 
   try {
-    const [created] = await db
-      .insert(workspaces)
-      .values({
-        id,
-        ownerUid: user.uid,
-        name: parsed.data.name,
-        slug,
-        description: parsed.data.description,
-      })
-      .returning();
+    const created = await db.transaction(async (tx) => {
+      const [ws] = await tx
+        .insert(workspaces)
+        .values({
+          id,
+          ownerUid: user.uid,
+          name: parsed.data.name,
+          slug,
+          description: parsed.data.description,
+        })
+        .returning();
 
-    await db.insert(workspaceMembers).values({
-      workspaceId: id,
-      userUid: user.uid,
-      role: 'Owner',
+      await tx.insert(workspaceMembers).values({
+        workspaceId: id,
+        userUid: user.uid,
+        role: 'Owner',
+      });
+
+      await recordServerAuditLog(
+        {
+          workspaceId: id,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: 'Owner',
+          action: 'CREATE_WORKSPACE',
+          targetType: 'WORKSPACE',
+          targetId: id,
+          details: `Created tenant workspace "${parsed.data.name}".`,
+        },
+        { tx, required: true }
+      );
+
+      return ws;
     });
 
-    await recordServerAuditLog({
-      workspaceId: id,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: 'Owner',
-      action: 'CREATE_WORKSPACE',
-      targetType: 'WORKSPACE',
-      targetId: id,
-      details: `Created tenant workspace "${parsed.data.name}".`,
+    res.status(201).json({
+      workspace: {
+        ...created,
+        isOwner: true,
+        role: 'Owner',
+        permissions: ROLE_PERMISSIONS.Owner,
+      },
     });
-
-    res.status(201).json({ workspace: created });
   } catch (error) {
     console.error('Failed to create workspace:', error);
     res.status(500).json({ error: 'Failed to create workspace.' });
@@ -144,7 +201,7 @@ workspaceRouter.post('/workspaces', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. Datasets (PostgreSQL Authoritative + Strict Tenant Isolation)
+// 3. Datasets (PostgreSQL Authoritative, Staged Chunk Uploads, Normalized Zod)
 // ---------------------------------------------------------------------------
 const saveDatasetSchema = z.object({
   id: z.string().trim().min(1).max(120).optional(),
@@ -155,13 +212,71 @@ const saveDatasetSchema = z.object({
   storageMode: z.enum(['INLINE_JSON', 'CHUNKED_DB']).optional().default('INLINE_JSON'),
   totalRowCount: z.number().int().min(0).optional(),
   chunkCount: z.number().int().min(0).max(500).optional().default(0),
+  expectedByteSize: z.number().int().min(0).max(100_000_000).optional().default(0),
+  checksum: z.string().trim().max(128).optional().nullable(),
+  // Normalized DatasetState analytical artifacts (explicit allowlist; unknown keys stripped)
+  rowCount: z.number().int().min(0).optional(),
+  columnCount: z.number().int().min(0).optional(),
+  uploadedAt: z.string().max(80).optional(),
+  domain: z.unknown().optional(),
+  cleaningActions: z.array(z.unknown()).max(500).optional(),
+  qualityIssues: z.array(z.unknown()).max(500).optional(),
+  dataQualityScore: z.number().min(0).max(100).optional(),
+  kpis: z.array(z.unknown()).max(200).optional(),
+  executiveSummary: z.unknown().optional(),
+  anomalies: z.array(z.unknown()).max(500).optional(),
+  correlations: z.array(z.unknown()).max(500).optional(),
+  segments: z.array(z.unknown()).max(500).optional(),
+  rootCauseInsights: z.array(z.unknown()).max(200).optional(),
+  forecasts: z.array(z.unknown()).max(200).optional(),
+  semanticModel: z.unknown().optional(),
+  dataModel: z.unknown().optional(),
+  qualityGateReport: z.unknown().optional(),
+  sourceMetadata: z.unknown().optional(),
 });
 
 const saveDatasetChunkSchema = z.object({
   workspaceId: z.string().trim().min(1).max(120).optional(),
   chunkIndex: z.number().int().min(0).max(500),
   rows: z.array(z.record(z.string(), z.unknown())).max(5000),
+  chunkHash: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
 });
+
+const finalizeDatasetSchema = z.object({
+  checksum: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
+});
+
+function buildNormalizedDatasetPayload(
+  datasetId: string,
+  parsed: z.infer<typeof saveDatasetSchema>,
+  effectiveRowCount: number
+): Record<string, unknown> {
+  return {
+    id: datasetId,
+    filename: parsed.filename,
+    rowCount: effectiveRowCount,
+    columnCount: parsed.columnProfiles.length || parsed.columnCount || 0,
+    uploadedAt: parsed.uploadedAt || new Date().toISOString(),
+    cleanedRows: parsed.storageMode === 'CHUNKED_DB' ? [] : parsed.cleanedRows,
+    rawRows: [],
+    columnProfiles: parsed.columnProfiles,
+    domain: parsed.domain ?? null,
+    cleaningActions: parsed.cleaningActions ?? [],
+    qualityIssues: parsed.qualityIssues ?? [],
+    dataQualityScore: parsed.dataQualityScore ?? null,
+    kpis: parsed.kpis ?? [],
+    executiveSummary: parsed.executiveSummary ?? null,
+    anomalies: parsed.anomalies ?? [],
+    correlations: parsed.correlations ?? [],
+    segments: parsed.segments ?? [],
+    rootCauseInsights: parsed.rootCauseInsights ?? [],
+    forecasts: parsed.forecasts ?? [],
+    semanticModel: parsed.semanticModel ?? null,
+    dataModel: parsed.dataModel ?? null,
+    qualityGateReport: parsed.qualityGateReport ?? null,
+    sourceMetadata: parsed.sourceMetadata ?? null,
+  };
+}
 
 workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
   try {
@@ -184,11 +299,13 @@ workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
         rowCount: datasets.rowCount,
         columnCount: datasets.columnCount,
         storageMode: datasets.storageMode,
+        uploadState: datasets.uploadState,
         chunkCount: datasets.chunkCount,
+        checksum: datasets.checksum,
         updatedAt: datasets.updatedAt,
       })
       .from(datasets)
-      .where(inArray(datasets.workspaceId, filterIds))
+      .where(and(inArray(datasets.workspaceId, filterIds), eq(datasets.uploadState, 'READY')))
       .orderBy(desc(datasets.updatedAt));
 
     res.json({ datasets: rows });
@@ -225,6 +342,13 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: dataset belongs to another tenant workspace.' });
     }
 
+    if (record.uploadState !== 'READY') {
+      return res.status(409).json({
+        error: `Dataset is not ready for reading (uploadState=${record.uploadState}).`,
+        uploadState: record.uploadState,
+      });
+    }
+
     if (record.storageMode === 'CHUNKED_DB') {
       const chunks = await db
         .select({ rowsJson: datasetChunks.rowsJson })
@@ -244,7 +368,11 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
       });
     }
 
-    res.json(record.payloadJson);
+    const payload =
+      record.payloadJson && typeof record.payloadJson === 'object'
+        ? (record.payloadJson as Record<string, unknown>)
+        : {};
+    res.json({ ...payload, id: record.id });
   } catch (error) {
     console.error('Failed to fetch dataset:', error);
     res.status(500).json({ error: 'Failed to load dataset.' });
@@ -252,22 +380,16 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
 });
 
 workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
-  const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, any>) : null;
-  if (!bodyObj) return res.status(400).json({ error: 'Request body must be a JSON object.' });
-
-  const parsed = saveDatasetSchema.safeParse({
-    id: bodyObj.id,
-    workspaceId: bodyObj.workspaceId,
-    filename: bodyObj.filename,
-    cleanedRows: Array.isArray(bodyObj.cleanedRows) ? bodyObj.cleanedRows : [],
-    columnProfiles: Array.isArray(bodyObj.columnProfiles) ? bodyObj.columnProfiles : [],
-    storageMode: bodyObj.storageMode === 'CHUNKED_DB' ? 'CHUNKED_DB' : 'INLINE_JSON',
-    totalRowCount: typeof bodyObj.totalRowCount === 'number' ? bodyObj.totalRowCount : undefined,
-    chunkCount: typeof bodyObj.chunkCount === 'number' ? bodyObj.chunkCount : 0,
-  });
-
+  const parsed = saveDatasetSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Dataset filename is required.' });
+    return res.status(400).json({
+      error: 'Invalid dataset payload.',
+      details: parsed.error.issues.slice(0, 5).map((i) => `${i.path.join('.') || 'body'}: ${i.message}`),
+    });
+  }
+
+  if (parsed.data.storageMode === 'CHUNKED_DB' && parsed.data.chunkCount < 1) {
+    return res.status(400).json({ error: 'CHUNKED_DB uploads require expected chunkCount >= 1.' });
   }
 
   const user = req.authUser!;
@@ -279,9 +401,7 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to save datasets.' });
     }
 
-    const datasetId =
-      parsed.data.id ||
-      `ds-${crypto.createHash('sha256').update(`${targetWorkspaceId}:${parsed.data.filename}`).digest('hex').slice(0, 16)}`;
+    const datasetId = parsed.data.id || `ds-${crypto.randomBytes(8).toString('hex')}`;
 
     const [existing] = await db.select().from(datasets).where(eq(datasets.id, datasetId)).limit(1);
     if (existing && existing.workspaceId !== targetWorkspaceId) {
@@ -293,56 +413,82 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
         ? parsed.data.totalRowCount
         : parsed.data.cleanedRows.length;
 
+    const normalizedPayload = buildNormalizedDatasetPayload(datasetId, parsed.data, effectiveRowCount);
+    const serializedInline = JSON.stringify(normalizedPayload);
+    const inlineByteSize = Buffer.byteLength(serializedInline, 'utf8');
+    const isChunked = parsed.data.storageMode === 'CHUNKED_DB';
+    const initialUploadState = isChunked ? 'UPLOADING' : 'READY';
+    const expectedByteSize = isChunked ? parsed.data.expectedByteSize : inlineByteSize;
+    const finalChecksum = isChunked ? parsed.data.checksum ?? null : sha256Hex(serializedInline);
+
     const now = new Date();
-    await db
-      .insert(datasets)
-      .values({
-        id: datasetId,
-        workspaceId: targetWorkspaceId,
-        ownerUid: user.uid,
-        filename: parsed.data.filename,
-        rowCount: effectiveRowCount,
-        columnCount: parsed.data.columnProfiles.length,
-        storageMode: parsed.data.storageMode,
-        chunkCount: parsed.data.chunkCount,
-        schemaJson: parsed.data.columnProfiles,
-        payloadJson: bodyObj,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: datasets.id,
-        set: {
+    await db.transaction(async (tx) => {
+      await tx
+        .insert(datasets)
+        .values({
+          id: datasetId,
+          workspaceId: targetWorkspaceId,
+          ownerUid: user.uid,
           filename: parsed.data.filename,
           rowCount: effectiveRowCount,
           columnCount: parsed.data.columnProfiles.length,
           storageMode: parsed.data.storageMode,
-          chunkCount: parsed.data.chunkCount,
+          uploadState: initialUploadState,
+          chunkCount: isChunked ? 0 : 0,
+          expectedChunkCount: isChunked ? parsed.data.chunkCount : 0,
+          expectedRowCount: effectiveRowCount,
+          expectedByteSize,
+          checksum: finalChecksum,
           schemaJson: parsed.data.columnProfiles,
-          payloadJson: bodyObj,
+          payloadJson: normalizedPayload,
           updatedAt: now,
-        },
-      });
+        })
+        .onConflictDoUpdate({
+          target: datasets.id,
+          set: {
+            filename: parsed.data.filename,
+            rowCount: effectiveRowCount,
+            columnCount: parsed.data.columnProfiles.length,
+            storageMode: parsed.data.storageMode,
+            uploadState: initialUploadState,
+            chunkCount: 0,
+            expectedChunkCount: isChunked ? parsed.data.chunkCount : 0,
+            expectedRowCount: effectiveRowCount,
+            expectedByteSize,
+            checksum: finalChecksum,
+            schemaJson: parsed.data.columnProfiles,
+            payloadJson: normalizedPayload,
+            updatedAt: now,
+          },
+        });
 
-    if (parsed.data.storageMode === 'CHUNKED_DB') {
-      await db.delete(datasetChunks).where(eq(datasetChunks.datasetId, datasetId));
-    }
+      if (isChunked) {
+        await tx.delete(datasetChunks).where(eq(datasetChunks.datasetId, datasetId));
+      }
 
-    await recordServerAuditLog({
-      workspaceId: targetWorkspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'SAVE_DATASET',
-      targetType: 'DATASET',
-      targetId: datasetId,
-      details: `Saved dataset "${parsed.data.filename}" (${effectiveRowCount} rows, mode=${parsed.data.storageMode}).`,
+      if (!isChunked) {
+        await recordServerAuditLog(
+          {
+            workspaceId: targetWorkspaceId,
+            actorUid: user.uid,
+            actorEmail: user.email,
+            actorRole: role,
+            action: 'SAVE_DATASET',
+            targetType: 'DATASET',
+            targetId: datasetId,
+            details: `Saved dataset "${parsed.data.filename}" (${effectiveRowCount} rows, mode=INLINE_JSON).`,
+          },
+          { tx }
+        );
+      }
     });
 
     res.status(201).json({
       id: datasetId,
       workspaceId: targetWorkspaceId,
       storageMode: parsed.data.storageMode,
-      status: 'SAVED',
+      uploadState: initialUploadState,
+      status: isChunked ? 'STAGING' : 'SAVED',
       updatedAt: now.toISOString(),
     });
   } catch (error) {
@@ -366,32 +512,207 @@ workspaceRouter.post('/datasets/:id/chunks', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to upload dataset chunks.' });
     }
 
-    await db
-      .insert(datasetChunks)
-      .values({
-        datasetId: record.id,
-        workspaceId: record.workspaceId,
-        chunkIndex: parsed.data.chunkIndex,
-        rowCount: parsed.data.rows.length,
-        rowsJson: parsed.data.rows,
-      })
-      .onConflictDoUpdate({
-        target: [datasetChunks.datasetId, datasetChunks.chunkIndex],
-        set: {
-          rowCount: parsed.data.rows.length,
-          rowsJson: parsed.data.rows,
-        },
+    if (record.storageMode !== 'CHUNKED_DB' || record.uploadState !== 'UPLOADING') {
+      return res.status(409).json({
+        error: `Dataset is not accepting chunk uploads (storageMode=${record.storageMode}, uploadState=${record.uploadState}).`,
       });
+    }
+
+    if (parsed.data.chunkIndex < 0 || parsed.data.chunkIndex >= record.expectedChunkCount) {
+      return res.status(400).json({
+        error: `chunkIndex ${parsed.data.chunkIndex} out of range (expected 0..${Math.max(0, record.expectedChunkCount - 1)}).`,
+      });
+    }
+
+    const serializedRows = JSON.stringify(parsed.data.rows);
+    const byteSize = Buffer.byteLength(serializedRows, 'utf8');
+    if (byteSize > MAX_CHUNK_BYTE_SIZE) {
+      return res.status(413).json({
+        error: `Chunk exceeds maximum UTF-8 byte size (${MAX_CHUNK_BYTE_SIZE} bytes).`,
+      });
+    }
+
+    const computedHash = sha256Hex(serializedRows);
+    if (parsed.data.chunkHash && parsed.data.chunkHash.toLowerCase() !== computedHash) {
+      return res.status(422).json({
+        error: 'Chunk SHA-256 checksum mismatch.',
+      });
+    }
+
+    const [existingChunk] = await db
+      .select({ chunkHash: datasetChunks.chunkHash, rowCount: datasetChunks.rowCount })
+      .from(datasetChunks)
+      .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.chunkIndex, parsed.data.chunkIndex)))
+      .limit(1);
+
+    if (existingChunk) {
+      if (existingChunk.chunkHash === computedHash) {
+        return res.status(200).json({
+          datasetId: record.id,
+          chunkIndex: parsed.data.chunkIndex,
+          rowCount: existingChunk.rowCount,
+          byteSize,
+          chunkHash: computedHash,
+          status: 'CHUNK_ALREADY_SAVED',
+        });
+      }
+      return res.status(409).json({
+        error: `Chunk ${parsed.data.chunkIndex} already exists with different content. Restart upload to replace dataset.`,
+      });
+    }
+
+    await db.insert(datasetChunks).values({
+      datasetId: record.id,
+      workspaceId: record.workspaceId,
+      chunkIndex: parsed.data.chunkIndex,
+      rowCount: parsed.data.rows.length,
+      byteSize,
+      chunkHash: computedHash,
+      rowsJson: parsed.data.rows,
+    });
 
     res.status(201).json({
       datasetId: record.id,
       chunkIndex: parsed.data.chunkIndex,
       rowCount: parsed.data.rows.length,
+      byteSize,
+      chunkHash: computedHash,
       status: 'CHUNK_SAVED',
     });
   } catch (error) {
     console.error('Failed to persist dataset chunk:', error);
     res.status(500).json({ error: 'Failed to save dataset chunk.' });
+  }
+});
+
+workspaceRouter.post('/datasets/:id/finalize', async (req: AuthRequest, res) => {
+  const parsedBody = finalizeDatasetSchema.safeParse(req.body ?? {});
+  if (!parsedBody.success) {
+    return res.status(400).json({ error: 'Invalid finalize payload.' });
+  }
+
+  const user = req.authUser!;
+  try {
+    const [record] = await db.select().from(datasets).where(eq(datasets.id, req.params.id)).limit(1);
+    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to finalize datasets.' });
+    }
+
+    if (record.storageMode !== 'CHUNKED_DB') {
+      return res.status(200).json({
+        id: record.id,
+        workspaceId: record.workspaceId,
+        uploadState: record.uploadState,
+        status: 'READY',
+      });
+    }
+
+    if (record.uploadState === 'READY') {
+      return res.status(200).json({
+        id: record.id,
+        workspaceId: record.workspaceId,
+        uploadState: 'READY',
+        chunkCount: record.chunkCount,
+        rowCount: record.rowCount,
+        status: 'READY',
+      });
+    }
+
+    const result = await db.transaction(async (tx) => {
+      const chunks = await tx
+        .select({
+          chunkIndex: datasetChunks.chunkIndex,
+          rowCount: datasetChunks.rowCount,
+          byteSize: datasetChunks.byteSize,
+          chunkHash: datasetChunks.chunkHash,
+        })
+        .from(datasetChunks)
+        .where(eq(datasetChunks.datasetId, record.id))
+        .orderBy(asc(datasetChunks.chunkIndex));
+
+      const errors: string[] = [];
+      if (chunks.length !== record.expectedChunkCount) {
+        errors.push(`Expected ${record.expectedChunkCount} chunks but received ${chunks.length}.`);
+      }
+      for (let i = 0; i < chunks.length; i++) {
+        if (chunks[i].chunkIndex !== i) {
+          errors.push(`Missing or out-of-order chunk index ${i}.`);
+          break;
+        }
+      }
+
+      const actualRows = chunks.reduce((sum, c) => sum + c.rowCount, 0);
+      if (actualRows !== record.expectedRowCount) {
+        errors.push(`Expected ${record.expectedRowCount} total rows across chunks but found ${actualRows}.`);
+      }
+
+      const manifestChecksum = sha256Hex(chunks.map((c) => c.chunkHash || '').join('\n'));
+      const expectedChecksum = (parsedBody.data.checksum || record.checksum || '').trim().toLowerCase();
+      if (expectedChecksum && expectedChecksum !== manifestChecksum) {
+        errors.push('Final dataset manifest checksum did not match uploaded chunks.');
+      }
+
+      if (errors.length > 0) {
+        await tx
+          .update(datasets)
+          .set({ uploadState: 'FAILED', updatedAt: new Date() })
+          .where(eq(datasets.id, record.id));
+        return { ok: false as const, errors };
+      }
+
+      const totalBytes = chunks.reduce((sum, c) => sum + c.byteSize, 0);
+      await tx
+        .update(datasets)
+        .set({
+          uploadState: 'READY',
+          chunkCount: chunks.length,
+          rowCount: actualRows,
+          expectedByteSize: totalBytes,
+          checksum: manifestChecksum,
+          updatedAt: new Date(),
+        })
+        .where(eq(datasets.id, record.id));
+
+      await recordServerAuditLog(
+        {
+          workspaceId: record.workspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role,
+          action: 'FINALIZE_DATASET',
+          targetType: 'DATASET',
+          targetId: record.id,
+          details: `Finalized chunked dataset "${record.filename}" (${actualRows} rows, ${chunks.length} chunks, ${totalBytes} bytes).`,
+        },
+        { tx }
+      );
+
+      return { ok: true as const, chunkCount: chunks.length, rowCount: actualRows, checksum: manifestChecksum };
+    });
+
+    if (!result.ok) {
+      return res.status(422).json({
+        error: 'Dataset upload finalization failed verification.',
+        uploadState: 'FAILED',
+        details: result.errors,
+      });
+    }
+
+    res.status(200).json({
+      id: record.id,
+      workspaceId: record.workspaceId,
+      uploadState: 'READY',
+      chunkCount: result.chunkCount,
+      rowCount: result.rowCount,
+      checksum: result.checksum,
+      status: 'READY',
+    });
+  } catch (error) {
+    console.error('Failed to finalize dataset:', error);
+    res.status(500).json({ error: 'Failed to finalize dataset upload.' });
   }
 });
 
@@ -426,7 +747,7 @@ workspaceRouter.delete('/datasets/:id', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. Database-Backed Jobs (Executes Real Analytical Tasks, No Fake setTimeout)
+// 4. Database-Backed Synchronous Operations (Honest Failure & Cancel Semantics)
 // ---------------------------------------------------------------------------
 const createJobSchema = z.object({
   workspaceId: z.string().trim().min(1).max(120).optional(),
@@ -445,7 +766,10 @@ workspaceRouter.get('/jobs', async (req: AuthRequest, res) => {
       .where(inArray(jobs.workspaceId, wsIds))
       .orderBy(desc(jobs.createdAt))
       .limit(50);
-    res.json({ jobs: list });
+    res.json({
+      executionMode: 'SYNCHRONOUS',
+      jobs: list.map((j) => ({ ...j, executionMode: 'SYNCHRONOUS' })),
+    });
   } catch (error) {
     console.error('Failed to list jobs:', error);
     res.status(500).json({ error: 'Failed to load jobs.' });
@@ -460,13 +784,16 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
   const user = req.authUser!;
   const workspaceId = parsed.data.workspaceId || user.defaultWorkspaceId;
 
+  let role: string | null = null;
+  let jobId: string | null = null;
+
   try {
-    const role = await getUserWorkspaceRole(workspaceId, user.uid);
+    role = await getUserWorkspaceRole(workspaceId, user.uid);
     if (!role || !hasMinimumRole(role, 'Analyst')) {
       return res.status(403).json({ error: 'Forbidden: insufficient workspace permissions to run jobs.' });
     }
 
-    const jobId = `job-${crypto.randomBytes(6).toString('hex')}`;
+    jobId = `job-${crypto.randomBytes(6).toString('hex')}`;
     await db.insert(jobs).values({
       id: jobId,
       workspaceId,
@@ -474,10 +801,9 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       jobType: parsed.data.jobType,
       status: 'RUNNING',
       progressPct: 25,
-      payloadJson: { datasetId: parsed.data.datasetId || null },
+      payloadJson: { datasetId: parsed.data.datasetId || null, executionMode: 'SYNCHRONOUS' },
     });
 
-    // Execute distinct analytical handlers per job type against persisted PostgreSQL datasets
     const wsDatasets = await db
       .select({
         id: datasets.id,
@@ -489,8 +815,12 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       .from(datasets)
       .where(
         parsed.data.datasetId
-          ? and(eq(datasets.workspaceId, workspaceId), eq(datasets.id, parsed.data.datasetId))
-          : eq(datasets.workspaceId, workspaceId)
+          ? and(
+              eq(datasets.workspaceId, workspaceId),
+              eq(datasets.id, parsed.data.datasetId),
+              eq(datasets.uploadState, 'READY')
+            )
+          : and(eq(datasets.workspaceId, workspaceId), eq(datasets.uploadState, 'READY'))
       );
 
     const totalRows = wsDatasets.reduce((acc, d) => acc + d.rowCount, 0);
@@ -521,13 +851,14 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       }
       resultPayload = {
         jobType: 'BASELINE_SNAPSHOT',
+        executionMode: 'SYNCHRONOUS',
         baselinesCreated: capturedBaselineIds.length,
         baselineIds: capturedBaselineIds,
         executedAt: new Date().toISOString(),
         summary:
           capturedBaselineIds.length > 0
             ? `Persisted ${capturedBaselineIds.length} historical baseline snapshot(s) in PostgreSQL for drift comparison.`
-            : 'No persisted datasets found in workspace to snapshot.',
+            : 'No ready persisted datasets found in workspace to snapshot.',
       };
     } else if (parsed.data.jobType === 'SCHEMA_VALIDATION') {
       const findings: { dataset: string; status: 'VALID' | 'WARNING'; issues: string[] }[] = [];
@@ -555,6 +886,7 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       const warningCount = findings.filter((f) => f.status === 'WARNING').length;
       resultPayload = {
         jobType: 'SCHEMA_VALIDATION',
+        executionMode: 'SYNCHRONOUS',
         datasetsValidated: wsDatasets.length,
         warningCount,
         findings,
@@ -562,10 +894,9 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
         summary:
           wsDatasets.length > 0
             ? `Validated ${wsDatasets.length} dataset schema(s): ${wsDatasets.length - warningCount} valid, ${warningCount} with schema warnings.`
-            : 'No persisted datasets found in workspace to validate.',
+            : 'No ready persisted datasets found in workspace to validate.',
       };
     } else {
-      // DATASET_AUDIT
       const datasetAudits = wsDatasets.map((ds) => {
         const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
         const highNullCols = profiles
@@ -592,6 +923,7 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       });
       resultPayload = {
         jobType: 'DATASET_AUDIT',
+        executionMode: 'SYNCHRONOUS',
         datasetsAudited: wsDatasets.length,
         totalRowsInspected: totalRows,
         audits: datasetAudits,
@@ -599,7 +931,7 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
         summary:
           wsDatasets.length > 0
             ? `Audited ${wsDatasets.length} dataset(s) (${totalRows.toLocaleString()} rows): ${datasetAudits.reduce((s, a) => s + a.highNullColumnCount, 0)} column(s) exceed 20% null threshold.`
-            : 'Completed DATASET_AUDIT: no server-persisted datasets found in workspace yet.',
+            : 'Completed DATASET_AUDIT: no ready server-persisted datasets found in workspace yet.',
       };
     }
 
@@ -626,9 +958,26 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
       details: String(resultPayload.summary || parsed.data.jobType),
     });
 
-    res.status(201).json({ job: finished });
+    res.status(201).json({
+      executionMode: 'SYNCHRONOUS',
+      job: { ...finished, executionMode: 'SYNCHRONOUS' },
+    });
   } catch (error) {
-    console.error('Failed to execute database-backed job:', error);
+    console.error('Failed to execute synchronous job:', error instanceof Error ? error.message : 'Unknown error');
+    if (jobId) {
+      try {
+        await db
+          .update(jobs)
+          .set({
+            status: 'FAILED',
+            errorMessage: 'Operation failed during server execution.',
+            completedAt: new Date(),
+          })
+          .where(eq(jobs.id, jobId));
+      } catch (updateErr) {
+        console.error('Failed to mark job row as FAILED:', updateErr instanceof Error ? updateErr.message : 'Unknown');
+      }
+    }
     res.status(500).json({ error: 'Failed to execute analytical job.' });
   }
 });
@@ -644,14 +993,18 @@ workspaceRouter.post('/jobs/:id/cancel', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: cannot cancel job outside your workspace.' });
     }
 
-    if (job.status === 'COMPLETED' || job.status === 'CANCELLED') {
-      return res.json({ success: true, job });
+    if (job.status === 'COMPLETED' || job.status === 'FAILED' || job.status === 'CANCELLED') {
+      return res.status(409).json({
+        code: 'JOB_ALREADY_TERMINAL',
+        error: `Job is already in terminal state (${job.status}) and cannot be cancelled. Synchronous operations run to completion.`,
+        job,
+      });
     }
 
     const [updated] = await db
       .update(jobs)
       .set({ status: 'CANCELLED', completedAt: new Date() })
-      .where(eq(jobs.id, job.id))
+      .where(and(eq(jobs.id, job.id), eq(jobs.status, job.status)))
       .returning();
 
     res.json({ success: true, job: updated });
@@ -856,7 +1209,7 @@ workspaceRouter.post('/baselines', async (req: AuthRequest, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 7. Connectors (Real Server-Side Network Probing, Zero Fake Success)
+// 7. Connectors (SSRF-Hardened Network Probing, Zero Fake Sync Claims)
 // ---------------------------------------------------------------------------
 const createConnectorSchema = z.object({
   workspaceId: z.string().trim().min(1).max(120).optional(),
@@ -949,12 +1302,13 @@ workspaceRouter.post('/connectors/:id/test', async (req: AuthRequest, res) => {
     });
 
     const testedAt = new Date();
+    const isReachable = probe.status === 'NETWORK_REACHABLE';
     const [updated] = await db
       .update(connectors)
       .set({
         status: probe.status,
         lastTestedAt: testedAt,
-        lastError: probe.status === 'CONNECTED_VERIFIED' ? null : probe.message,
+        lastError: isReachable ? null : probe.message,
       })
       .where(eq(connectors.id, conn.id))
       .returning();
@@ -968,7 +1322,7 @@ workspaceRouter.post('/connectors/:id/test', async (req: AuthRequest, res) => {
       targetType: 'CONNECTOR',
       targetId: conn.id,
       details: `${conn.type} probe result: ${probe.status} (${probe.message})`,
-      status: probe.status === 'CONNECTED_VERIFIED' ? 'SUCCESS' : 'FAILED',
+      status: isReachable ? 'SUCCESS' : 'FAILED',
     });
 
     res.json({ connector: updated, probe });

@@ -10,6 +10,8 @@ export interface ServerWorkspaceSummary {
   slug: string;
   description: string;
   isOwner: boolean;
+  role: UserRole;
+  permissions: Record<string, boolean>;
   createdAt: string;
 }
 
@@ -18,6 +20,7 @@ export interface ServerAuthProfile {
   email: string;
   displayName: string;
   role: UserRole;
+  globalRole?: UserRole;
   defaultWorkspaceId: string;
 }
 
@@ -30,6 +33,8 @@ interface AuthMeResponse {
 interface AuthContextValue {
   firebaseUser: FirebaseUser | null;
   profile: ServerAuthProfile | null;
+  activeWorkspace: ServerWorkspaceSummary | null;
+  activeRole: UserRole | null;
   permissions: Record<string, boolean>;
   workspaces: ServerWorkspaceSummary[];
   activeWorkspaceId: string | null;
@@ -48,7 +53,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [profile, setProfile] = useState<ServerAuthProfile | null>(null);
-  const [permissions, setPermissions] = useState<Record<string, boolean>>({});
+  const [defaultPermissions, setDefaultPermissions] = useState<Record<string, boolean>>({});
   const [workspaces, setWorkspaces] = useState<ServerWorkspaceSummary[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -72,7 +77,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const token = await user.getIdToken();
       const me = await getJson<AuthMeResponse>('/api/v1/auth/me', { token });
       setProfile(me.user);
-      setPermissions(me.permissions || {});
+      setDefaultPermissions(me.permissions || {});
       setWorkspaces(me.workspaces || []);
       setActiveWorkspaceId((prev) => {
         if (prev && me.workspaces.some((w) => w.id === prev)) return prev;
@@ -82,7 +87,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : 'Unable to verify your workspace session.');
       setProfile(null);
-      setPermissions({});
+      setDefaultPermissions({});
       setWorkspaces([]);
     }
   }, []);
@@ -91,7 +96,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!auth) {
       setFirebaseUser(null);
       setProfile(null);
-      setPermissions({});
+      setDefaultPermissions({});
       setWorkspaces([]);
       setActiveWorkspaceId(null);
       setIsLoading(false);
@@ -104,7 +109,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await loadServerProfile(user);
       } else {
         setProfile(null);
-        setPermissions({});
+        setDefaultPermissions({});
         setWorkspaces([]);
         setActiveWorkspaceId(null);
         setAuthError(null);
@@ -139,7 +144,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await signOut(auth);
     }
     setProfile(null);
-    setPermissions({});
+    setDefaultPermissions({});
     setWorkspaces([]);
     setActiveWorkspaceId(null);
   }, []);
@@ -150,10 +155,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [firebaseUser, loadServerProfile]);
 
+  // Derive active role and permissions strictly from the selected workspace membership.
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0] || null,
+    [workspaces, activeWorkspaceId]
+  );
+
+  const activeRole: UserRole | null = activeWorkspace?.role ?? profile?.role ?? null;
+
+  const permissions = useMemo(
+    () => activeWorkspace?.permissions ?? defaultPermissions,
+    [activeWorkspace, defaultPermissions]
+  );
+
+  const effectiveProfile = useMemo<ServerAuthProfile | null>(() => {
+    if (!profile) return null;
+    return {
+      ...profile,
+      role: activeRole ?? profile.role,
+    };
+  }, [profile, activeRole]);
+
   const value = useMemo<AuthContextValue>(
     () => ({
       firebaseUser,
-      profile,
+      profile: effectiveProfile,
+      activeWorkspace,
+      activeRole,
       permissions,
       workspaces,
       activeWorkspaceId,
@@ -168,7 +196,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }),
     [
       firebaseUser,
+      effectiveProfile,
       profile,
+      activeWorkspace,
+      activeRole,
       permissions,
       workspaces,
       activeWorkspaceId,

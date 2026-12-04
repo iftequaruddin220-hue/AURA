@@ -1,14 +1,11 @@
 import React, { useState, useCallback, useRef, useMemo, useEffect } from 'react';
 import {
-  AlertCircle,
   Loader2,
   Upload,
   FileSpreadsheet,
   Layers,
   Database,
   ShieldCheck,
-  Cpu,
-  GitMerge,
 } from 'lucide-react';
 import { DatasetState, ActiveTab, RawRow, ColumnProfile, UserRole, ExecutiveBriefing } from './types';
 import { profileColumns } from './lib/dataProfiler';
@@ -31,8 +28,11 @@ import { postJson } from './lib/apiClient';
 import { createIndianAirlinesShowcaseRows } from './lib/infographicEngine';
 import { useAuth } from './contexts/AuthContext';
 
-import { Header } from './components/Header';
-import { WorkflowStepper } from './components/WorkflowStepper';
+import { AppShell } from './components/ui/AppShell';
+import { Button } from './components/ui/Button';
+import { Card } from './components/ui/Card';
+import { ErrorPanel } from './components/ui/ErrorPanel';
+import { StatusBadge } from './components/ui/StatusBadge';
 import { ExportModal } from './components/ExportModal';
 import { MergeFilesModal } from './components/MergeFilesModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
@@ -674,111 +674,150 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
+  const activeDatasetIndex = useMemo(() => {
+    if (!datasets.length) return 0;
+    const idx = datasets.findIndex((d) => d.filename === activeDatasetId);
+    return idx >= 0 ? idx : 0;
+  }, [datasets, activeDatasetId]);
+
+  const isDatasetOptionalTab = activeTab === 'administration' || activeTab === 'connectors';
+
   return (
-    <div className="min-h-screen bg-[#f8f7f4] text-[#1a1a1a] flex flex-col font-sans selection:bg-[#1a1a1a] selection:text-white">
-      {/* Top Application Navigation */}
-      <Header
-        dataset={dataset}
-        datasets={datasets}
-        activeDatasetId={activeDatasetId}
-        onSelectDataset={handleSelectDataset}
-        onFileUpload={handleMultipleFileUpload}
-        onOpenExport={() => setIsExportOpen(true)}
-        onOpenMergeModal={() => setIsMergeModalOpen(true)}
-        onDeleteFile={handleDeleteFile}
-        isAnalyzing={isAnalyzingAi}
-        onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
-        onOpenAdmin={() => setActiveTab('administration')}
-        currentRole={currentRole}
+    <>
+      <input
+        ref={dropFileInputRef}
+        type="file"
+        multiple
+        accept=".xlsx,.xls,.csv,.tsv,.json"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            handleMultipleFileUpload(Array.from(e.target.files));
+            e.target.value = '';
+          }
+        }}
+        className="hidden"
       />
 
-      {/* Main Workflow Stage Tabs (only if dataset loaded) */}
-      {dataset && (
-        <WorkflowStepper
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          domainName={dataset.domain.inferredDomain}
-          cleanedCount={dataset.cleanedRows.length}
-        />
-      )}
-
-      {/* Primary Application Body */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Toast Notification */}
-        {toastMessage && (
-          <div className="mb-6 p-4 bg-[#248a3d]/10 border border-[#248a3d] text-[#1a1a1a] text-xs flex items-center justify-between font-mono-space shadow-xs">
-            <div className="flex items-center space-x-2.5">
-              <span className="w-2 h-2 rounded-full bg-[#248a3d]" />
-              <span className="font-semibold">{toastMessage}</span>
+      <AppShell
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        datasets={datasets}
+        activeDatasetIndex={activeDatasetIndex}
+        onSelectDataset={(idx) => {
+          const picked = datasets[idx];
+          if (picked) handleSelectDataset(picked.filename);
+        }}
+        onUploadClick={() => dropFileInputRef.current?.click()}
+        onExportCsv={dataset ? () => setIsExportOpen(true) : undefined}
+        onMergeClick={datasets.length >= 2 ? () => setIsMergeModalOpen(true) : undefined}
+        onDeleteDataset={dataset ? handleDeleteFile : undefined}
+      >
+        {/* Status & Error Banners */}
+        <div className="space-y-3 mb-5">
+          {toastMessage && (
+            <div className="p-3.5 bg-[#ECFDF5] border border-[#A7F3D0] rounded-xl text-[#065F46] text-xs flex items-center justify-between gap-3">
+              <span className="font-medium">{toastMessage}</span>
+              <button
+                type="button"
+                onClick={() => setToastMessage(null)}
+                className="text-[#065F46] hover:underline font-semibold cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
             </div>
-            <button
-              onClick={() => setToastMessage(null)}
-              className="text-[#1a1a1a]/70 hover:text-[#1a1a1a] underline font-bold cursor-pointer"
+          )}
+
+          {persistenceNotice && (
+            <div
+              role="status"
+              className="p-3.5 bg-[#FFFBEB] border border-[#FDE68A] rounded-xl text-[#92400E] text-xs flex items-center justify-between gap-3"
             >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {persistenceNotice && (
-          <div role="status" className="mb-6 p-3 bg-amber-50 border border-amber-300 text-amber-950 text-xs font-mono-space">
-            {persistenceNotice}
-          </div>
-        )}
-
-        {/* Error Alert */}
-        {errorMessage && (
-          <div className="mb-6 p-4 bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-center justify-between font-mono-space">
-            <div className="flex items-center space-x-2">
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-              <span>{errorMessage}</span>
+              <span>{persistenceNotice}</span>
+              <button
+                type="button"
+                onClick={() => setPersistenceNotice(null)}
+                className="text-[#92400E] hover:underline font-semibold cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
             </div>
-            <button
-              onClick={() => setErrorMessage(null)}
-              className="text-rose-700 hover:text-rose-950 underline font-bold cursor-pointer"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
+          )}
+
+          {errorMessage && (
+            <ErrorPanel
+              title="Action could not be completed"
+              message={errorMessage}
+              onDismiss={() => setErrorMessage(null)}
+            />
+          )}
+        </div>
 
         {/* Ingestion Loading State */}
         {isProcessing && (
-          <div className="bg-white border-2 border-[#1a1a1a] p-16 text-center shadow-md my-8">
-            <Loader2 className="w-8 h-8 text-[#1a1a1a] animate-spin mx-auto mb-4" />
-            <div className="meta text-[#248a3d] mb-2 font-bold">[ Processing Ingestion Pipeline ]</div>
-            <h3 className="font-serif-cormorant text-2xl font-semibold text-[#1a1a1a] tracking-tight">
-              Executing Autonomous Analytics Engine
+          <Card padding="lg" className="my-6 py-14 text-center">
+            <Loader2 className="w-7 h-7 text-[#2563EB] animate-spin mx-auto mb-3" />
+            <h3 className="text-lg font-semibold text-[#111827]">
+              Running Deterministic Analytics Pipeline
             </h3>
-            <p className="text-xs text-[#1a1a1a]/60 max-w-md mx-auto mt-2 font-mono-space">
-              Auditing data quality, evaluating contracts, compiling semantic metric catalog, running continuous test suite...
+            <p className="text-xs text-[#667085] max-w-md mx-auto mt-1.5">
+              Profiling column types, auditing data hygiene, evaluating contracts, compiling semantic metrics, and checking analytical invariants...
             </p>
-          </div>
+          </Card>
         )}
 
         {isRestoring && (
-          <div role="status" className="bg-white border border-[#e2e1de] p-8 text-center text-sm text-[#1a1a1a]/60 my-8">
-            Restoring this browser&apos;s saved workspace…
-          </div>
+          <Card padding="lg" className="my-6 text-center text-sm text-[#667085]" role="status">
+            Restoring workspace datasets…
+          </Card>
         )}
 
-        {/* Empty State: Provided Data Dropzone when no dataset is loaded */}
-        {!isRestoring && !isProcessing && !dataset && (
-          <div className="space-y-8 py-4">
-            {/* Hero / Instruction Banner */}
-            <div className="bg-white border-2 border-[#1a1a1a] p-8 sm:p-12 shadow-sm">
-              <div className="max-w-3xl">
-                <div className="meta text-[#248a3d] font-bold mb-3 flex items-center space-x-2">
-                  <span className="w-2 h-2 rounded-full bg-[#248a3d]" />
-                  <span>[ Autonomous Senior Data Analyst &bull; Powered by AI ]</span>
+        {/* Standalone Administration / Connectors View when no dataset is loaded */}
+        {!isRestoring && !isProcessing && !dataset && isDatasetOptionalTab && (
+          <React.Suspense
+            fallback={<div className="py-16 text-center text-sm text-[#667085]">Loading workspace module…</div>}
+          >
+            {activeTab === 'administration' && (
+              <AdministrationTab currentRole={currentRole} onRoleChange={setCurrentRole} />
+            )}
+            {activeTab === 'connectors' && (
+              <Card padding="lg" className="space-y-3">
+                <h2 className="text-lg font-semibold text-[#111827]">Data Connectors</h2>
+                <p className="text-sm text-[#667085]">
+                  Upload or load a dataset first to inspect schema drift against historical baselines, or sign in via Workspace Admin to configure PostgreSQL / HTTPS reachability probes.
+                </p>
+                <div className="pt-2 flex gap-2">
+                  <Button variant="primary" onClick={() => dropFileInputRef.current?.click()} iconLeft={<Upload className="w-4 h-4" />}>
+                    Upload Dataset
+                  </Button>
+                  <Button variant="secondary" onClick={() => setActiveTab('administration')}>
+                    Open Workspace Admin
+                  </Button>
                 </div>
-                <h2 className="font-serif-cormorant text-3xl sm:text-5xl font-semibold tracking-tight text-[#1a1a1a] leading-tight mb-4">
-                  Give AURA Business Data &rarr; Receive Senior-Level Analysis
-                </h2>
-                <p className="text-[#1a1a1a]/70 text-sm sm:text-base leading-relaxed mb-8">
-                  AURA is an autonomous senior Data Analyst + Business Analyst. Upload your business data, and AURA will
-                  profile its structure, evaluate data hygiene, construct Kimball Star Schema models, calculate governed metrics,
-                  uncover root-cause drivers, forecast trajectories, and answer executive questions.
+              </Card>
+            )}
+          </React.Suspense>
+        )}
+
+        {/* Empty State: AURA 2.0 Upload Workspace */}
+        {!isRestoring && !isProcessing && !dataset && !isDatasetOptionalTab && (
+          <div className="space-y-6">
+            <Card padding="lg">
+              <div className="max-w-3xl">
+                <div className="flex items-center gap-2 mb-3">
+                  <StatusBadge tone="info">Deterministic BI + Optional AI Narratives</StatusBadge>
+                  {isAuthenticated ? (
+                    <StatusBadge tone="success">PostgreSQL Workspace Active</StatusBadge>
+                  ) : (
+                    <StatusBadge tone="neutral">Browser-Local Mode</StatusBadge>
+                  )}
+                </div>
+
+                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#111827] leading-tight">
+                  Upload business data for deterministic analytics &amp; executive dashboards
+                </h1>
+                <p className="text-sm text-[#667085] leading-relaxed mt-2 mb-6">
+                  AURA profiles structure, audits data hygiene, constructs Kimball star schema drafts, computes governed KPIs,
+                  decomposes root-cause variance, and generates interactive dashboards directly in your workspace.
                 </p>
 
                 {/* Dropzone Container */}
@@ -787,230 +826,197 @@ export default function App() {
                   onDragLeave={handleDragLeave}
                   onDrop={handleDrop}
                   onClick={() => dropFileInputRef.current?.click()}
-                  className={`border-2 border-dashed p-10 sm:p-14 text-center cursor-pointer transition-all duration-150 ${
+                  className={`border-2 border-dashed rounded-xl p-8 sm:p-12 text-center cursor-pointer transition-colors ${
                     isDragging
-                      ? 'border-[#248a3d] bg-[#248a3d]/5 scale-[1.01]'
-                      : 'border-[#1a1a1a]/30 bg-[#f8f7f4] hover:border-[#1a1a1a] hover:bg-[#e6e4e0]/40'
+                      ? 'border-[#2563EB] bg-[#EFF6FF]'
+                      : 'border-[#D0D5DD] bg-[#F9FAFB] hover:border-[#2563EB] hover:bg-[#F5F7FB]'
                   }`}
                 >
-                  <input
-                    ref={dropFileInputRef}
-                    type="file"
-                    multiple
-                    accept=".xlsx,.xls,.csv,.tsv,.json"
-                    onChange={(e) => {
-                      if (e.target.files && e.target.files.length > 0) {
-                        handleMultipleFileUpload(Array.from(e.target.files));
-                      }
-                    }}
-                    className="hidden"
-                  />
-                  <div className="w-14 h-14 mx-auto mb-4 bg-white border border-[#1a1a1a] flex items-center justify-center shadow-xs">
-                    <Upload className="w-6 h-6 text-[#1a1a1a]" />
+                  <div className="w-12 h-12 mx-auto mb-3.5 rounded-xl bg-white border border-[#E4E7EC] flex items-center justify-center shadow-xs">
+                    <Upload className="w-5 h-5 text-[#2563EB]" />
                   </div>
-                  <h3 className="font-serif-cormorant text-2xl font-semibold text-[#1a1a1a] mb-1">
-                    Drag and drop your dataset(s) here
-                  </h3>
-                  <p className="text-xs text-[#1a1a1a]/60 font-mono-space mb-4">
-                    Upload single or multiple files (toggle between them or merge/join them)
+                  <h2 className="text-base font-semibold text-[#111827]">
+                    Drag and drop CSV, Excel, JSON, or TSV files
+                  </h2>
+                  <p className="text-xs text-[#667085] mt-1 mb-4">
+                    Upload one or multiple files to switch between datasets or combine them via Union / Join.
                   </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2 max-w-md mx-auto">
-                    <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-white font-mono-space text-[0.65rem]">
-                      CSV (.csv)
-                    </span>
-                    <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-white font-mono-space text-[0.65rem]">
-                      Excel (.xlsx, .xls)
-                    </span>
-                    <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-white font-mono-space text-[0.65rem]">
-                      JSON (.json)
-                    </span>
-                    <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-white font-mono-space text-[0.65rem]">
-                      TSV (.tsv)
-                    </span>
+                  <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-mono text-[#475467]">
+                    <span className="px-2 py-0.5 rounded-md bg-white border border-[#E4E7EC]">.csv</span>
+                    <span className="px-2 py-0.5 rounded-md bg-white border border-[#E4E7EC]">.xlsx / .xls</span>
+                    <span className="px-2 py-0.5 rounded-md bg-white border border-[#E4E7EC]">.json</span>
+                    <span className="px-2 py-0.5 rounded-md bg-white border border-[#E4E7EC]">.tsv</span>
                   </div>
                 </div>
 
-                <div className="mt-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-4 border-t border-[#e2e1de]">
-                  <div className="text-[0.75rem] font-mono-space text-[#1a1a1a]/60">
-                    Zero-Mutation Ingestion · Client-Side Processing · Up to 50 MB per file
+                <div className="mt-5 pt-4 border-t border-[#E4E7EC] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-[#667085]">
+                    Browser-side deterministic processing · Zero silent row mutation · Up to 50 MB per file
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleLoadAviationShowcase}
-                    className="px-4 py-2 text-xs font-semibold text-white bg-[#E85D26] hover:bg-[#d14d1a] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    Try Indian Airlines Infographic Demo
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={handleLoadAviationShowcase}
+                    >
+                      Load Demo Dataset (Aviation Showcase)
+                    </Button>
+                  </div>
                 </div>
               </div>
-            </div>
+            </Card>
 
-            {/* Architecture Pipeline Features */}
+            {/* Pipeline Capabilities Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white border border-[#1a1a1a] p-5 shadow-xs">
-                <div className="w-8 h-8 bg-[#1a1a1a] text-white flex items-center justify-center mb-3">
+              <Card padding="md">
+                <div className="w-8 h-8 rounded-lg bg-[#EFF6FF] text-[#2563EB] flex items-center justify-center mb-3">
                   <FileSpreadsheet className="w-4 h-4" />
                 </div>
-                <div className="meta text-[#248a3d] font-bold mb-1">01 &bull; Ingestion &amp; Audit</div>
-                <h4 className="font-bold text-sm text-[#1a1a1a] mb-1.5">Automated Data Hygiene</h4>
-                <p className="text-xs text-[#1a1a1a]/60 leading-relaxed">
-                  Automatic header detection, numeric float parsing with currency sanitation, null-rate profiling, and IQR outlier identification.
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#2563EB] mb-1">
+                  01 · Data Hygiene
+                </div>
+                <h3 className="font-semibold text-sm text-[#111827] mb-1">Deterministic Profiling</h3>
+                <p className="text-xs text-[#667085] leading-relaxed">
+                  Type inference, currency normalization, null-rate audits, PII flagging, and IQR outlier detection.
                 </p>
-              </div>
+              </Card>
 
-              <div className="bg-white border border-[#1a1a1a] p-5 shadow-xs">
-                <div className="w-8 h-8 bg-[#1a1a1a] text-white flex items-center justify-center mb-3">
+              <Card padding="md">
+                <div className="w-8 h-8 rounded-lg bg-[#ECFDF5] text-[#059669] flex items-center justify-center mb-3">
                   <Layers className="w-4 h-4" />
                 </div>
-                <div className="meta text-[#248a3d] font-bold mb-1">02 &bull; Modeling</div>
-                <h4 className="font-bold text-sm text-[#1a1a1a] mb-1.5">Kimball Star Schema</h4>
-                <p className="text-xs text-[#1a1a1a]/60 leading-relaxed">
-                  Decomposes flat tabular inputs into centralized Fact tables with normalized Dimensions, inferred surrogate keys, and cardinality mapping.
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#059669] mb-1">
+                  02 · Semantic Layer
+                </div>
+                <h3 className="font-semibold text-sm text-[#111827] mb-1">Star Schema &amp; KPIs</h3>
+                <p className="text-xs text-[#667085] leading-relaxed">
+                  Inferred fact and dimension drafts, non-additive ratio protection, and governed metric catalogs.
                 </p>
-              </div>
+              </Card>
 
-              <div className="bg-white border border-[#1a1a1a] p-5 shadow-xs">
-                <div className="w-8 h-8 bg-[#1a1a1a] text-white flex items-center justify-center mb-3">
+              <Card padding="md">
+                <div className="w-8 h-8 rounded-lg bg-[#F5F3FF] text-[#6D28D9] flex items-center justify-center mb-3">
                   <Database className="w-4 h-4" />
                 </div>
-                <div className="meta text-[#248a3d] font-bold mb-1">03 &bull; Semantic Layer</div>
-                <h4 className="font-bold text-sm text-[#1a1a1a] mb-1.5">DAX &amp; SQL Synthesis</h4>
-                <p className="text-xs text-[#1a1a1a]/60 leading-relaxed">
-                  Compiles standardized Power BI DAX measures and ANSI SQL queries with strict DIVIDE zero-safety and dynamic window aggregations.
-                </p>
-              </div>
-
-              <div className="bg-white border border-[#1a1a1a] p-5 shadow-xs">
-                <div className="w-8 h-8 bg-[#1a1a1a] text-white flex items-center justify-center mb-3">
-                  <Cpu className="w-4 h-4" />
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6D28D9] mb-1">
+                  03 · Investigation
                 </div>
-                <div className="meta text-[#248a3d] font-bold mb-1">04 &bull; Analytics</div>
-                <h4 className="font-bold text-sm text-[#1a1a1a] mb-1.5">Executive Dashboard</h4>
-                <p className="text-xs text-[#1a1a1a]/60 leading-relaxed">
-                  Interactive KPI scorecards, cross-dimensional filtering, statistical distribution views, and grounded natural language Q&amp;A.
+                <h3 className="font-semibold text-sm text-[#111827] mb-1">RCA, Forecast &amp; What-If</h3>
+                <p className="text-xs text-[#667085] leading-relaxed">
+                  Reconciled variance decomposition, damped Holt-trend forecasts, and non-mutating scenario stress tests.
                 </p>
-              </div>
+              </Card>
+
+              <Card padding="md">
+                <div className="w-8 h-8 rounded-lg bg-[#FFFBEB] text-[#D97706] flex items-center justify-center mb-3">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#D97706] mb-1">
+                  04 · Security &amp; AI
+                </div>
+                <h3 className="font-semibold text-sm text-[#111827] mb-1">Tenant Isolation &amp; DLP</h3>
+                <p className="text-xs text-[#667085] leading-relaxed">
+                  Firebase Auth, per-workspace RBAC, PostgreSQL persistence, and server-side PII redaction before AI synthesis.
+                </p>
+              </Card>
             </div>
           </div>
         )}
 
         {/* Active Tab View Rendering */}
         {!isProcessing && dataset && (
-          <React.Suspense fallback={<div className="py-16 text-center text-sm text-[#1a1a1a]/60">Loading analytics workspace…</div>}>
-          <>
-            {activeTab === 'overview' && (
-              <OverviewTab
-                dataset={dataset}
-                datasets={datasets}
-                onSelectDataset={handleSelectDataset}
-                onOpenMergeModal={() => setIsMergeModalOpen(true)}
-                onNavigateTab={setActiveTab}
-                onOpenExport={() => setIsExportOpen(true)}
-                onDeleteDuplicates={handleDeleteDuplicates}
-              />
-            )}
+          <React.Suspense
+            fallback={<div className="py-16 text-center text-sm text-[#667085]">Loading analytics module…</div>}
+          >
+            <>
+              {activeTab === 'overview' && (
+                <OverviewTab
+                  dataset={dataset}
+                  datasets={datasets}
+                  onSelectDataset={handleSelectDataset}
+                  onOpenMergeModal={() => setIsMergeModalOpen(true)}
+                  onNavigateTab={setActiveTab}
+                  onOpenExport={() => setIsExportOpen(true)}
+                  onDeleteDuplicates={handleDeleteDuplicates}
+                />
+              )}
 
-            {activeTab === 'autonomous' && (
-              <AutonomousIntelligenceTab
-                dataset={dataset}
-                onNavigateTab={setActiveTab}
-              />
-            )}
+              {activeTab === 'autonomous' && (
+                <AutonomousIntelligenceTab dataset={dataset} onNavigateTab={setActiveTab} />
+              )}
 
-            {activeTab === 'data' && (
-              <DataViewTab
-                dataset={dataset}
-                onDeleteDuplicates={handleDeleteDuplicates}
-              />
-            )}
+              {activeTab === 'data' && (
+                <DataViewTab dataset={dataset} onDeleteDuplicates={handleDeleteDuplicates} />
+              )}
 
-            {activeTab === 'quality' && (
-              <DataQualityTab
-                dataset={dataset}
-                onDeleteDuplicates={handleDeleteDuplicates}
-              />
-            )}
+              {activeTab === 'quality' && (
+                <DataQualityTab dataset={dataset} onDeleteDuplicates={handleDeleteDuplicates} />
+              )}
 
-            {activeTab === 'model' && (
-              <DataModelTab
-                model={dataset.model}
-                domainName={dataset.domain.inferredDomain}
-              />
-            )}
+              {activeTab === 'model' && (
+                <DataModelTab model={dataset.model} domainName={dataset.domain.inferredDomain} />
+              )}
 
-            {activeTab === 'semantic' && (
-              <SemanticMetricsTab
-                dataset={dataset}
-                onUpdateMetrics={(updated) => {
-                  setDatasets((prev) =>
-                    prev.map((d) => (d.filename === dataset.filename ? { ...d, semanticMetrics: updated } : d))
-                  );
-                }}
-              />
-            )}
+              {(activeTab === 'semantic' || activeTab === 'metrics') && (
+                <SemanticMetricsTab
+                  dataset={dataset}
+                  onUpdateMetrics={(updated) => {
+                    setDatasets((prev) =>
+                      prev.map((d) => (d.filename === dataset.filename ? { ...d, semanticMetrics: updated } : d))
+                    );
+                  }}
+                />
+              )}
 
-            {activeTab === 'dashboard' && (
-              <DashboardTab
-                dataset={dataset}
-                datasets={datasets}
-                onNavigateTab={setActiveTab}
-              />
-            )}
+              {activeTab === 'dashboard' && (
+                <DashboardTab dataset={dataset} datasets={datasets} onNavigateTab={setActiveTab} />
+              )}
 
-            {activeTab === 'root-cause' && <RootCauseTab dataset={dataset} />}
+              {activeTab === 'root-cause' && <RootCauseTab dataset={dataset} />}
 
-            {activeTab === 'anomalies' && <AnomalyCenterTab dataset={dataset} />}
+              {activeTab === 'anomalies' && <AnomalyCenterTab dataset={dataset} />}
 
-            {activeTab === 'forecasting' && <ForecastingTab dataset={dataset} />}
+              {activeTab === 'forecasting' && <ForecastingTab dataset={dataset} />}
 
-            {activeTab === 'scenarios' && <ScenarioStudioTab dataset={dataset} />}
+              {activeTab === 'scenarios' && <ScenarioStudioTab dataset={dataset} />}
 
-            {activeTab === 'connectors' && <ConnectorsTab dataset={dataset} />}
+              {activeTab === 'connectors' && <ConnectorsTab dataset={dataset} />}
 
-            {activeTab === 'reports' && <ExecutiveReportTab dataset={dataset} />}
+              {activeTab === 'reports' && <ExecutiveReportTab dataset={dataset} />}
 
-            {activeTab === 'insights' && (
-              <InsightsTab
-                dataset={dataset}
-                onRefreshInsights={handleRefreshInsights}
-                isAnalyzing={isAnalyzingAi}
-              />
-            )}
+              {activeTab === 'insights' && (
+                <InsightsTab
+                  dataset={dataset}
+                  onRefreshInsights={handleRefreshInsights}
+                  isAnalyzing={isAnalyzingAi}
+                />
+              )}
 
-            {activeTab === 'dax-sql' && <DaxSqlStudioTab dataset={dataset} />}
+              {activeTab === 'dax-sql' && <DaxSqlStudioTab dataset={dataset} />}
 
-            {activeTab === 'governance' && <GovernanceTab dataset={dataset} />}
+              {activeTab === 'governance' && <GovernanceTab dataset={dataset} />}
 
-            {activeTab === 'validation' && <ValidationCenterTab dataset={dataset} />}
+              {activeTab === 'validation' && <ValidationCenterTab dataset={dataset} />}
 
-            {activeTab === 'control-center' && (
-              <ControlCenterTab
-                currentRole={currentRole}
-                onRoleChange={setCurrentRole}
-              />
-            )}
+              {activeTab === 'control-center' && (
+                <ControlCenterTab currentRole={currentRole} onRoleChange={setCurrentRole} />
+              )}
 
-            {activeTab === 'administration' && (
-              <AdministrationTab
-                currentRole={currentRole}
-                onRoleChange={setCurrentRole}
-              />
-            )}
+              {activeTab === 'administration' && (
+                <AdministrationTab currentRole={currentRole} onRoleChange={setCurrentRole} />
+              )}
 
-            {activeTab === 'my-analysis' && (
-              <MyAnalysisTab
-                dataset={dataset}
-                onNavigateTab={setActiveTab}
-              />
-            )}
+              {activeTab === 'my-analysis' && (
+                <MyAnalysisTab dataset={dataset} onNavigateTab={setActiveTab} />
+              )}
 
-            {activeTab === 'ask' && <AskDataTab dataset={dataset} />}
-          </>
+              {activeTab === 'ask' && <AskDataTab dataset={dataset} />}
+            </>
           </React.Suspense>
         )}
-      </main>
+      </AppShell>
 
-      {/* Global Command Palette */}
+      {/* Legacy Command Palette kept accessible if triggered */}
       {dataset && (
         <CommandPaletteModal
           isOpen={isCommandPaletteOpen}
@@ -1022,11 +1028,7 @@ export default function App() {
 
       {/* Export Modal */}
       {dataset && (
-        <ExportModal
-          isOpen={isExportOpen}
-          onClose={() => setIsExportOpen(false)}
-          dataset={dataset}
-        />
+        <ExportModal isOpen={isExportOpen} onClose={() => setIsExportOpen(false)} dataset={dataset} />
       )}
 
       {/* Merge & Multi-File Management Modal */}
@@ -1041,19 +1043,6 @@ export default function App() {
         onExecuteUnion={handleExecuteUnion}
         onExecuteJoin={handleExecuteJoin}
       />
-
-      {/* Global Status Footer */}
-      <footer className="border-t border-[#e2e1de] py-5 px-4 sm:px-8 lg:px-10 flex flex-col sm:flex-row items-center justify-between gap-3 bg-white mt-auto">
-        <div className="meta text-[#1a1a1a] flex items-center space-x-2">
-          <span className="w-1.5 h-1.5 rounded-full bg-[#248a3d]" />
-          <span>AURA &mdash; Deterministic metrics with optional AI narratives</span>
-        </div>
-        <div className="meta text-[#1a1a1a]/50">
-          {isAuthenticated && profile
-            ? `Workspace Persistence Active · Signed in as ${profile.email} (${profile.role})`
-            : 'Browser-local workspace · Sign in with Google for tenant-isolated persistence'}
-        </div>
-      </footer>
-    </div>
+    </>
   );
 }

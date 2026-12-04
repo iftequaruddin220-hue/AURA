@@ -98,50 +98,74 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
   const [isAiBuilderModalOpen, setIsAiBuilderModalOpen] = useState(false);
   const [isAddVisualOpen, setIsAddVisualOpen] = useState(false);
   const [isVersionHistoryOpen, setIsVersionHistoryOpen] = useState(false);
+  const [persistenceError, setPersistenceError] = useState<string | null>(null);
 
   const currentDashboard = useMemo(() => {
     return dashboards.find((dashboard) => dashboard.id === activeDashboardId) || dashboards[0];
   }, [dashboards, activeDashboardId]);
 
-  // Persist locally (IndexedDB) on changes
+  // Single persistence authority: only persist locally to IndexedDB when signed out.
   useEffect(() => {
+    if (isAuthenticated) return;
     try {
       void saveStateAsync(storageKey, dashboards);
     } catch (error) {
       console.error('AURA: failed to persist local dashboards', error);
     }
-  }, [dashboards, storageKey]);
+  }, [dashboards, storageKey, isAuthenticated]);
 
-  // Load saved dashboards from PostgreSQL (if authenticated) or IndexedDB (if signed out)
+  // Load saved dashboards from PostgreSQL (authoritative when signed in) or IndexedDB (when signed out).
   useEffect(() => {
     let mounted = true;
     setActiveCrossFilter(null);
+    setPersistenceError(null);
 
     const loadDashboards = async () => {
       if (isAuthenticated && activeWorkspaceId) {
         try {
           const token = await getIdToken();
-          if (token) {
-            const resp = await getJson<{ dashboards: { definitionJson: DashboardDefinition }[] }>(
-              `/api/v1/dashboards?workspaceId=${encodeURIComponent(activeWorkspaceId)}&datasetKey=${encodeURIComponent(datasetKey)}`,
-              { token }
-            );
-            const remoteDefs = (resp.dashboards || [])
-              .map((row) => row.definitionJson)
-              .filter((d): d is DashboardDefinition => Boolean(d && d.id && Array.isArray(d.visuals)));
+          if (!token) {
+            if (mounted) {
+              setPersistenceError('Authentication token unavailable. Could not load workspace dashboards from PostgreSQL.');
+            }
+            return;
+          }
+          const resp = await getJson<{ dashboards: { definitionJson: DashboardDefinition }[] }>(
+            `/api/v1/dashboards?workspaceId=${encodeURIComponent(activeWorkspaceId)}&datasetKey=${encodeURIComponent(datasetKey)}`,
+            { token }
+          );
+          const remoteDefs = (resp.dashboards || [])
+            .map((row) => row.definitionJson)
+            .filter((d): d is DashboardDefinition => Boolean(d && d.id && Array.isArray(d.visuals)));
 
-            if (mounted && remoteDefs.length > 0) {
+          if (mounted) {
+            setPersistenceError(null);
+            if (remoteDefs.length > 0) {
               const sanitized = ensureUniqueDashboardIds(remoteDefs);
               setDashboards(sanitized);
               setActiveDashboardId((prev) =>
                 sanitized.some((d) => d.id === prev) ? prev : sanitized[0].id
               );
-              return;
+            } else {
+              const generated = createDefaultDashboards(dataset);
+              setDashboards(generated);
+              setActiveDashboardId(generated[0]?.id || '');
             }
           }
         } catch (err) {
-          console.warn('AURA: remote dashboard load unavailable, falling back to local storage', err);
+          // Never silently fall back to browser-local IndexedDB when authenticated.
+          if (mounted) {
+            setPersistenceError(
+              err instanceof Error
+                ? `Workspace database load failed: ${err.message}. Showing unsaved default dashboards until server connectivity is restored.`
+                : 'Workspace database load failed. Showing unsaved default dashboards.'
+            );
+            const generated = createDefaultDashboards(dataset);
+            setDashboards(generated);
+            setActiveDashboardId(generated[0]?.id || '');
+          }
         }
+        return;
       }
 
       try {
@@ -398,23 +422,29 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
     );
 
     if (isAuthenticated && activeWorkspaceId) {
+      setPersistenceError(null);
       try {
         const token = await getIdToken();
-        if (token) {
-          await postJson(
-            '/api/v1/dashboards',
-            {
-              id: updatedDashboard.id,
-              workspaceId: activeWorkspaceId,
-              datasetKey,
-              name: updatedDashboard.name,
-              definitionJson: updatedDashboard,
-            },
-            { token }
-          );
+        if (!token) {
+          throw new Error('Authentication token unavailable.');
         }
+        await postJson(
+          '/api/v1/dashboards',
+          {
+            id: updatedDashboard.id,
+            workspaceId: activeWorkspaceId,
+            datasetKey,
+            name: updatedDashboard.name,
+            definitionJson: updatedDashboard,
+          },
+          { token }
+        );
       } catch (err) {
-        console.warn('Failed to persist dashboard snapshot to workspace database:', err);
+        setPersistenceError(
+          err instanceof Error
+            ? `Failed to save dashboard to workspace database: ${err.message}`
+            : 'Failed to save dashboard to workspace database.'
+        );
       }
     }
   };
@@ -521,6 +551,21 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
 
   return (
     <div className={`bi-dashboard-root transition-colors ${rootThemeClass}`}>
+      {persistenceError && (
+        <div
+          role="alert"
+          className="mb-4 p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] text-xs flex items-center justify-between gap-3"
+        >
+          <span>{persistenceError}</span>
+          <button
+            type="button"
+            onClick={() => setPersistenceError(null)}
+            className="font-semibold underline shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <DashboardHeader
         currentDashboard={currentDashboard}
         datasets={datasets}

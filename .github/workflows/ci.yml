@@ -1,0 +1,46 @@
+name: AURA CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Secret Scan, Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Set up Node.js (runtime verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Run secret scanner
+        run: bun run check:secrets
+
+      - name: Verify committed Drizzle migrations exist
+        run: |
+          test -d drizzle
+          test "$(ls -1 drizzle/*.sql 2>/dev/null | wc -l)" -ge 1
+
+      - name: TypeScript type check
+        run: bun run lint
+
+      - name: Run automated test suites
+        run: bun run test
+
+      - name: Production frontend & server build
+        run: bun run build

@@ -201,7 +201,10 @@ export const ConnectorsTab: React.FC<ConnectorsTabProps> = ({ dataset }) => {
       const updated = mapServerConnector(response.connector);
       setConnectors((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       setActionFeedback({
-        type: response.probe.status === 'CONNECTED_VERIFIED' ? 'success' : 'error',
+        type:
+          response.probe.status === 'NETWORK_REACHABLE' || response.probe.status === 'CONNECTED_VERIFIED'
+            ? 'success'
+            : 'error',
         message: `${conn.name}: ${response.probe.message}${
           response.probe.latencyMs !== null ? ` (${response.probe.latencyMs}ms)` : ''
         }`,
@@ -342,8 +345,9 @@ export const ConnectorsTab: React.FC<ConnectorsTabProps> = ({ dataset }) => {
 
   const statusBadgeStyle = (status: DataConnectorConfig['status']) => {
     switch (status) {
+      case 'NETWORK_REACHABLE':
       case 'CONNECTED_VERIFIED':
-        return 'bg-[#248a3d]/10 text-[#248a3d] border-[#248a3d]';
+        return 'bg-[#ECFDF5] text-[#065F46] border-[#A7F3D0]';
       case 'FAILED':
         return 'bg-rose-50 text-rose-800 border-rose-300';
       case 'NOT_IMPLEMENTED':
@@ -558,7 +562,9 @@ export const ConnectorsTab: React.FC<ConnectorsTabProps> = ({ dataset }) => {
                   </span>
                 </div>
                 <span className={`tag text-[10px] ${statusBadgeStyle(c.status)}`}>
-                  {c.status === 'CONNECTED_VERIFIED' ? 'Reachable (Manual Probe)' : 'No Automated Schedule Active'}
+                  {c.status === 'NETWORK_REACHABLE' || c.status === 'CONNECTED_VERIFIED'
+                    ? 'Network Reachable (Probe Only — No Sync)'
+                    : 'No Automated Schedule Active'}
                 </span>
               </div>
             ))}

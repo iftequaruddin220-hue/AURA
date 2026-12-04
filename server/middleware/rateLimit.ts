@@ -50,3 +50,27 @@ export function limitAiTraffic(req: Request, res: Response, next: NextFunction):
   res.once('close', release);
   next();
 }
+
+export function getAiTrafficStats(): {
+  activeAiRequests: number;
+  windowCount: number;
+  maxConcurrency: number;
+  requestsPerMinute: number;
+} {
+  return {
+    activeAiRequests,
+    windowCount: requestWindows.size,
+    maxConcurrency: MAX_AI_CONCURRENCY,
+    requestsPerMinute: AI_REQUESTS_PER_MINUTE,
+  };
+}
+
+export function getAiWindowCountForKey(key: string): number {
+  return requestWindows.get(key)?.count ?? 0;
+}
+
+export function resetAiTrafficForTests(): void {
+  activeAiRequests = 0;
+  requestWindows.clear();
+}
+

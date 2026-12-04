@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import { users, workspaces, workspaceMembers } from './schema.ts';
 
@@ -11,10 +11,14 @@ export interface AuthenticatedUserRecord {
   defaultWorkspaceId: string;
 }
 
+const BOOTSTRAP_OWNER_LOCK_KEY = 742819201;
+
 /**
- * Resolves an authenticated Firebase user in PostgreSQL and provisions their personal workspace.
+ * Resolves an authenticated Firebase user in PostgreSQL and provisions their personal workspace
+ * inside a single database transaction.
  * Initial Owner elevation is strictly environment-driven (BOOTSTRAP_OWNER_EMAIL), requires a
- * verified email claim (decoded.email_verified === true), and only triggers if no Owner exists yet.
+ * verified email claim (decoded.email_verified === true), uses a PostgreSQL transaction advisory
+ * lock to prevent races, and only triggers if no Owner exists yet.
  */
 export async function getOrCreateUser(
   uid: string,
@@ -23,59 +27,56 @@ export async function getOrCreateUser(
   emailVerified = false
 ): Promise<AuthenticatedUserRecord> {
   const normalizedEmail = email.trim().toLowerCase();
+  const resolvedDisplayName = displayName.trim() || normalizedEmail.split('@')[0] || 'User';
   const bootstrapOwnerEmail = (process.env.BOOTSTRAP_OWNER_EMAIL || '').trim().toLowerCase();
+  const personalWsId = `ws-${uid.slice(0, 12)}`;
 
   try {
-    const existing = await db
-      .select()
-      .from(users)
-      .where(eq(users.uid, uid))
-      .limit(1);
+    return await db.transaction(async (tx) => {
+      const existing = await tx
+        .select()
+        .from(users)
+        .where(eq(users.uid, uid))
+        .limit(1);
 
-    let userRow = existing[0];
-    if (!userRow) {
-      let initialRole: 'Owner' | 'Analyst' = 'Analyst';
+      let userRow = existing[0];
+      if (!userRow) {
+        let initialRole: 'Owner' | 'Analyst' = 'Analyst';
 
-      if (bootstrapOwnerEmail && emailVerified && normalizedEmail === bootstrapOwnerEmail) {
-        const existingOwners = await db
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.role, 'Owner'))
-          .limit(1);
-        if (existingOwners.length === 0) {
-          initialRole = 'Owner';
+        if (bootstrapOwnerEmail && emailVerified && normalizedEmail === bootstrapOwnerEmail) {
+          // Serialize first-Owner bootstrap checks across concurrent logins.
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(${BOOTSTRAP_OWNER_LOCK_KEY})`);
+          const existingOwners = await tx
+            .select({ id: users.id })
+            .from(users)
+            .where(eq(users.role, 'Owner'))
+            .limit(1);
+          if (existingOwners.length === 0) {
+            initialRole = 'Owner';
+          }
         }
+
+        const inserted = await tx
+          .insert(users)
+          .values({
+            uid,
+            email: normalizedEmail,
+            displayName: resolvedDisplayName,
+            role: initialRole,
+          })
+          .onConflictDoUpdate({
+            target: users.uid,
+            set: {
+              email: normalizedEmail,
+              displayName: resolvedDisplayName,
+            },
+          })
+          .returning();
+        userRow = inserted[0];
       }
 
-      const inserted = await db
-        .insert(users)
-        .values({
-          uid,
-          email: normalizedEmail,
-          displayName: displayName || normalizedEmail.split('@')[0] || 'User',
-          role: initialRole,
-        })
-        .onConflictDoUpdate({
-          target: users.uid,
-          set: {
-            email: normalizedEmail,
-            displayName: displayName || normalizedEmail.split('@')[0] || 'User',
-          },
-        })
-        .returning();
-      userRow = inserted[0];
-    }
-
-    // Ensure user has a personal tenant workspace
-    const personalWsId = `ws-${uid.slice(0, 12)}`;
-    const existingWs = await db
-      .select()
-      .from(workspaces)
-      .where(eq(workspaces.id, personalWsId))
-      .limit(1);
-
-    if (!existingWs[0]) {
-      await db
+      // Ensure user has a personal tenant workspace and Owner membership in the same transaction.
+      await tx
         .insert(workspaces)
         .values({
           id: personalWsId,
@@ -86,7 +87,7 @@ export async function getOrCreateUser(
         })
         .onConflictDoNothing();
 
-      await db
+      await tx
         .insert(workspaceMembers)
         .values({
           workspaceId: personalWsId,
@@ -94,16 +95,16 @@ export async function getOrCreateUser(
           role: 'Owner',
         })
         .onConflictDoNothing();
-    }
 
-    return {
-      id: userRow.id,
-      uid: userRow.uid,
-      email: userRow.email,
-      displayName: userRow.displayName,
-      role: userRow.role,
-      defaultWorkspaceId: personalWsId,
-    };
+      return {
+        id: userRow.id,
+        uid: userRow.uid,
+        email: userRow.email,
+        displayName: userRow.displayName,
+        role: userRow.role,
+        defaultWorkspaceId: personalWsId,
+      };
+    });
   } catch (error) {
     console.error('Database query failed in getOrCreateUser:', error);
     throw new Error('Failed to resolve user profile.', { cause: error });

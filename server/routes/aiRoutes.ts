@@ -86,7 +86,7 @@ export function validateGeneratedCode(params: {
 }
 
 // Autonomous Executive Analysis Endpoint (with DLP payload redaction)
-aiRouter.post('/analyze', limitAiTraffic, async (req, res) => {
+aiRouter.post('/analyze', async (req, res) => {
   try {
     const body = asObject(req.body);
     if (!body) return res.status(400).json({ error: 'Request body must be a JSON object.' });
@@ -205,7 +205,7 @@ aiRouter.post('/analyze', limitAiTraffic, async (req, res) => {
 });
 
 // Natural Language Analytics ("Ask Data") Endpoint (with DLP payload redaction)
-aiRouter.post('/ask', limitAiTraffic, async (req, res) => {
+aiRouter.post('/ask', async (req, res) => {
   try {
     const body = asObject(req.body);
     if (!body) return res.status(400).json({ error: 'Request body must be a JSON object.' });
@@ -340,7 +340,7 @@ aiRouter.post('/ask', limitAiTraffic, async (req, res) => {
 });
 
 // Model-Aware, Dialect-Validated DAX & SQL Draft Generation Endpoint
-aiRouter.post('/dax-sql', limitAiTraffic, async (req, res) => {
+aiRouter.post('/dax-sql', async (req, res) => {
   const parsedBody = daxSqlBodySchema.safeParse(req.body);
   if (!parsedBody.success) {
     return res.status(400).json({

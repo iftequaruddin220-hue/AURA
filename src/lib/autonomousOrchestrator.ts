@@ -58,22 +58,27 @@ export function calculateDataTrustScore(dataset: DatasetState): DataTrustScore {
   const uniquenessScore = Math.max(0, Math.min(100, Math.round(100 - uniquenessDeduction)));
   const uniquenessStatus = uniquenessScore >= 95 ? 'EXCELLENT' : uniquenessScore >= 80 ? 'GOOD' : 'CRITICAL';
 
-  // 5. Referential Integrity (Contracts)
-  let integrityScore = 95;
-  if (contracts.length > 0) {
-    const passedContracts = contracts.filter((c) => c.status === 'PASSED').length;
-    integrityScore = Math.round((passedContracts / contracts.length) * 100);
-  }
-  const integrityStatus = integrityScore >= 90 ? 'EXCELLENT' : integrityScore >= 70 ? 'GOOD' : 'CRITICAL';
+  // 5. Referential Integrity (Contracts) — never fabricate a 95 pass score when 0 contracts exist
+  const hasContracts = contracts.length > 0;
+  const integrityScore = hasContracts
+    ? Math.round((contracts.filter((c) => c.status === 'PASSED').length / contracts.length) * 100)
+    : 0;
+  const integrityStatus: 'EXCELLENT' | 'GOOD' | 'WARNING' | 'CRITICAL' | 'NOT_EVALUATED' = !hasContracts
+    ? 'NOT_EVALUATED'
+    : integrityScore >= 90
+      ? 'EXCELLENT'
+      : integrityScore >= 70
+        ? 'GOOD'
+        : 'CRITICAL';
 
-  // 6. Freshness
-  const freshnessScore = 98; // Active in-memory ingestion
-  const freshnessStatus = 'EXCELLENT';
+  // 6. Freshness — static uploaded files do not have a live ingestion SLA
+  const freshnessScore = 0;
+  const freshnessStatus = 'NOT_EVALUATED' as const;
 
-  // 7. Schema Stability
+  // 7. Schema Stability — requires a persisted historical baseline comparison; never fabricate 95/82
   const primaryKeys = dataset.columnProfiles.filter((c) => c.isPrimaryKeyCandidate);
-  const stabilityScore = primaryKeys.length > 0 ? 95 : 82;
-  const stabilityStatus = stabilityScore >= 90 ? 'EXCELLENT' : 'GOOD';
+  const stabilityScore = 0;
+  const stabilityStatus = 'NOT_EVALUATED' as const;
 
   // 8. Anomaly Rate
   const anomalyCount = dataset.anomalies?.length || 0;
@@ -81,17 +86,25 @@ export function calculateDataTrustScore(dataset: DatasetState): DataTrustScore {
   const anomalyScore = Math.max(0, Math.min(100, Math.round(100 - anomalyRatePct * 8)));
   const anomalyStatus = anomalyScore >= 90 ? 'EXCELLENT' : anomalyScore >= 70 ? 'GOOD' : 'WARNING';
 
-  // Weighted Total
-  const overallScore = Math.round(
-    completenessScore * 0.2 +
-      validityScore * 0.2 +
-      uniquenessScore * 0.15 +
-      integrityScore * 0.15 +
-      consistencyScore * 0.1 +
-      freshnessScore * 0.05 +
-      stabilityScore * 0.05 +
-      anomalyScore * 0.1
-  );
+  // Renormalized Weighted Total across strictly evaluated dimensions only
+  const weightedComponents: Array<{ score: number; weight: number; evaluated: boolean }> = [
+    { score: completenessScore, weight: 20, evaluated: true },
+    { score: validityScore, weight: 20, evaluated: true },
+    { score: uniquenessScore, weight: 15, evaluated: true },
+    { score: integrityScore, weight: 15, evaluated: hasContracts },
+    { score: consistencyScore, weight: 10, evaluated: true },
+    { score: freshnessScore, weight: 5, evaluated: false },
+    { score: stabilityScore, weight: 5, evaluated: false },
+    { score: anomalyScore, weight: 10, evaluated: true },
+  ];
+  const evaluatedComponents = weightedComponents.filter((c) => c.evaluated);
+  const totalEvaluatedWeight = evaluatedComponents.reduce((sum, c) => sum + c.weight, 0);
+  const overallScore =
+    totalEvaluatedWeight > 0
+      ? Math.round(
+          evaluatedComponents.reduce((sum, c) => sum + c.score * c.weight, 0) / totalEvaluatedWeight
+        )
+      : 0;
 
   // Health Gate Rules
   if (rowCount === 0) {
@@ -109,7 +122,7 @@ export function calculateDataTrustScore(dataset: DatasetState): DataTrustScore {
     warnings.push(`High duplicate key rate detected (${dupIds} duplicate identifiers).`);
   }
   if (pii.length > 0) {
-    warnings.push(`${pii.length} potential PII attribute(s) flagged for enterprise masking.`);
+    warnings.push(`${pii.length} potential PII attribute(s) flagged for review before sharing.`);
   }
   if (anomalyCount > 0) {
     warnings.push(`${anomalyCount} statistical outliers detected exceeding 3.0 standard deviations.`);
@@ -135,48 +148,61 @@ export function calculateDataTrustScore(dataset: DatasetState): DataTrustScore {
         weight: 20,
         details: `${(100 - overallNullPct).toFixed(1)}% populated attributes across ${colCount} columns`,
         status: completenessStatus,
+        evaluated: true,
       },
       validity: {
         score: validityScore,
         weight: 20,
         details: `${issues.length} data quality issues evaluated across types and values`,
         status: validityStatus,
+        evaluated: true,
       },
       consistency: {
         score: consistencyScore,
         weight: 10,
         details: 'Whitespace and casing uniformity tested across text dimensions',
         status: consistencyStatus,
+        evaluated: true,
       },
       uniqueness: {
         score: uniquenessScore,
         weight: 15,
         details: `${dupRows} duplicate rows, ${dupIds} key collisions identified`,
         status: uniquenessStatus,
+        evaluated: true,
       },
       referentialIntegrity: {
         score: integrityScore,
         weight: 15,
-        details: `${contracts.length} data contract assertions and foreign key cardinalities verified`,
+        details: hasContracts
+          ? `${contracts.filter((c) => c.status === 'PASSED').length}/${contracts.length} configured data contracts passed`
+          : 'Not evaluated: no data contracts have been configured for this dataset.',
         status: integrityStatus,
+        evaluated: hasContracts,
       },
       freshness: {
         score: freshnessScore,
         weight: 5,
-        details: 'Verified in-memory canonical working state',
+        details: 'Not evaluated: uploaded file has no live ingestion SLA or connector schedule.',
         status: freshnessStatus,
+        evaluated: false,
       },
       schemaStability: {
         score: stabilityScore,
         weight: 5,
-        details: `${primaryKeys.length > 0 ? 'Primary surrogate key confirmed' : 'Inferred candidate key assigned'}`,
+        details:
+          primaryKeys.length > 0
+            ? `Not evaluated: ${primaryKeys.length} candidate key(s) detected, but no prior baseline snapshot has been compared yet.`
+            : 'Not evaluated: no prior historical baseline snapshot has been compared yet.',
         status: stabilityStatus,
+        evaluated: false,
       },
       anomalyRate: {
         score: anomalyScore,
         weight: 10,
         details: `${anomalyCount} outliers isolated (${anomalyRatePct.toFixed(2)}% of dataset)`,
         status: anomalyStatus,
+        evaluated: true,
       },
     },
     blockingReasons,

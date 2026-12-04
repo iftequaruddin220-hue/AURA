@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import 'dotenv/config';
@@ -5,12 +6,23 @@ import { healthRouter } from './server/routes/healthRoutes.ts';
 import { aiRouter } from './server/routes/aiRoutes.ts';
 import { workspaceRouter } from './server/routes/workspaceRoutes.ts';
 
+function resolveRequestId(rawHeader: string | string[] | undefined): string {
+  const candidate = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  if (candidate && /^[a-zA-Z0-9_-]{8,64}$/.test(candidate.trim())) {
+    return candidate.trim();
+  }
+  return `req-${crypto.randomBytes(8).toString('hex')}`;
+}
+
 export function createApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
   app.use((req, res, next) => {
+    const requestId = resolveRequestId(req.headers['x-request-id']);
+    res.locals.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
@@ -28,10 +40,14 @@ export function createApp(): express.Express {
   app.use('/api/v1', workspaceRouter);
 
   app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API route not found.' });
+    res.status(404).json({
+      error: 'API route not found.',
+      requestId: res.locals.requestId,
+    });
   });
 
-  app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  app.use((error: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const requestId = typeof res.locals.requestId === 'string' ? res.locals.requestId : 'unknown';
     const status = error?.type === 'entity.too.large' ? 413 : error?.type === 'entity.parse.failed' ? 400 : 500;
     const message =
       status === 413
@@ -40,9 +56,19 @@ export function createApp(): express.Express {
           ? 'Request body contains invalid JSON.'
           : 'Unexpected server error.';
     if (status === 500) {
-      console.error('AURA server error:', error instanceof Error ? error.message : 'Unknown error');
+      // Structured safe log: never log request bodies, headers, tokens, or secrets.
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'unhandled_server_error',
+          requestId,
+          method: req.method,
+          path: req.path,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        })
+      );
     }
-    res.status(status).json({ error: message });
+    res.status(status).json({ error: message, requestId });
   });
 
   return app;

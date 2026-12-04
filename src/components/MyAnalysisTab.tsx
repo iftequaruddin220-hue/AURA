@@ -45,33 +45,40 @@ export const MyAnalysisTab: React.FC<MyAnalysisTabProps> = ({
   return (
     <div className="space-y-6 pb-12">
       {/* Top Banner */}
-      <div className="bg-white border border-[#e2e1de] p-6 sm:p-8">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-[#e2e1de]">
+      <div className="bg-white border border-[#E4E7EC] rounded-xl p-6 shadow-xs">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-[#E4E7EC]">
           <div>
-            <div className="meta text-[#248a3d] mb-1 font-bold">[ Personal Analytical Workspace ]</div>
-            <h2 className="font-serif-cormorant text-3xl sm:text-4xl font-normal text-[#1a1a1a] tracking-tight">
-              My Analysis &amp; Saved Insights
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 text-xs font-medium text-[#92400E] mb-2">
+              Saved on this device (browser-local)
+            </div>
+            <h2 className="text-xl font-bold text-[#111827] tracking-tight">
+              Saved Views &amp; Bookmarked Insights
             </h2>
-            <p className="text-xs text-[#1a1a1a]/60 mt-1 max-w-2xl font-mono-space">
-              Curated bookmarked insights, favorite metrics, pinned What-If scenarios, and historical questions saved across your active workspace.
+            <p className="text-xs text-[#667085] mt-1 max-w-2xl">
+              Pinned insights, metrics, and What-If scenarios stored locally in this browser. Bookmarks are device-local and do not sync across team members.
             </p>
           </div>
 
           <div className="flex items-center space-x-2">
-            <span className="tag border-[#248a3d] text-[#248a3d] bg-[#248a3d]/10">
-              {bookmarks.length} Pinned Assets
+            <span className="inline-flex items-center rounded-md border border-[#E4E7EC] bg-[#F9FAFB] px-2.5 py-1 text-xs font-medium text-[#344054] aura-tabular">
+              {bookmarks.length} Local Bookmark{bookmarks.length === 1 ? '' : 's'}
             </span>
           </div>
         </div>
 
         {/* Filter and Search Bar */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mt-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mt-5">
           <div className="flex flex-wrap gap-1.5">
             {['ALL', 'INSIGHT', 'METRIC', 'SCENARIO', 'FORECAST'].map((t) => (
               <button
                 key={t}
+                type="button"
                 onClick={() => setFilterType(t)}
-                className={filterType === t ? 'btn-black !py-1 text-xs' : 'btn-outline !py-1 text-xs'}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                  filterType === t
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'bg-white text-[#344054] border-[#E4E7EC] hover:bg-[#F9FAFB]'
+                }`}
               >
                 {t}
               </button>
@@ -79,13 +86,13 @@ export const MyAnalysisTab: React.FC<MyAnalysisTabProps> = ({
           </div>
 
           <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-[#1a1a1a]/40" />
+            <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-[#667085]" />
             <input
               type="text"
-              placeholder="Search saved analysis..."
+              placeholder="Search local bookmarks..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="pl-8 pr-3 py-1.5 bg-white border border-[#1a1a1a] text-xs font-mono-space w-64"
+              className="pl-8 pr-3 py-1.5 bg-white border border-[#E4E7EC] rounded-lg text-xs text-[#111827] w-64"
             />
           </div>
         </div>

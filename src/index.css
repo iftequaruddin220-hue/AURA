@@ -1,1 +1,57 @@
 @import "tailwindcss";
+
+:root {
+  --aura-canvas: #F5F7FB;
+  --aura-surface: #FFFFFF;
+  --aura-surface-subtle: #F9FAFB;
+  --aura-text: #111827;
+  --aura-muted: #667085;
+  --aura-border: #E4E7EC;
+  --aura-primary: #2563EB;
+  --aura-primary-hover: #1D4ED8;
+  --aura-teal: #14B8A6;
+  --aura-sidebar: #101828;
+  --aura-sidebar-hover: #1D2939;
+  --aura-sidebar-border: #1F2937;
+  --aura-warning: #D97706;
+  --aura-danger: #DC2626;
+  --aura-success: #059669;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--aura-canvas);
+    color: var(--aura-text);
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--aura-primary);
+    outline-offset: 2px;
+  }
+}
+
+.aura-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

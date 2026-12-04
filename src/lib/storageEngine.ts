@@ -8,13 +8,89 @@ import { deleteJson, getJson, postJson } from './apiClient';
  * - Signed-out / browser-local mode: IndexedDB (with small localStorage fallback) is the sole store.
  *   No background unauthenticated network sync or silent recovery occurs.
  * - Authenticated workspace mode: PostgreSQL via verified `/api/v1/datasets` endpoints is the
- *   authoritative store, using explicit acknowledged requests with Firebase Bearer tokens.
+ *   authoritative store, using explicit acknowledged requests with Firebase Bearer tokens,
+ *   exact UTF-8 byte chunking, SHA-256 integrity hashes, and staged upload finalization.
  */
 
 const DB_NAME = 'aura_enterprise_bi_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'app_state';
 let databasePromise: Promise<IDBDatabase | null> | null = null;
+const utf8Encoder = new TextEncoder();
+
+export function measureUtf8Bytes(input: string): number {
+  return utf8Encoder.encode(input).byteLength;
+}
+
+export async function computeSha256Hex(input: string): Promise<string> {
+  const bytes = utf8Encoder.encode(input);
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Fallback for older environments without SubtleCrypto
+  let hash = 2166136261;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(64, '0');
+}
+
+/**
+ * Splits rows into chunks strictly bounded by exact serialized UTF-8 byte size
+ * and maximum rows per chunk, preventing oversized JSON requests even on wide rows.
+ */
+export function chunkRowsByUtf8Bytes<T>(
+  rows: T[],
+  maxBytes = 450_000,
+  maxRowsPerChunk = 2_000
+): Array<{ rows: T[]; serialized: string; byteSize: number }> {
+  if (!rows.length) return [];
+
+  const chunks: Array<{ rows: T[]; serialized: string; byteSize: number }> = [];
+  let currentRows: T[] = [];
+  let currentParts: string[] = [];
+  let currentBytes = 2; // '[' + ']'
+
+  for (const row of rows) {
+    const rowJson = JSON.stringify(row);
+    const rowBytes = measureUtf8Bytes(rowJson);
+    const commaBytes = currentParts.length > 0 ? 1 : 0;
+
+    if (
+      currentRows.length > 0 &&
+      (currentBytes + commaBytes + rowBytes > maxBytes || currentRows.length >= maxRowsPerChunk)
+    ) {
+      const serialized = `[${currentParts.join(',')}]`;
+      chunks.push({
+        rows: currentRows,
+        serialized,
+        byteSize: measureUtf8Bytes(serialized),
+      });
+      currentRows = [];
+      currentParts = [];
+      currentBytes = 2;
+    }
+
+    currentRows.push(row);
+    currentParts.push(rowJson);
+    currentBytes += (currentParts.length > 1 ? 1 : 0) + rowBytes;
+  }
+
+  if (currentRows.length > 0) {
+    const serialized = `[${currentParts.join(',')}]`;
+    chunks.push({
+      rows: currentRows,
+      serialized,
+      byteSize: measureUtf8Bytes(serialized),
+    });
+  }
+
+  return chunks;
+}
 
 function openDatabase(): Promise<IDBDatabase | null> {
   if (databasePromise) return databasePromise;
@@ -80,7 +156,7 @@ export async function persistItem<T>(key: string, value: T): Promise<boolean> {
 
   try {
     const serialized = JSON.stringify(value);
-    if (serialized.length < 4 * 1024 * 1024) {
+    if (measureUtf8Bytes(serialized) < 4 * 1024 * 1024) {
       localStorage.setItem(`aura_${key}`, serialized);
       return true;
     }
@@ -175,7 +251,9 @@ export async function saveDatasetToServer(
 ): Promise<ServerSaveResult> {
   try {
     const serialized = JSON.stringify(dataset);
-    if (serialized.length <= MAX_INLINE_DATASET_BYTES) {
+    const totalInlineBytes = measureUtf8Bytes(serialized);
+
+    if (totalInlineBytes <= MAX_INLINE_DATASET_BYTES) {
       const response = await postJson<{ id: string; workspaceId: string; status: string }>(
         '/api/v1/datasets',
         { ...dataset, workspaceId: workspaceId || undefined, storageMode: 'INLINE_JSON' },
@@ -184,25 +262,22 @@ export async function saveDatasetToServer(
       return { ok: true, id: response.id, workspaceId: response.workspaceId };
     }
 
-    // Chunked persistence path for large datasets (up to 50 MB) without inflating global JSON body limit
+    // Staged chunked upload with exact UTF-8 byte sizing and per-chunk + manifest SHA-256 verification.
     const rows = Array.isArray(dataset.cleanedRows) ? dataset.cleanedRows : [];
-    const avgRowBytes = Math.max(
-      128,
-      Math.ceil(JSON.stringify(rows.slice(0, Math.min(25, rows.length))).length / Math.max(1, Math.min(25, rows.length)))
-    );
-    const rowsPerChunk = Math.max(50, Math.min(2000, Math.floor(CHUNK_TARGET_BYTES / avgRowBytes)));
-    const chunks: typeof rows[] = [];
-    for (let i = 0; i < rows.length; i += rowsPerChunk) {
-      chunks.push(rows.slice(i, i + rowsPerChunk));
-    }
+    const chunks = chunkRowsByUtf8Bytes(rows, CHUNK_TARGET_BYTES, 2000);
+    const chunkHashes = await Promise.all(chunks.map((c) => computeSha256Hex(c.serialized)));
+    const manifestChecksum = await computeSha256Hex(chunkHashes.join('\n'));
+    const totalChunkBytes = chunks.reduce((sum, c) => sum + c.byteSize, 0);
 
     const metadataOnly = {
       ...dataset,
       cleanedRows: [],
       rawRows: [],
       totalRowCount: rows.length,
-      storageMode: 'CHUNKED_DB',
+      storageMode: 'CHUNKED_DB' as const,
       chunkCount: chunks.length,
+      expectedByteSize: totalChunkBytes,
+      checksum: manifestChecksum,
       workspaceId: workspaceId || undefined,
     };
 
@@ -218,11 +293,18 @@ export async function saveDatasetToServer(
         {
           workspaceId: headerRes.workspaceId,
           chunkIndex: idx,
-          rows: chunks[idx],
+          rows: chunks[idx].rows,
+          chunkHash: chunkHashes[idx],
         },
         { token }
       );
     }
+
+    await postJson(
+      `/api/v1/datasets/${encodeURIComponent(headerRes.id)}/finalize`,
+      { checksum: manifestChecksum },
+      { token }
+    );
 
     return { ok: true, id: headerRes.id, workspaceId: headerRes.workspaceId };
   } catch (error) {

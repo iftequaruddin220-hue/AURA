@@ -51,14 +51,26 @@ export async function requireAuth(
   }
 
   if (!adminAuth) {
-    res.status(401).json({
+    res.status(503).json({
+      code: 'AUTH_UNCONFIGURED',
       error: 'Authentication verification is not configured on this server. Set FIREBASE_PROJECT_ID.',
     });
     return;
   }
 
+  let decoded: { uid: string; email?: string; name?: unknown; email_verified?: boolean };
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    decoded = await adminAuth.verifyIdToken(token);
+  } catch (error) {
+    console.error('Token verification failed:', error instanceof Error ? error.message : 'Invalid token');
+    res.status(401).json({
+      code: 'INVALID_TOKEN',
+      error: 'Invalid or expired authentication token.',
+    });
+    return;
+  }
+
+  try {
     const email = decoded.email || `${decoded.uid}@authenticated.local`;
     const displayName = typeof decoded.name === 'string' ? decoded.name : '';
     const emailVerified = decoded.email_verified === true;
@@ -66,8 +78,14 @@ export async function requireAuth(
     req.authUser = userRecord;
     next();
   } catch (error) {
-    console.error('Token verification failed:', error instanceof Error ? error.message : 'Invalid token');
-    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    console.error(
+      'Authenticated user provisioning failed:',
+      error instanceof Error ? error.message : 'Database error'
+    );
+    res.status(503).json({
+      code: 'AUTH_STORAGE_UNAVAILABLE',
+      error: 'Account provisioning is temporarily unavailable. Please retry shortly.',
+    });
   }
 }
 

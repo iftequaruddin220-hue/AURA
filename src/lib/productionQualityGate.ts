@@ -5,14 +5,24 @@ import {
   QualityGateDomainResult,
   QualityGateVerdict,
 } from '../types';
-import { calculateDataTrustScore } from './autonomousOrchestrator';
 import { runRootCauseAnalysis } from './rootCauseEngine';
 
+export interface PlatformReadinessContext {
+  isAuthenticated?: boolean;
+  coreReady?: boolean;
+  aiCapability?: 'AVAILABLE' | 'NOT_CONFIGURED';
+}
+
 /**
- * AURA Production Quality Gate
- * Evaluates all 16 enterprise pillars before certifying analytical trust.
+ * AURA Quality & Validation Gate
+ * Separates measured Dataset Quality, Analytical Validation, and Platform Readiness.
+ * Unverified runtime checks are marked NOT_EVALUATED (never falsely scored as PASS
+ * and never hardcoded with stale architectural claims).
  */
-export function evaluateProductionQualityGate(dataset: DatasetState): ProductionQualityGateEvaluation {
+export function evaluateProductionQualityGate(
+  dataset: DatasetState,
+  platformContext?: PlatformReadinessContext
+): ProductionQualityGateEvaluation {
   const domains: QualityGateDomainResult[] = [];
   const blockers: string[] = [];
   const warnings: string[] = [];
@@ -22,7 +32,10 @@ export function evaluateProductionQualityGate(dataset: DatasetState): Production
   const numCols = cols.filter((c) => c.inferredType === 'number');
   const catCols = cols.filter((c) => c.inferredType === 'string');
   const dateCol = cols.find((c) => c.inferredType === 'date');
-  const trust = calculateDataTrustScore(dataset);
+
+  // =========================================================================
+  // A. DATASET QUALITY (Directly measured on loaded dataset)
+  // =========================================================================
 
   // 1. Data Pillar
   const dataIssues: string[] = [];
@@ -30,18 +43,23 @@ export function evaluateProductionQualityGate(dataset: DatasetState): Production
     dataIssues.push('Critical: Cleaned dataset contains 0 usable records.');
   }
   if (dataset.qualityReport?.duplicateRowCount > 0) {
-    dataIssues.push(`Notice: ${dataset.qualityReport.duplicateRowCount} duplicate rows were detected; rows are retained unless explicitly removed.`);
+    dataIssues.push(
+      `Notice: ${dataset.qualityReport.duplicateRowCount} duplicate rows were detected and retained unless explicitly removed.`
+    );
   }
   const highNullCols = cols.filter((c) => c.nullPercentage > 40);
   if (highNullCols.length > 0) {
-    dataIssues.push(`Warning: ${highNullCols.length} columns exceed 40% null rate (${highNullCols.map(c => c.name).join(', ')}).`);
+    dataIssues.push(
+      `Warning: ${highNullCols.length} column(s) exceed 40% null rate (${highNullCols.map((c) => c.name).join(', ')}).`
+    );
   }
   const dataScore = Math.max(0, 100 - (rows.length === 0 ? 100 : 0) - highNullCols.length * 10);
   domains.push({
     domain: 'Data',
+    category: 'DATASET_QUALITY',
     status: rows.length === 0 ? 'BLOCKED' : highNullCols.length > 2 ? 'WARNING' : 'PASS',
     score: dataScore,
-    summary: `${rows.length.toLocaleString()} rows, ${cols.length} columns; ${dataset.qualityReport?.duplicateRowCount || 0} duplicate rows detected and retained.`,
+    summary: `${rows.length.toLocaleString()} rows, ${cols.length} columns; ${dataset.qualityReport?.duplicateRowCount || 0} duplicate rows detected.`,
     issues: dataIssues,
   });
 
@@ -56,9 +74,10 @@ export function evaluateProductionQualityGate(dataset: DatasetState): Production
   }
   domains.push({
     domain: 'Schema',
+    category: 'DATASET_QUALITY',
     status: cols.length < 2 ? 'BLOCKED' : unclassifiedCols.length > 0 ? 'WARNING' : 'PASS',
     score: cols.length < 2 ? 20 : unclassifiedCols.length > 0 ? 80 : 100,
-    summary: `Column headers and heuristic type profiles are available for review.`,
+    summary: `${cols.length} column profiles inferred deterministically from loaded values.`,
     issues: schemaIssues,
   });
 
@@ -66,34 +85,38 @@ export function evaluateProductionQualityGate(dataset: DatasetState): Production
   const semanticIssues: string[] = [];
   const hasModel = Boolean(dataset.model?.factTable);
   if (!hasModel) {
-    semanticIssues.push('Star schema fact table definition is not established.');
+    semanticIssues.push('Star schema fact table definition has not been established.');
   }
   domains.push({
     domain: 'Semantic Model',
+    category: 'DATASET_QUALITY',
     status: hasModel ? 'PASS' : 'WARNING',
     score: hasModel ? 100 : 70,
-    summary: hasModel ? `Draft grain: ${dataset.model?.factTable?.grain || 'Row level'}, suggested dimensions: ${dataset.model?.dimensionTables?.length || 0}` : 'Unmodeled flat tabular structure',
+    summary: hasModel
+      ? `Draft grain: ${dataset.model?.factTable?.grain || 'Row level'}, ${dataset.model?.dimensionTables?.length || 0} dimension table(s).`
+      : 'Unmodeled flat tabular structure.',
     issues: semanticIssues,
   });
 
   // 4. Relationships Pillar
   const relIssues: string[] = [];
   const relationshipChecksAvailable = Array.isArray(dataset.modelValidationIssues);
-  const brokenRels = dataset.modelValidationIssues?.filter((i: ModelValidationIssue) => i.severity === 'CRITICAL') || [];
+  const brokenRels =
+    dataset.modelValidationIssues?.filter((i: ModelValidationIssue) => i.severity === 'CRITICAL') || [];
   if (brokenRels.length > 0) {
     brokenRels.forEach((br: ModelValidationIssue) => relIssues.push(`Critical relationship defect: ${br.title}`));
-  } else if (!relationshipChecksAvailable) {
-    relIssues.push('Relationship integrity has not been validated by a connected check.');
   }
   domains.push({
     domain: 'Relationships',
-    status: brokenRels.length > 0 ? 'BLOCKED' : relationshipChecksAvailable ? 'PASS' : 'WARNING',
-    score: brokenRels.length > 0 ? 40 : relationshipChecksAvailable ? 100 : 50,
-    summary: brokenRels.length > 0
-      ? `${brokenRels.length} broken relationship(s) detected.`
-      : relationshipChecksAvailable
-      ? 'The configured relationship check found no critical defects.'
-      : 'The inferred model is a draft; referential integrity is not checked.',
+    category: 'DATASET_QUALITY',
+    status: brokenRels.length > 0 ? 'BLOCKED' : relationshipChecksAvailable ? 'PASS' : 'NOT_EVALUATED',
+    score: brokenRels.length > 0 ? 40 : relationshipChecksAvailable ? 100 : 0,
+    summary:
+      brokenRels.length > 0
+        ? `${brokenRels.length} broken relationship(s) detected.`
+        : relationshipChecksAvailable
+          ? 'Relationship validation found no critical defects.'
+          : 'Not evaluated: run semantic model validation to verify referential keys.',
     issues: relIssues,
   });
 
@@ -105,34 +128,14 @@ export function evaluateProductionQualityGate(dataset: DatasetState): Production
   }
   domains.push({
     domain: 'Metrics',
+    category: 'DATASET_QUALITY',
     status: metrics.length === 0 && numCols.length === 0 ? 'BLOCKED' : 'PASS',
     score: metrics.length > 0 ? 100 : numCols.length > 0 ? 85 : 0,
-    summary: `${metrics.length} governed semantic metrics, ${numCols.length} raw numeric measures.`,
+    summary: `${metrics.length} semantic metric(s), ${numCols.length} numeric measure column(s).`,
     issues: metricIssues,
   });
 
-  // 6. Calculations Pillar (Ratio Non-Additivity & Zero-Div Protection)
-  const calcIssues: string[] = ['This gate does not execute independent zero-denominator or ratio aggregation tests.'];
-  // Report an obvious data condition without claiming formula verification.
-  const revCol = cols.find((c) => c.name.toLowerCase().includes('rev') || c.name.toLowerCase().includes('sales'));
-  const profCol = cols.find((c) => c.name.toLowerCase().includes('prof'));
-  let calcScore = 100;
-  if (revCol && profCol) {
-    const revSum = rows.reduce((s, r) => s + (Number(r[revCol.name]) || 0), 0);
-    if (revSum === 0) {
-      calcIssues.push('Denominator sum for primary financial ratio evaluates to zero.');
-      calcScore = 60;
-    }
-  }
-  domains.push({
-    domain: 'Calculations',
-    status: 'WARNING',
-    score: Math.min(calcScore, 60),
-    summary: 'Some local calculation safeguards exist; this release gate does not verify them against independent runtime cases.',
-    issues: calcIssues,
-  });
-
-  // 7. Statistics Pillar
+  // 6. Statistics Pillar
   const statIssues: string[] = [];
   const zeroVarCols = numCols.filter((c) => {
     if (rows.length < 2) return false;
@@ -149,32 +152,34 @@ export function evaluateProductionQualityGate(dataset: DatasetState): Production
     return validCount > 1 && min === max;
   });
   if (zeroVarCols.length > 0) {
-    statIssues.push(`Zero statistical variance detected in: ${zeroVarCols.map(c => c.name).join(', ')}`);
+    statIssues.push(`Zero statistical variance detected in: ${zeroVarCols.map((c) => c.name).join(', ')}`);
   }
   domains.push({
     domain: 'Statistics',
+    category: 'DATASET_QUALITY',
     status: zeroVarCols.length > 0 ? 'WARNING' : 'PASS',
     score: zeroVarCols.length > 0 ? 80 : 100,
-    summary: 'Profile statistics and variance checks are computed for the loaded rows.',
+    summary: `Numeric distribution and variance checks computed across ${numCols.length} measure(s).`,
     issues: statIssues,
   });
 
-  // 8. RCA Pillar (Reconciliation check: Total variance = Sum of segment variances)
-  const rcaIssues: string[] = [];
-  let rcaStatus: 'PASS' | 'WARNING' | 'BLOCKED' = 'PASS';
-  let rcaScore = 100;
-  let rcaSummary = 'Deterministic root-cause decomposition verified with complete segment reconciliation.';
+  // =========================================================================
+  // B. ANALYTICAL VALIDATION
+  // =========================================================================
 
-  if (catCols.length === 0) {
-    rcaIssues.push('Dimensional variance decomposition requires at least one categorical attribute.');
-    rcaStatus = 'WARNING';
-    rcaScore = 50;
-    rcaSummary = 'No categorical dimension available for segment decomposition.';
-  } else if (!dateCol) {
-    rcaIssues.push('Calendar comparison requires a valid date column.');
-    rcaStatus = 'WARNING';
-    rcaScore = 60;
-    rcaSummary = 'Categorical dimensions present; date column required for period-over-period comparison.';
+  // 7. RCA Reconciliation Pillar
+  const rcaIssues: string[] = [];
+  let rcaStatus: QualityGateDomainResult['status'] = 'PASS';
+  let rcaScore = 100;
+  let rcaSummary = 'Deterministic root-cause decomposition verified with segment reconciliation.';
+
+  if (catCols.length === 0 || !dateCol) {
+    rcaStatus = 'NOT_EVALUATED';
+    rcaScore = 0;
+    rcaSummary =
+      catCols.length === 0
+        ? 'Not evaluated: requires at least one categorical dimension for segment decomposition.'
+        : 'Not evaluated: requires a valid date column for period-over-period decomposition.';
   } else {
     const targetMetric = dataset.semanticMetrics?.[0];
     const rca = runRootCauseAnalysis(rows, targetMetric, catCols[0].name, dateCol.name);
@@ -182,142 +187,213 @@ export function evaluateProductionQualityGate(dataset: DatasetState): Production
       const driverSum = rca.drivers.reduce((s, d) => s + d.varianceSubValue, 0);
       const diff = Math.abs(driverSum - rca.varianceValue);
       if (diff > 0.1) {
-        rcaIssues.push(`Driver sum variance (${driverSum.toFixed(2)}) deviates from net variance (${rca.varianceValue.toFixed(2)}).`);
+        rcaIssues.push(
+          `Driver sum variance (${driverSum.toFixed(2)}) deviates from net variance (${rca.varianceValue.toFixed(2)}).`
+        );
         rcaStatus = 'WARNING';
         rcaScore = 75;
       } else {
-        rcaSummary = `Certified reconciliation: Net delta (${rca.varianceValue.toFixed(2)}) completely explained across ${rca.drivers.length} segment(s) between ${rca.baselinePeriod} and ${rca.comparisonPeriod}.`;
+        rcaSummary = `Reconciled net delta (${rca.varianceValue.toFixed(2)}) across ${rca.drivers.length} segment(s) (${rca.baselinePeriod} vs ${rca.comparisonPeriod}).`;
       }
     } else {
-      rcaIssues.push(`RCA Status: ${rca.status} - ${rca.reason}`);
-      rcaStatus = 'WARNING';
-      rcaScore = 70;
-      rcaSummary = `Calendar period evaluation note: ${rca.reason}`;
+      rcaStatus = 'NOT_EVALUATED';
+      rcaScore = 0;
+      rcaSummary = `Not evaluated: ${rca.reason}`;
     }
   }
-
   domains.push({
-    domain: 'RCA',
+    domain: 'RCA Reconciliation',
+    category: 'ANALYTICAL_VALIDATION',
     status: rcaStatus,
     score: rcaScore,
     summary: rcaSummary,
     issues: rcaIssues,
   });
 
-  // 9. Anomalies Pillar
-  const anomalyIssues: string[] = ['Continuous dual-method anomaly validation is not implemented in this release gate.'];
-  domains.push({
-    domain: 'Anomalies',
-    status: 'WARNING',
-    score: 50,
-    summary: `${dataset.anomalies?.length || 0} profile finding(s); no continuous row-level anomaly monitor is connected.`,
-    issues: anomalyIssues,
-  });
-
-  // 10. Forecast Pillar
-  const forecastIssues: string[] = [
-    dateCol
-      ? 'Distinct-period coverage and missing-period continuity are checked only when a forecast is requested.'
-      : 'A date-like column is required before forecasting can be evaluated.',
-  ];
-  domains.push({
-    domain: 'Forecast',
-    status: 'WARNING',
-    score: 50,
-    summary: dateCol
-      ? 'Date-like data exists; forecast suitability has not been evaluated for the requested granularity.'
-      : 'Forecasting is unavailable without a date-like column.',
-    issues: forecastIssues,
-  });
-
-  // 11. Scenarios Pillar
-  const scenarioIssues = ['Scenario results are previews; no isolation or reconciliation test is connected to the release gate.'];
-  domains.push({
-    domain: 'Scenarios',
-    status: 'WARNING',
-    score: 50,
-    summary: 'What-if calculations are available locally; source immutability has not been independently verified.',
-    issues: scenarioIssues,
-  });
-
-  // 12. AI Grounding Pillar (Anti-Hallucination & Numerical claim ledger)
-  const aiIssues: string[] = [];
-  domains.push({
-    domain: 'AI Grounding',
-    status: 'WARNING',
-    score: 50,
-    summary: 'Deterministic calculations are separate from AI text; generated explanations are not guaranteed to be factually correct.',
-    issues: ['Review AI narratives against the cited calculations and source data.'],
-  });
-
-  // 13. Security Pillar. Local UI role previews are not server-side authorization.
-  const secIssues: string[] = [
-    'Server-side authentication, role enforcement, and tenant isolation are not configured.',
-    'PII findings are reported but are not automatically masked from all browser state or exports.',
-  ];
-  const piiCount = dataset.piiFindings?.length || 0;
-  if (piiCount > 0) {
-    secIssues.push(`${piiCount} possible PII field(s) detected; review before exporting or sharing.`);
+  // 8. Calculations (Zero-Denominator Guard Check)
+  const calcIssues: string[] = [];
+  const revCol = cols.find((c) => c.name.toLowerCase().includes('rev') || c.name.toLowerCase().includes('sales'));
+  const profCol = cols.find((c) => c.name.toLowerCase().includes('prof'));
+  let calcStatus: QualityGateDomainResult['status'] = 'NOT_EVALUATED';
+  let calcScore = 0;
+  let calcSummary = 'Not evaluated: no revenue/profit ratio pair detected in schema.';
+  if (revCol && profCol) {
+    const revSum = rows.reduce((s, r) => s + (Number(r[revCol.name]) || 0), 0);
+    if (revSum === 0) {
+      calcIssues.push(`Denominator sum (${revCol.name}) evaluates to zero; ratio metrics require zero-division guards.`);
+      calcStatus = 'WARNING';
+      calcScore = 60;
+      calcSummary = `Zero-sum denominator detected in "${revCol.name}".`;
+    } else {
+      calcStatus = 'PASS';
+      calcScore = 100;
+      calcSummary = `Verified non-zero denominator (${revCol.name}) for aggregate ratio calculations.`;
+    }
   }
   domains.push({
-    domain: 'Security',
-    status: 'BLOCKED',
+    domain: 'Calculations',
+    category: 'ANALYTICAL_VALIDATION',
+    status: calcStatus,
+    score: calcScore,
+    summary: calcSummary,
+    issues: calcIssues,
+  });
+
+  // 9. Anomalies
+  domains.push({
+    domain: 'Anomalies',
+    category: 'ANALYTICAL_VALIDATION',
+    status: 'NOT_EVALUATED',
     score: 0,
-    summary: 'This build has no server-side identity, authorization, or tenant isolation.',
+    summary: `${dataset.anomalies?.length || 0} profile outlier(s) surfaced; continuous anomaly monitoring is not evaluated inside this gate.`,
+    issues: [],
+  });
+
+  // 10. Forecast
+  domains.push({
+    domain: 'Forecast',
+    category: 'ANALYTICAL_VALIDATION',
+    status: 'NOT_EVALUATED',
+    score: 0,
+    summary: dateCol
+      ? 'Not evaluated: run Forecasting Studio to assess period continuity and holdout error.'
+      : 'Not evaluated: no date column present for time-series forecasting.',
+    issues: [],
+  });
+
+  // 11. Scenarios
+  domains.push({
+    domain: 'Scenarios',
+    category: 'ANALYTICAL_VALIDATION',
+    status: 'NOT_EVALUATED',
+    score: 0,
+    summary: 'Not evaluated: what-if elasticity runs on demand in Scenario Simulator without mutating source rows.',
+    issues: [],
+  });
+
+  // 12. AI Grounding
+  const aiStatus: QualityGateDomainResult['status'] =
+    platformContext?.aiCapability === 'NOT_CONFIGURED' ? 'NOT_IMPLEMENTED' : 'NOT_EVALUATED';
+  domains.push({
+    domain: 'AI Grounding',
+    category: 'ANALYTICAL_VALIDATION',
+    status: aiStatus,
+    score: 0,
+    summary:
+      platformContext?.aiCapability === 'NOT_CONFIGURED'
+        ? 'AI narrative synthesis is not configured on this server; deterministic analytics operate independently.'
+        : 'Not evaluated: AI narratives are redacted via server DLP and grounded in deterministic summaries, but must be reviewed by an analyst.',
+    issues: [],
+  });
+
+  // =========================================================================
+  // C. PLATFORM READINESS (Honest reflection of live server architecture)
+  // =========================================================================
+
+  // 13. Security & Privacy
+  const piiCount = dataset.piiFindings?.length || 0;
+  const secIssues: string[] = [];
+  if (piiCount > 0) {
+    secIssues.push(`${piiCount} potential PII column(s) detected; review before exporting or sharing outside your workspace.`);
+  }
+  let secStatus: QualityGateDomainResult['status'] = 'NOT_EVALUATED';
+  let secScore = 0;
+  let secSummary =
+    'Not evaluated locally: Firebase Auth, per-workspace RBAC, and server DLP redaction are verified on the backend (/api/ready).';
+  if (platformContext?.coreReady) {
+    secStatus = piiCount > 0 ? 'WARNING' : 'PASS';
+    secScore = piiCount > 0 ? 80 : 100;
+    secSummary =
+      piiCount > 0
+        ? `Server Firebase Auth & tenant RBAC active; ${piiCount} potential PII field(s) flagged in this dataset.`
+        : 'Server Firebase Auth, per-workspace RBAC, and AI DLP redaction are active.';
+  } else if (piiCount > 0) {
+    secStatus = 'WARNING';
+    secScore = 70;
+    secSummary = `${piiCount} potential PII field(s) detected; verify backend /api/ready status for server auth.`;
+  }
+  domains.push({
+    domain: 'Security & Privacy',
+    category: 'PLATFORM_READINESS',
+    status: secStatus,
+    score: secScore,
+    summary: secSummary,
     issues: secIssues,
   });
 
-  // 14. Performance Pillar
-  const perfIssues: string[] = ['Performance has not been benchmarked under production workloads.'];
-  domains.push({
-    domain: 'Performance',
-    status: 'WARNING',
-    score: 50,
-    summary: 'Analytics run synchronously in the browser; no production latency or concurrency SLO is established.',
-    issues: perfIssues,
-  });
-
-  // 15. Persistence Pillar
-  const persistIssues: string[] = ['Datasets use browser-local storage and are not backed up or shared across users.'];
+  // 14. Persistence
   domains.push({
     domain: 'Persistence',
-    status: 'WARNING',
-    score: 40,
-    summary: 'Browser-local persistence is enabled; server-side snapshots, rollback, and durable refresh are not configured.',
-    issues: persistIssues,
+    category: 'PLATFORM_READINESS',
+    status: platformContext?.coreReady
+      ? platformContext.isAuthenticated
+        ? 'PASS'
+        : 'WARNING'
+      : 'NOT_EVALUATED',
+    score: platformContext?.coreReady ? (platformContext.isAuthenticated ? 100 : 75) : 0,
+    summary: platformContext?.coreReady
+      ? platformContext.isAuthenticated
+        ? 'Authenticated workspace mode: PostgreSQL is the authoritative store for datasets, dashboards, and baselines.'
+        : 'Browser-local session: sign in to persist workspaces and datasets in PostgreSQL.'
+      : 'Not evaluated locally: inspect /api/ready for PostgreSQL readiness.',
+    issues:
+      platformContext?.coreReady && !platformContext.isAuthenticated
+        ? ['Current browser session is signed out and using browser-local storage only.']
+        : [],
   });
 
-  // 16. Audit Pillar
-  const auditIssues: string[] = ['Audit records are local UI state and are not immutable or retained by a server.'];
+  // 15. Audit Logging
   domains.push({
-    domain: 'Audit',
-    status: 'WARNING',
-    score: 30,
-    summary: 'No server-side append-only audit log or actor authentication is configured.',
-    issues: auditIssues,
+    domain: 'Audit Trail',
+    category: 'PLATFORM_READINESS',
+    status: platformContext?.coreReady && platformContext.isAuthenticated ? 'PASS' : 'NOT_EVALUATED',
+    score: platformContext?.coreReady && platformContext.isAuthenticated ? 100 : 0,
+    summary:
+      platformContext?.coreReady && platformContext.isAuthenticated
+        ? 'Server-side PostgreSQL audit_logs table records workspace mutations and access denials.'
+        : 'Not evaluated locally: server audit logs are recorded for authenticated /api/v1/* actions.',
+    issues: [],
   });
 
-  // Aggregate Verdict
+  // 16. Performance Benchmarking
+  domains.push({
+    domain: 'Performance',
+    category: 'PLATFORM_READINESS',
+    status: 'NOT_EVALUATED',
+    score: 0,
+    summary: 'Not evaluated: browser-side analytics performance depends on dataset size and device memory; no load benchmark is connected.',
+    issues: [],
+  });
+
+  // Aggregate Verdict — exclude NOT_EVALUATED & NOT_IMPLEMENTED from numeric average
   domains.forEach((d) => {
     if (d.status === 'BLOCKED') {
       blockers.push(`[${d.domain}] ${d.issues.join('; ')}`);
     } else if (d.status === 'WARNING') {
-      warnings.push(`[${d.domain}] ${d.issues.join('; ')}`);
+      warnings.push(`[${d.domain}] ${d.issues.join('; ') || d.summary}`);
     }
   });
+
+  const evaluatedDomains = domains.filter(
+    (d) => d.status === 'PASS' || d.status === 'WARNING' || d.status === 'BLOCKED'
+  );
+  const unevaluatedCount = domains.length - evaluatedDomains.length;
 
   let verdict: QualityGateVerdict = 'PASS';
   if (blockers.length > 0) {
     verdict = 'BLOCKED';
-  } else if (warnings.length > 0) {
+  } else if (warnings.length > 0 || unevaluatedCount > 0) {
     verdict = 'PASS_WITH_WARNINGS';
   }
 
-  const avgScore = Math.round(domains.reduce((acc, d) => acc + d.score, 0) / domains.length);
+  const avgScore =
+    evaluatedDomains.length > 0
+      ? Math.round(evaluatedDomains.reduce((acc, d) => acc + d.score, 0) / evaluatedDomains.length)
+      : 0;
 
   return {
     status: verdict,
-    releaseReady: verdict === 'PASS',
+    releaseReady: verdict === 'PASS' && unevaluatedCount === 0,
     score: avgScore,
     evaluatedAt: new Date().toISOString(),
     domains,

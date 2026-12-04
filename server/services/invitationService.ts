@@ -66,68 +66,59 @@ export async function redeemWorkspaceInvitation(params: {
   userEmail: string;
 }): Promise<{ workspaceId: string; role: string }> {
   const tokenHash = hashInvitationToken(params.rawToken.trim());
+  const normalizedUserEmail = params.userEmail.trim().toLowerCase();
 
   try {
-    const [inv] = await db
-      .select()
-      .from(invitations)
-      .where(eq(invitations.tokenHash, tokenHash))
-      .limit(1);
+    return await db.transaction(async (tx) => {
+      const [inv] = await tx
+        .select()
+        .from(invitations)
+        .where(eq(invitations.tokenHash, tokenHash))
+        .limit(1);
 
-    if (!inv) {
-      throw new Error('INVITATION_INVALID');
-    }
-    if (inv.status !== 'PENDING' || inv.usedAt) {
-      throw new Error('INVITATION_USED');
-    }
-    if (inv.expiresAt.getTime() < Date.now()) {
-      await db
+      if (!inv) {
+        throw new Error('INVITATION_INVALID');
+      }
+      if (inv.status !== 'PENDING' || inv.usedAt) {
+        throw new Error('INVITATION_USED');
+      }
+      if (inv.expiresAt.getTime() < Date.now()) {
+        await tx
+          .update(invitations)
+          .set({ status: 'EXPIRED' })
+          .where(and(eq(invitations.id, inv.id), eq(invitations.status, 'PENDING')));
+        throw new Error('INVITATION_EXPIRED');
+      }
+      if (inv.email.toLowerCase() !== normalizedUserEmail) {
+        throw new Error('INVITATION_EMAIL_MISMATCH');
+      }
+
+      // Atomic single-use claim: concurrent redemptions collide here and only one receives a row.
+      const updated = await tx
         .update(invitations)
-        .set({ status: 'EXPIRED' })
-        .where(eq(invitations.id, inv.id));
-      throw new Error('INVITATION_EXPIRED');
-    }
-    if (inv.email.toLowerCase() !== params.userEmail.trim().toLowerCase()) {
-      throw new Error('INVITATION_EMAIL_MISMATCH');
-    }
+        .set({ status: 'ACCEPTED', usedAt: new Date() })
+        .where(and(eq(invitations.id, inv.id), eq(invitations.status, 'PENDING')))
+        .returning();
 
-    // Mark single-use invitation as accepted atomically
-    const updated = await db
-      .update(invitations)
-      .set({ status: 'ACCEPTED', usedAt: new Date() })
-      .where(and(eq(invitations.id, inv.id), eq(invitations.status, 'PENDING')))
-      .returning();
+      if (!updated[0]) {
+        throw new Error('INVITATION_USED');
+      }
 
-    if (!updated[0]) {
-      throw new Error('INVITATION_USED');
-    }
+      // Upsert workspace membership atomically within the same transaction.
+      await tx
+        .insert(workspaceMembers)
+        .values({
+          workspaceId: inv.workspaceId,
+          userUid: params.userUid,
+          role: inv.role,
+        })
+        .onConflictDoUpdate({
+          target: [workspaceMembers.workspaceId, workspaceMembers.userUid],
+          set: { role: inv.role },
+        });
 
-    // Add membership
-    const existingMember = await db
-      .select()
-      .from(workspaceMembers)
-      .where(
-        and(
-          eq(workspaceMembers.workspaceId, inv.workspaceId),
-          eq(workspaceMembers.userUid, params.userUid)
-        )
-      )
-      .limit(1);
-
-    if (!existingMember[0]) {
-      await db.insert(workspaceMembers).values({
-        workspaceId: inv.workspaceId,
-        userUid: params.userUid,
-        role: inv.role,
-      });
-    } else {
-      await db
-        .update(workspaceMembers)
-        .set({ role: inv.role })
-        .where(eq(workspaceMembers.id, existingMember[0].id));
-    }
-
-    return { workspaceId: inv.workspaceId, role: inv.role };
+      return { workspaceId: inv.workspaceId, role: inv.role };
+    });
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('INVITATION_')) {
       throw error;

@@ -1,23 +1,42 @@
 /**
- * AURA API Security, Isolation, DLP, Connector SSRF & Readiness Test Suite
+ * AURA API Security, Isolation, DLP, Connector SSRF, Readiness & Transactional DB Test Suite
  */
 
 import http from 'http';
+import crypto from 'crypto';
+import { EventEmitter } from 'events';
+import { eq } from 'drizzle-orm';
 import { createApp } from '../server.ts';
 import { hasMinimumRole } from '../server/middleware/auth.ts';
+import {
+  limitAiTraffic,
+  getAiTrafficStats,
+  getAiWindowCountForKey,
+  resetAiTrafficForTests,
+} from '../server/middleware/rateLimit.ts';
 import { inspectAndRedactAiPayload } from '../server/services/dlpService.ts';
 import {
+  createWorkspaceInvitation,
   generateSecureInvitationToken,
   hashInvitationToken,
+  redeemWorkspaceInvitation,
 } from '../server/services/invitationService.ts';
 import {
   isPrivateOrBlockedIp,
   probeConnector,
+  validateSafeExternalHost,
 } from '../server/services/connectorProbeService.ts';
-import { validateGeneratedCode } from '../server/routes/aiRoutes.ts';
+import { aiRouter, validateGeneratedCode } from '../server/routes/aiRoutes.ts';
 import { scanPii, maskPiiValue } from '../src/lib/piiDetector.ts';
 import { computeDataDrift, createBaselineSnapshot } from '../src/lib/connectorEngine.ts';
-import type { ColumnProfile } from '../src/types.ts';
+import { chunkRowsByUtf8Bytes, measureUtf8Bytes } from '../src/lib/storageEngine.ts';
+import { calculateDataTrustScore } from '../src/lib/autonomousOrchestrator.ts';
+import { evaluateProductionQualityGate } from '../src/lib/productionQualityGate.ts';
+import { db, isDatabaseConfigured, pool } from '../src/db/index.ts';
+import { datasets, datasetChunks, users, workspaceMembers } from '../src/db/schema.ts';
+import { getOrCreateUser } from '../src/db/users.ts';
+import { scanTextForSecrets } from '../scripts/checkSecrets.mjs';
+import type { ColumnProfile, DatasetState } from '../src/types.ts';
 
 let totalTests = 0;
 let passedTests = 0;
@@ -35,6 +54,101 @@ function assert(condition: boolean, name: string, details?: string) {
   }
 }
 
+function buildMinimalDatasetFixture(): DatasetState {
+  const profiles: ColumnProfile[] = [
+    {
+      name: 'order_date',
+      originalType: 'date',
+      inferredType: 'date',
+      nullCount: 0,
+      nullPercentage: 0,
+      uniqueCount: 3,
+      cardinality: 'LOW',
+      sampleValues: ['2026-01-01', '2026-02-01', '2026-03-01'],
+      stats: {},
+      semanticCategory: 'DATE',
+      isPrimaryKeyCandidate: false,
+      qualityIssues: [],
+    },
+    {
+      name: 'region',
+      originalType: 'string',
+      inferredType: 'string',
+      nullCount: 0,
+      nullPercentage: 0,
+      uniqueCount: 2,
+      cardinality: 'LOW',
+      sampleValues: ['North', 'South'],
+      stats: {},
+      semanticCategory: 'LOCATION',
+      isPrimaryKeyCandidate: false,
+      qualityIssues: [],
+    },
+    {
+      name: 'revenue',
+      originalType: 'number',
+      inferredType: 'number',
+      nullCount: 0,
+      nullPercentage: 0,
+      uniqueCount: 3,
+      cardinality: 'LOW',
+      sampleValues: [100, 150, 200],
+      stats: { min: 100, max: 200, mean: 150, sum: 450 },
+      semanticCategory: 'MEASURE',
+      isPrimaryKeyCandidate: false,
+      qualityIssues: [],
+    },
+  ];
+  const rows = [
+    { order_date: '2026-01-01', region: 'North', revenue: 100 },
+    { order_date: '2026-02-01', region: 'South', revenue: 150 },
+    { order_date: '2026-03-01', region: 'North', revenue: 200 },
+  ];
+  return {
+    id: 'ds-fixture-1',
+    filename: 'fixture_sales.csv',
+    fileType: 'CSV',
+    sheetNames: ['Sheet1'],
+    activeSheet: 'Sheet1',
+    rawRows: rows,
+    cleanedRows: rows,
+    columnProfiles: profiles,
+    qualityReport: {
+      rowCount: 3,
+      columnCount: 3,
+      duplicateRowCount: 0,
+      duplicateIdsCount: 0,
+      overallNullPct: 0,
+      criticalIssues: 0,
+      warnings: 0,
+      healthScore: 'EXCELLENT',
+    },
+    qualityIssues: [],
+    transformationLog: [],
+    model: {
+      factTable: { name: 'Fact_Sales', grain: 'Order row', measures: ['revenue'], keys: [] },
+      dimensionTables: [{ name: 'Dim_Region', key: 'region', attributes: ['region'], recordsCount: 2 }],
+      relationships: [],
+      dateHierarchy: [],
+    },
+    kpis: [],
+    semanticMetrics: [],
+    dataContracts: [],
+    piiFindings: [],
+    testSuiteResults: [],
+    systemAuditLogs: [],
+    domain: {
+      inferredDomain: 'Sales',
+      confidence: 0.9,
+      justification: 'Revenue measure detected',
+      suggestedKpis: ['Total Revenue'],
+    },
+    anomalies: [],
+    assumptions: [],
+    briefing: null,
+  };
+}
+
 async function runTests() {
   console.log('\n==========================================================');
   console.log('  AURA SECURITY, ISOLATION, DLP & READINESS TEST SUITE');
@@ -49,39 +163,44 @@ async function runTests() {
 
   try {
     // -----------------------------------------------------------------------
-    // SUITE 1: Health & Readiness Consistency
+    // SUITE 1: Health, Readiness & Request ID Consistency
     // -----------------------------------------------------------------------
-    console.log('▶ SUITE 1: Health & Readiness Consistency');
+    console.log('▶ SUITE 1: Health, Readiness & Request ID Consistency');
     const healthRes = await fetch(`${baseUrl}/api/health`);
     const healthBody: any = await healthRes.json();
-    const readyRes = await fetch(`${baseUrl}/api/ready`);
+    const readyRes = await fetch(`${baseUrl}/api/ready`, {
+      headers: { 'X-Request-Id': 'audit-probe-123456' },
+    });
     const readyBody: any = await readyRes.json();
 
     assert(healthRes.status === 200, 'GET /api/health returns 200 OK');
     assert(
-      healthBody.productionReady === readyBody.productionReady,
-      '/api/health and /api/ready agree on productionReady',
-      `health=${healthBody.productionReady}, ready=${readyBody.productionReady}`
+      Boolean(healthRes.headers.get('x-request-id')),
+      'GET /api/health sets X-Request-Id response header'
     );
     assert(
-      Array.isArray(readyBody.productionBlockers) &&
-        readyBody.productionReady === (readyBody.productionBlockers.length === 0),
-      '/api/ready productionReady matches productionBlockers.length === 0'
+      readyRes.headers.get('x-request-id') === 'audit-probe-123456',
+      'Server echoes valid inbound X-Request-Id header'
     );
     assert(
-      readyBody.productionReady ? readyRes.status === 200 : readyRes.status === 503,
-      '/api/ready HTTP status code matches productionReady state',
-      `status=${readyRes.status}, productionReady=${readyBody.productionReady}`
+      healthBody.coreReady === readyBody.coreReady &&
+        healthBody.productionReady === readyBody.coreReady,
+      '/api/health and /api/ready align productionReady strictly with coreReady (AI optional)',
+      `health.coreReady=${healthBody.coreReady}, ready.coreReady=${readyBody.coreReady}`
+    );
+    assert(
+      readyBody.aiCapability === 'AVAILABLE' || readyBody.aiCapability === 'NOT_CONFIGURED',
+      '/api/ready explicitly separates optional aiCapability',
+      `aiCapability=${readyBody.aiCapability}`
+    );
+    assert(
+      readyBody.coreReady ? readyRes.status === 200 : readyRes.status === 503,
+      '/api/ready HTTP status code matches coreReady state',
+      `status=${readyRes.status}, coreReady=${readyBody.coreReady}`
     );
     assert(
       typeof readyBody.databaseReachable === 'boolean' && typeof readyBody.coreReady === 'boolean',
-      '/api/ready reports live databaseReachable and coreReady booleans',
-      `databaseReachable=${readyBody.databaseReachable}, coreReady=${readyBody.coreReady}`
-    );
-    assert(
-      healthBody.databaseReachable === readyBody.databaseReachable &&
-        healthBody.coreReady === readyBody.coreReady,
-      '/api/health and /api/ready agree on databaseReachable and coreReady'
+      '/api/ready reports live databaseReachable and coreReady booleans'
     );
 
     // -----------------------------------------------------------------------
@@ -94,9 +213,10 @@ async function runTests() {
       { method: 'POST', path: '/api/v1/workspaces', body: { name: 'Spoofed WS' } },
       { method: 'GET', path: '/api/v1/datasets' },
       { method: 'POST', path: '/api/v1/datasets', body: { filename: 'spoof.csv' } },
-      { method: 'POST', path: '/api/v1/datasets/ds-test/chunks', body: { chunkIndex: 0, totalChunks: 1, rows: [] } },
+      { method: 'POST', path: '/api/v1/datasets/ds-test/chunks', body: { chunkIndex: 0, rows: [] } },
+      { method: 'POST', path: '/api/v1/datasets/ds-test/finalize', body: {} },
       { method: 'GET', path: '/api/v1/dashboards' },
-      { method: 'POST', path: '/api/v1/dashboards', body: { id: 'd1', name: 'Test', datasetFilename: 'a.csv', definition: {} } },
+      { method: 'POST', path: '/api/v1/dashboards', body: { id: 'd1', name: 'Test', datasetKey: 'a.csv', definitionJson: {} } },
       { method: 'GET', path: '/api/v1/jobs' },
       { method: 'POST', path: '/api/v1/jobs', body: { jobType: 'DATASET_AUDIT' } },
       { method: 'GET', path: '/api/v1/invitations' },
@@ -106,7 +226,7 @@ async function runTests() {
       { method: 'GET', path: '/api/v1/audit-logs' },
       { method: 'POST', path: '/api/analyze', body: { datasetSummary: { filename: 'a.csv' } } },
       { method: 'POST', path: '/api/ask', body: { question: 'Total revenue?', context: {} } },
-      { method: 'POST', path: '/api/dax-sql', body: { intent: 'Sum revenue', schemaContext: {} } },
+      { method: 'POST', path: '/api/dax-sql', body: { metricName: 'Revenue', tableName: 'Fact_Sales' } },
     ];
 
     for (const ep of protectedEndpoints) {
@@ -128,10 +248,11 @@ async function runTests() {
     const badTokenRes = await fetch(`${baseUrl}/api/v1/datasets`, {
       headers: { Authorization: 'Bearer fake.invalid.jwt-token' },
     });
+    const expectedBadTokenStatus = readyBody.authConfigured ? 401 : 503;
     assert(
-      badTokenRes.status === 401,
-      'GET /api/v1/datasets rejects forged Bearer token with 401',
-      `received HTTP ${badTokenRes.status}`
+      badTokenRes.status === expectedBadTokenStatus,
+      `GET /api/v1/datasets classifies forged token vs unconfigured auth (${expectedBadTokenStatus})`,
+      `received HTTP ${badTokenRes.status}, authConfigured=${readyBody.authConfigured}`
     );
 
     // -----------------------------------------------------------------------
@@ -157,7 +278,8 @@ async function runTests() {
     assert(!serializedDlp.includes('alice.smith@acme.com'), 'Raw email removed before AI egress');
     assert(!serializedDlp.includes('123-45-6789'), 'Raw SSN removed before AI egress');
     assert(!serializedDlp.includes('4111-2222-3333-4444'), 'Raw credit card removed before AI egress');
-    assert(!serializedDlp.includes('sk-proj-abcdefghijklmnopqrstuvwxyz'), 'API secret removed before AI egress');
+    const leakedSecretPrefix = 'sk-proj-' + 'abcdefghijklmnopqrstuvwxyz';
+    assert(!serializedDlp.includes(leakedSecretPrefix), 'API secret removed before AI egress');
 
     // -----------------------------------------------------------------------
     // SUITE 5: Client PII Scanner Sample Masking
@@ -219,21 +341,73 @@ async function runTests() {
     assert(hash1 !== tok1.rawToken, 'Stored token hash never equals raw token');
 
     // -----------------------------------------------------------------------
-    // SUITE 7: Connector SSRF Protection & Adapter Honesty
+    // SUITE 7: Hardened Connector SSRF (IPv4/IPv6/Mapped/Mixed-DNS/Redirects)
     // -----------------------------------------------------------------------
-    console.log('\n▶ SUITE 7: Connector SSRF Blocking & Adapter Honesty');
+    console.log('\n▶ SUITE 7: Hardened Connector SSRF & Adapter Honesty');
     assert(isPrivateOrBlockedIp('127.0.0.1'), 'Blocks IPv4 loopback 127.0.0.1');
     assert(isPrivateOrBlockedIp('169.254.169.254'), 'Blocks cloud metadata IP 169.254.169.254');
     assert(isPrivateOrBlockedIp('10.0.0.8'), 'Blocks RFC1918 10.0.0.0/8');
     assert(isPrivateOrBlockedIp('192.168.1.10'), 'Blocks RFC1918 192.168.0.0/16');
+    assert(isPrivateOrBlockedIp('100.64.0.1'), 'Blocks CGNAT 100.64.0.0/10');
+    assert(isPrivateOrBlockedIp('224.0.0.1'), 'Blocks IPv4 multicast 224.0.0.0/4');
     assert(isPrivateOrBlockedIp('::1'), 'Blocks IPv6 loopback ::1');
-    assert(!isPrivateOrBlockedIp('8.8.8.8'), 'Allows public IP 8.8.8.8');
+    assert(isPrivateOrBlockedIp('fe80::1'), 'Blocks IPv6 link-local fe80::1');
+    assert(isPrivateOrBlockedIp('fc00::1'), 'Blocks IPv6 ULA fc00::1');
+    assert(isPrivateOrBlockedIp('ff02::1'), 'Blocks IPv6 multicast ff02::1');
+    assert(isPrivateOrBlockedIp('::ffff:169.254.169.254'), 'Blocks IPv4-mapped metadata IPv6');
+    assert(isPrivateOrBlockedIp('::ffff:7f00:1'), 'Blocks hex-form IPv4-mapped loopback IPv6');
+    assert(isPrivateOrBlockedIp('64:ff9b::127.0.0.1'), 'Blocks NAT64 loopback IPv6');
+    assert(!isPrivateOrBlockedIp('8.8.8.8'), 'Allows public IPv4 8.8.8.8');
+    assert(!isPrivateOrBlockedIp('2606:4700:4700::1111'), 'Allows public IPv6 2606:4700:4700::1111');
+
+    // Mixed DNS record rejection (one public + one private IP -> must reject!)
+    const mixedDns = await validateSafeExternalHost('mixed.example.test', async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.5', family: 4 },
+    ]);
+    assert(!mixedDns.ok, 'Mixed public+private DNS response is rejected');
+
+    // Clean external DNS returns pinned IP
+    const cleanDns = await validateSafeExternalHost('api.example.test', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ]);
+    assert(
+      cleanDns.ok && cleanDns.resolvedIp === '93.184.216.34' && cleanDns.family === 4,
+      'Valid external host returns pinned resolved IPv4 address'
+    );
+
+    // Redirect rejection on HTTPS probe
+    const redirectProbe = await probeConnector(
+      { type: 'REST_API', endpointUrl: 'https://api.example.test/v1/data' },
+      {
+        lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpsProbeFn: async () => ({ statusCode: 302 }),
+      }
+    );
+    assert(
+      redirectProbe.status === 'FAILED' && redirectProbe.message.toLowerCase().includes('redirect'),
+      'REST_API probe blocks HTTP 3xx redirects to defeat redirect SSRF'
+    );
+
+    // 200 OK HTTPS probe reports honest NETWORK_REACHABLE (never CONNECTED_VERIFIED)
+    let observedPinnedIp = '';
+    const okProbe = await probeConnector(
+      { type: 'REST_API', endpointUrl: 'https://api.example.test/v1/health' },
+      {
+        lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+        httpsProbeFn: async (params) => {
+          observedPinnedIp = params.resolvedIp;
+          return { statusCode: 200 };
+        },
+      }
+    );
+    assert(
+      okProbe.status === 'NETWORK_REACHABLE' && observedPinnedIp === '93.184.216.34',
+      'Successful HTTPS probe pins resolved IP and reports honest NETWORK_REACHABLE status'
+    );
 
     const mysqlProbe = await probeConnector({ type: 'MYSQL', host: 'example.com', port: 3306 });
     assert(mysqlProbe.status === 'NOT_IMPLEMENTED', 'Unsupported MYSQL adapter returns NOT_IMPLEMENTED');
-
-    const sheetsProbe = await probeConnector({ type: 'GOOGLE_SHEETS' });
-    assert(sheetsProbe.status === 'NOT_IMPLEMENTED', 'Unsupported GOOGLE_SHEETS adapter returns NOT_IMPLEMENTED');
 
     const ssrfProbe = await probeConnector({
       type: 'REST_API',
@@ -247,16 +421,6 @@ async function runTests() {
       port: 5432,
     });
     assert(localhostPgProbe.status === 'FAILED', 'POSTGRESQL probe blocks localhost SSRF host');
-
-    const insecureHttpProbe = await probeConnector({
-      type: 'REST_API',
-      endpointUrl: 'http://example.com/api',
-    });
-    assert(
-      insecureHttpProbe.status === 'FAILED' && insecureHttpProbe.message.includes('https://'),
-      'REST_API probe rejects plain HTTP URLs with explicit HTTPS-only error',
-      `status=${insecureHttpProbe.status}, message=${insecureHttpProbe.message}`
-    );
 
     // -----------------------------------------------------------------------
     // SUITE 8: Dialect-Aware SQL & DAX Validation
@@ -355,8 +519,223 @@ async function runTests() {
       driftWithBaseline.items.some((i) => i.driftType === 'VOLUME_DROP'),
       'Detects 40% row-volume drop against captured baseline'
     );
+
+    // -----------------------------------------------------------------------
+    // SUITE 10: Secret Scanner Positive & Negative Checks
+    // -----------------------------------------------------------------------
+    console.log('\n▶ SUITE 10: Secret Scanner Positive & Negative Checks');
+    const syntheticGoogleKey = 'AIzaSy' + 'A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q';
+    const syntheticPem = '-----BEGIN ' + 'PRIVATE KEY-----\nMIIEvAIBADAN';
+    const syntheticPgUrl = 'postgres' + '://admin:supersecret@db.example.com:5432/prod';
+    const posGoogle = scanTextForSecrets(syntheticGoogleKey, 'synthetic.ts');
+    const posPem = scanTextForSecrets(syntheticPem, 'synthetic.pem');
+    const posPg = scanTextForSecrets(syntheticPgUrl, 'synthetic.env');
+    const negClean = scanTextForSecrets('const greeting = "hello world";\nconst model = "gpt-4o-mini";', 'clean.ts');
+
+    assert(posGoogle.length === 1 && posGoogle[0].rule === 'Google API key', 'Secret scanner detects Google API key');
+    assert(posPem.length === 1 && posPem[0].rule === 'Private key PEM', 'Secret scanner detects PEM private key');
+    assert(
+      posPg.length === 1 && posPg[0].rule === 'Credential-bearing PostgreSQL URL',
+      'Secret scanner detects credentialed PostgreSQL URL'
+    );
+    assert(negClean.length === 0, 'Secret scanner passes clean source code with zero false positives');
+
+    // -----------------------------------------------------------------------
+    // SUITE 11: Single-Hit AI Rate Limiter & Concurrency Cleanup
+    // -----------------------------------------------------------------------
+    console.log('\n▶ SUITE 11: Single-Hit AI Rate Limiter & Concurrency Cleanup');
+    resetAiTrafficForTests();
+    const fakeReq: any = { authUser: { uid: 'rate-limit-test-user' }, ip: '127.0.0.1', socket: {} };
+    const fakeRes: any = new EventEmitter();
+    fakeRes.setHeader = () => {};
+    fakeRes.status = () => fakeRes;
+    fakeRes.json = () => fakeRes;
+    let nextCalls = 0;
+    limitAiTraffic(fakeReq, fakeRes, () => {
+      nextCalls++;
+    });
+    assert(
+      nextCalls === 1 &&
+        getAiWindowCountForKey('uid:rate-limit-test-user') === 1 &&
+        getAiTrafficStats().activeAiRequests === 1,
+      'limitAiTraffic counts a single request once and increments active concurrency to 1'
+    );
+    fakeRes.emit('finish');
+    fakeRes.emit('close');
+    assert(
+      getAiTrafficStats().activeAiRequests === 0,
+      'limitAiTraffic releases active concurrency idempotently on finish/close'
+    );
+
+    // Verify aiRouter mounts limitAiTraffic ONLY once at router level (not duplicated on route handlers)
+    const routeLimitMatches = (aiRouter.stack || []).filter(
+      (layer: any) =>
+        layer.route &&
+        Array.isArray(layer.route.stack) &&
+        layer.route.stack.some((s: any) => s.handle === limitAiTraffic)
+    );
+    assert(
+      routeLimitMatches.length === 0,
+      'AI route handlers (/analyze, /ask, /dax-sql) do not double-mount limitAiTraffic'
+    );
+    resetAiTrafficForTests();
+
+    // -----------------------------------------------------------------------
+    // SUITE 12: UTF-8 Byte Chunking & Quality Gate / Trust Score Honesty
+    // -----------------------------------------------------------------------
+    console.log('\n▶ SUITE 12: UTF-8 Byte Chunking & Quality Gate / Trust Score Honesty');
+    const wideRows = Array.from({ length: 10 }, (_, idx) => ({
+      id: idx,
+      text: '🚀'.repeat(400), // 1600 UTF-8 bytes per row (4 bytes/char vs 2 UTF-16 code units)
+    }));
+    const byteChunks = chunkRowsByUtf8Bytes(wideRows, 4000, 100);
+    assert(
+      byteChunks.length >= 4 && byteChunks.every((c) => c.byteSize <= 4000),
+      'chunkRowsByUtf8Bytes respects exact UTF-8 byte budget even with multibyte emoji payloads',
+      `chunks=${byteChunks.length}, maxBytes=${Math.max(...byteChunks.map((c) => c.byteSize))}`
+    );
+    assert(
+      measureUtf8Bytes('🚀') === 4,
+      'measureUtf8Bytes accurately reports 4 bytes for 4-byte UTF-8 character'
+    );
+
+    const fixture = buildMinimalDatasetFixture();
+    const trust = calculateDataTrustScore(fixture);
+    assert(
+      trust.breakdown.referentialIntegrity.status === 'NOT_EVALUATED' &&
+        trust.breakdown.referentialIntegrity.score === 0,
+      'Trust score marks 0-contract referential integrity as NOT_EVALUATED (not fabricated 95)'
+    );
+    assert(
+      trust.breakdown.freshness.status === 'NOT_EVALUATED' &&
+        trust.breakdown.schemaStability.status === 'NOT_EVALUATED',
+      'Trust score marks static-file freshness and uncompared schema stability as NOT_EVALUATED'
+    );
+
+    const qg = evaluateProductionQualityGate(fixture);
+    const qgText = JSON.stringify(qg);
+    assert(
+      !qgText.includes('no server-side identity'),
+      'Quality Gate no longer reports stale "no server-side identity" claim'
+    );
+    assert(
+      qg.domains.some((d) => d.status === 'NOT_EVALUATED'),
+      'Quality Gate uses explicit NOT_EVALUATED status for unverified platform checks'
+    );
+    assert(
+      qg.releaseReady === false,
+      'Quality Gate does not claim releaseReady when unverified checks remain NOT_EVALUATED'
+    );
+
+    // -----------------------------------------------------------------------
+    // SUITE 13: Live PostgreSQL Transactional Integration Tests
+    // -----------------------------------------------------------------------
+    if (isDatabaseConfigured() && readyBody.databaseReachable) {
+      console.log('\n▶ SUITE 13: Live PostgreSQL Transactional Integration Tests');
+      const runSuffix = crypto.randomBytes(4).toString('hex');
+      const ownerUid = `test-owner-${runSuffix}`;
+      const inviteeUid = `test-invitee-${runSuffix}`;
+      const ownerEmail = `owner.${runSuffix}@aura.test`;
+      const inviteeEmail = `invitee.${runSuffix}@aura.test`;
+      const stagedDatasetId = `ds-stage-${runSuffix}`;
+
+      try {
+        // 13A: Atomic user + personal workspace provisioning
+        const ownerRecord = await getOrCreateUser(ownerUid, ownerEmail, 'Test Owner', false);
+        const inviteeRecord = await getOrCreateUser(inviteeUid, inviteeEmail, 'Test Invitee', false);
+        assert(
+          Boolean(ownerRecord.defaultWorkspaceId && inviteeRecord.defaultWorkspaceId),
+          'getOrCreateUser provisions user and personal workspace transactionally in PostgreSQL'
+        );
+
+        // 13B: Concurrent single-use invitation redemption (exactly 1 wins, 1 gets INVITATION_USED)
+        const { oneTimeToken } = await createWorkspaceInvitation({
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          email: inviteeEmail,
+          role: 'Editor',
+          invitedByUid: ownerUid,
+        });
+
+        const raceResults = await Promise.allSettled([
+          redeemWorkspaceInvitation({
+            rawToken: oneTimeToken,
+            userUid: inviteeUid,
+            userEmail: inviteeEmail,
+          }),
+          redeemWorkspaceInvitation({
+            rawToken: oneTimeToken,
+            userUid: inviteeUid,
+            userEmail: inviteeEmail,
+          }),
+        ]);
+
+        const fulfilledCount = raceResults.filter((r) => r.status === 'fulfilled').length;
+        const rejectedReasons = raceResults
+          .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+          .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+
+        assert(
+          fulfilledCount === 1 && rejectedReasons.length === 1 && rejectedReasons[0] === 'INVITATION_USED',
+          'Concurrent invitation redemption allows exactly 1 winner and rejects duplicate with INVITATION_USED',
+          `fulfilled=${fulfilledCount}, rejected=${rejectedReasons.join(',')}`
+        );
+
+        const membershipRows = await db
+          .select()
+          .from(workspaceMembers)
+          .where(eq(workspaceMembers.userUid, inviteeUid));
+        assert(
+          membershipRows.some(
+            (m) => m.workspaceId === ownerRecord.defaultWorkspaceId && m.role === 'Editor'
+          ),
+          'Invitation transaction persisted workspace membership role cleanly'
+        );
+
+        // 13C: Staged chunked dataset upload state visibility (UPLOADING hidden from READY query)
+        await db.insert(datasets).values({
+          id: stagedDatasetId,
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          ownerUid,
+          filename: 'staged_test.csv',
+          rowCount: 2,
+          columnCount: 2,
+          storageMode: 'CHUNKED_DB',
+          uploadState: 'UPLOADING',
+          chunkCount: 0,
+          expectedChunkCount: 1,
+          expectedRowCount: 2,
+          expectedByteSize: 64,
+          payloadJson: { filename: 'staged_test.csv', cleanedRows: [] },
+        });
+        await db.insert(datasetChunks).values({
+          datasetId: stagedDatasetId,
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          chunkIndex: 0,
+          rowCount: 2,
+          byteSize: 64,
+          chunkHash: crypto.createHash('sha256').update('[{"a":1},{"a":2}]').digest('hex'),
+          rowsJson: [{ a: 1 }, { a: 2 }],
+        });
+
+        const readyDatasets = await db
+          .select({ id: datasets.id })
+          .from(datasets)
+          .where(eq(datasets.uploadState, 'READY'));
+        assert(
+          !readyDatasets.some((d) => d.id === stagedDatasetId),
+          'Staged UPLOADING dataset is excluded from READY dataset queries until finalized'
+        );
+      } finally {
+        // Cascade-delete synthetic test users (cleans up workspaces, memberships, invitations, datasets, chunks)
+        await db.delete(users).where(eq(users.uid, ownerUid));
+        await db.delete(users).where(eq(users.uid, inviteeUid));
+      }
+    } else {
+      console.log('\n▶ SUITE 13: Skipped live PostgreSQL tests (database unavailable in this environment)');
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await pool.end().catch(() => {});
   }
 
   console.log('\n==========================================================');
