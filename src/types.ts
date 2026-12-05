@@ -182,15 +182,24 @@ export interface DomainDetectionResult {
 
 export type RawRow = Record<string, any>;
 
-export type ActiveTab =
+export type PrimaryNavTab =
   | 'overview'
-  | 'autonomous'
   | 'data'
+  | 'dashboard'
+  | 'copilot'
+  | 'analysis-lab'
+  | 'trust-center'
+  | 'modeling'
+  | 'sources'
+  | 'administration';
+
+export type ActiveTab =
+  | PrimaryNavTab
+  | 'autonomous'
   | 'quality'
   | 'model'
   | 'semantic'
   | 'metrics'
-  | 'dashboard'
   | 'root-cause'
   | 'anomalies'
   | 'forecasting'
@@ -199,7 +208,6 @@ export type ActiveTab =
   | 'reports'
   | 'validation'
   | 'control-center'
-  | 'administration'
   | 'my-analysis'
   | 'insights'
   | 'dax-sql'

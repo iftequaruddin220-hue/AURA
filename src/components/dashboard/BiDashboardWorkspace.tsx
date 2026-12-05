@@ -52,7 +52,6 @@ import { AddVisualModal } from './AddVisualModal';
 import { CreateDashboardModal } from './CreateDashboardModal';
 import { AiGenerationModal } from './AiGenerationModal';
 import { VersionHistoryModal } from './VersionHistoryModal';
-import { AskAuraDrawer } from './AskAuraDrawer';
 
 interface BiDashboardWorkspaceProps {
   dataset: DatasetState;
@@ -116,7 +115,6 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
   const [drillThroughData, setDrillThroughData] = useState<DrillThroughData | null>(null);
   const [explainingVisual, setExplainingVisual] = useState<VisualConfig | null>(null);
   const [configuringVisual, setConfiguringVisual] = useState<VisualConfig | null>(null);
-  const [isAskAuraOpen, setIsAskAuraOpen] = useState(false);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [isAiBuilderModalOpen, setIsAiBuilderModalOpen] = useState(false);
   const [isAddVisualOpen, setIsAddVisualOpen] = useState(false);
@@ -825,7 +823,7 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
         onOpenAiBuilderModal={() => setIsAiBuilderModalOpen(true)}
         onOpenAddVisual={() => setIsAddVisualOpen(true)}
         onOpenVersionHistory={() => void handleOpenVersionHistory()}
-        onOpenAskAura={() => setIsAskAuraOpen(true)}
+        onOpenAskAura={() => onNavigateTab?.('ask')}
         onSaveDashboard={(status) => void handleSaveDashboard(status)}
         onDeleteDashboard={(id) => void handleDeleteDashboard(id)}
         onExportReport={handleExportReport}
@@ -947,14 +945,6 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
         versions={currentDashboard.versions || []}
         onClose={() => setIsVersionHistoryOpen(false)}
         onRestore={handleRestoreVersion}
-      />
-      <AskAuraDrawer
-        isOpen={isAskAuraOpen}
-        onClose={() => setIsAskAuraOpen(false)}
-        dashboard={currentDashboard}
-        rows={filteredRows}
-        activeCrossFilter={activeCrossFilter}
-        facts={activeFactBundle.facts}
       />
     </div>
   );

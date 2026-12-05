@@ -3,11 +3,10 @@ import {
   Sliders,
   ChevronDown,
   ChevronUp,
-  ExternalLink,
+  Code2,
 } from 'lucide-react';
 import { DatasetState } from '../types';
 import { simulateWhatIfScenario, ScenarioParams } from '../lib/scenarioSimulator';
-import { PowerBIEmbedModal } from './dashboard/PowerBIEmbedModal';
 import { BiDashboardWorkspace } from './dashboard/BiDashboardWorkspace';
 
 interface DashboardTabProps {
@@ -23,7 +22,6 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 }) => {
   const { cleanedRows } = dataset;
 
-  const [isPbiEmbedOpen, setIsPbiEmbedOpen] = useState<boolean>(false);
   const [showWhatIf, setShowWhatIf] = useState<boolean>(false);
   const [scenarioParams, setScenarioParams] = useState<ScenarioParams>({
     priceChangePct: 5,
@@ -82,14 +80,16 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             {showWhatIf ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
 
-          <button
-            type="button"
-            onClick={() => setIsPbiEmbedOpen(true)}
-            className="px-3 py-1.5 rounded-xl bg-white text-slate-700 text-xs font-semibold border border-slate-200 hover:bg-slate-50 flex items-center space-x-1.5 transition-colors cursor-pointer"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-            <span>Power BI / DAX Export</span>
-          </button>
+          {onNavigateTab && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('dax-sql')}
+              className="px-3 py-1.5 rounded-xl bg-white text-slate-700 text-xs font-semibold border border-slate-200 hover:bg-slate-50 flex items-center space-x-1.5 transition-colors cursor-pointer"
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span>SQL &amp; DAX Drafts</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -264,18 +264,11 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         </div>
       )}
 
-      {/* Single Unified AURA Dashboard Workspace (Overview / Editor / Presentation + 5 Presets) */}
+      {/* Single Unified AURA Dashboard Studio (Overview / Editor / Presentation + 5 Presets) */}
       <BiDashboardWorkspace
         dataset={dataset}
         datasets={datasets}
         onNavigateTab={onNavigateTab}
-      />
-
-      {/* Optional Power BI Embed / DAX Export Modal */}
-      <PowerBIEmbedModal
-        isOpen={isPbiEmbedOpen}
-        onClose={() => setIsPbiEmbedOpen(false)}
-        dataset={dataset}
       />
     </div>
   );

@@ -1,44 +1,36 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
-  AlertTriangle,
-  Bookmark,
   Building2,
   ChevronLeft,
   ChevronRight,
-  Code2,
   Database,
   Download,
   FileSpreadsheet,
-  GitBranch,
+  FlaskConical,
   Layers,
   LayoutDashboard,
-  Lightbulb,
   LogIn,
   LogOut,
   Menu,
   MessageSquare,
   PanelLeft,
-  Plug,
   Plus,
   Search,
   ShieldCheck,
-  Sliders,
   Sparkles,
-  Target,
   Trash2,
-  TrendingUp,
   Upload,
   X,
 } from 'lucide-react';
-import { ActiveTab, DatasetState } from '../../types';
+import { ActiveTab, DatasetState, PrimaryNavTab } from '../../types';
 import { useAuth } from '../../contexts/AuthContext';
 import { Button } from './Button';
 
 export interface NavItemConfig {
-  id: ActiveTab;
+  id: PrimaryNavTab;
   label: string;
-  group: 'Workspace' | 'Analyze' | 'Model & Govern' | 'Connect' | 'Administration';
+  group: 'Workspace' | 'Analytics' | 'Platform';
   icon: React.ComponentType<{ className?: string }>;
   requiresDataset?: boolean;
 }
@@ -46,41 +38,22 @@ export interface NavItemConfig {
 export const AURA_NAV_ITEMS: NavItemConfig[] = [
   // Workspace
   { id: 'overview', label: 'Overview', group: 'Workspace', icon: Activity, requiresDataset: true },
-  { id: 'dashboard', label: 'Dashboards', group: 'Workspace', icon: LayoutDashboard, requiresDataset: true },
   { id: 'data', label: 'Data Explorer', group: 'Workspace', icon: FileSpreadsheet, requiresDataset: true },
-  { id: 'my-analysis', label: 'Saved Views', group: 'Workspace', icon: Bookmark, requiresDataset: true },
-  { id: 'ask', label: 'Ask AURA', group: 'Workspace', icon: MessageSquare, requiresDataset: true },
-  { id: 'autonomous', label: 'Autonomous Brief', group: 'Workspace', icon: Sparkles, requiresDataset: true },
-  { id: 'reports', label: 'Executive Report', group: 'Workspace', icon: Target, requiresDataset: true },
-  // Analyze
-  { id: 'root-cause', label: 'Root Cause', group: 'Analyze', icon: GitBranch, requiresDataset: true },
-  { id: 'anomalies', label: 'Anomalies', group: 'Analyze', icon: AlertTriangle, requiresDataset: true },
-  { id: 'forecasting', label: 'Forecasting', group: 'Analyze', icon: TrendingUp, requiresDataset: true },
-  { id: 'scenarios', label: 'What-If Scenarios', group: 'Analyze', icon: Sliders, requiresDataset: true },
-  { id: 'insights', label: 'Insights & Risks', group: 'Analyze', icon: Lightbulb, requiresDataset: true },
-  // Model & Govern
-  { id: 'quality', label: 'Data Quality', group: 'Model & Govern', icon: ShieldCheck, requiresDataset: true },
-  { id: 'model', label: 'Semantic Model', group: 'Model & Govern', icon: Layers, requiresDataset: true },
-  { id: 'semantic', label: 'Metrics Catalog', group: 'Model & Govern', icon: Target, requiresDataset: true },
-  { id: 'validation', label: 'Validation Center', group: 'Model & Govern', icon: ShieldCheck, requiresDataset: true },
-  { id: 'governance', label: 'Governance & PII', group: 'Model & Govern', icon: Database, requiresDataset: true },
-  { id: 'dax-sql', label: 'SQL & DAX Drafts', group: 'Model & Govern', icon: Code2, requiresDataset: true },
-  // Connect
-  { id: 'connectors', label: 'Connectors', group: 'Connect', icon: Plug, requiresDataset: false },
-  // Administration
-  { id: 'administration', label: 'Workspace Admin', group: 'Administration', icon: Building2, requiresDataset: false },
+  { id: 'dashboard', label: 'Dashboard Studio', group: 'Workspace', icon: LayoutDashboard, requiresDataset: true },
+  { id: 'copilot', label: 'AURA Copilot', group: 'Workspace', icon: Sparkles, requiresDataset: true },
+  // Analytics
+  { id: 'analysis-lab', label: 'Analysis Lab', group: 'Analytics', icon: FlaskConical, requiresDataset: true },
+  { id: 'trust-center', label: 'Data Trust Center', group: 'Analytics', icon: ShieldCheck, requiresDataset: true },
+  { id: 'modeling', label: 'Data Modeling', group: 'Analytics', icon: Layers, requiresDataset: true },
+  // Platform
+  { id: 'sources', label: 'Data Sources', group: 'Platform', icon: Database, requiresDataset: false },
+  { id: 'administration', label: 'Workspace Administration', group: 'Platform', icon: Building2, requiresDataset: false },
 ];
 
-const NAV_GROUPS: NavItemConfig['group'][] = [
-  'Workspace',
-  'Analyze',
-  'Model & Govern',
-  'Connect',
-  'Administration',
-];
+const NAV_GROUPS: NavItemConfig['group'][] = ['Workspace', 'Analytics', 'Platform'];
 
 export interface AppShellProps {
-  activeTab: ActiveTab;
+  activeTab: PrimaryNavTab;
   onSelectTab: (tab: ActiveTab) => void;
   datasets: DatasetState[];
   activeDatasetIndex: number;
@@ -167,7 +140,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           {(!collapsed || isMobile) && (
             <div className="min-w-0">
               <div className="text-sm font-bold text-white tracking-tight leading-none">AURA</div>
-              <div className="text-[11px] text-[#98A2B3] mt-0.5 truncate">Analytics Platform</div>
+              <div className="text-[11px] text-[#98A2B3] mt-0.5 truncate">Analytics workspace</div>
             </div>
           )}
         </div>
@@ -193,18 +166,18 @@ export const AppShell: React.FC<AppShellProps> = ({
         )}
       </div>
 
-      {/* Navigation groups */}
-      <nav className="flex-1 overflow-y-auto py-3 px-2.5 space-y-5" aria-label="Primary navigation">
+      {/* Focused 9-Destination Navigation */}
+      <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-6" aria-label="Primary navigation">
         {NAV_GROUPS.map((groupName) => {
           const items = AURA_NAV_ITEMS.filter((i) => i.group === groupName);
           return (
             <div key={groupName}>
               {(!collapsed || isMobile) && (
-                <div className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#667085]">
+                <div className="px-2.5 mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#667085]">
                   {groupName}
                 </div>
               )}
-              <ul className="space-y-0.5">
+              <ul className="space-y-1">
                 {items.map((item) => {
                   const Icon = item.icon;
                   const isActive = activeTab === item.id;
@@ -236,7 +209,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         })}
       </nav>
 
-      {/* Footer storage mode indicator */}
+      {/* Footer storage mode */}
       <div className="p-3 border-t border-[#1F2937] shrink-0">
         {!collapsed || isMobile ? (
           <div className="rounded-lg bg-[#1D2939]/70 px-3 py-2 text-xs">
@@ -246,7 +219,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             <div className="text-[11px] text-[#98A2B3] mt-0.5 truncate">
               {isAuthenticated
                 ? `${activeRole || 'Member'} · PostgreSQL synced`
-                : 'Sign in to persist across devices'}
+                : 'Sign in to sync across devices'}
             </div>
           </div>
         ) : (
@@ -262,11 +235,11 @@ export const AppShell: React.FC<AppShellProps> = ({
   );
 
   return (
-    <div className="min-h-screen flex bg-[#F5F7FB] text-[#111827]">
+    <div className="min-h-screen flex bg-[#F2F2F5] text-[#111827]">
       {/* Desktop Sidebar */}
       <aside
         className={`hidden lg:flex flex-col shrink-0 border-r border-[#1F2937] transition-[width] duration-200 sticky top-0 h-screen ${
-          collapsed ? 'w-[68px]' : 'w-[244px]'
+          collapsed ? 'w-[68px]' : 'w-[248px]'
         }`}
       >
         {renderSidebarContent(false)}
@@ -302,9 +275,9 @@ export const AppShell: React.FC<AppShellProps> = ({
             </button>
 
             <div className="hidden sm:flex items-center gap-1.5 text-sm min-w-0">
-              <span className="text-[#667085] font-medium truncate">{activeNav.group}</span>
-              <span className="text-[#D0D5DD]">/</span>
-              <span className="font-semibold text-[#111827] truncate">{activeNav.label}</span>
+              <span className="text-[#667085] font-medium truncate whitespace-nowrap">{activeNav.group}</span>
+              <span className="text-[#D0D5DD]" aria-hidden="true">/</span>
+              <span className="font-semibold text-[#111827] truncate whitespace-nowrap">{activeNav.label}</span>
             </div>
 
             {isAuthenticated && workspaces.length > 0 && (
@@ -332,7 +305,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                   aria-label="Active dataset"
                   value={activeDatasetIndex}
                   onChange={(e) => onSelectDataset(Number(e.target.value))}
-                  className="text-xs font-medium text-[#111827] bg-[#F9FAFB] border border-[#E4E7EC] rounded-lg px-2.5 py-1.5 max-w-[180px] sm:max-w-[220px] truncate cursor-pointer"
+                  className="text-xs font-medium text-[#111827] bg-[#F9FAFB] border border-[#E4E7EC] rounded-lg px-2.5 py-1.5 max-w-[180px] sm:max-w-[220px] truncate cursor-pointer tabular-nums"
                 >
                   {datasets.map((ds, idx) => (
                     <option key={ds.id || `${ds.filename}-${idx}`} value={idx}>
@@ -340,11 +313,6 @@ export const AppShell: React.FC<AppShellProps> = ({
                     </option>
                   ))}
                 </select>
-                {activeDataset?.filename.toLowerCase().includes('airline') && (
-                  <span className="hidden xl:inline-flex items-center rounded-md border border-[#BFDBFE] bg-[#EFF6FF] px-1.5 py-0.5 text-[11px] font-medium text-[#1E40AF]">
-                    Demo
-                  </span>
-                )}
               </div>
             )}
           </div>
@@ -354,8 +322,8 @@ export const AppShell: React.FC<AppShellProps> = ({
             <button
               type="button"
               onClick={() => setCommandOpen(true)}
-              className="hidden md:inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-[#E4E7EC] bg-[#F9FAFB] text-xs text-[#667085] hover:text-[#111827] hover:border-[#D0D5DD] cursor-pointer"
-              title="Jump to module (Cmd/Ctrl+K)"
+              className="hidden md:inline-flex items-center gap-2 h-8 px-2.5 rounded-lg border border-[#E4E7EC] bg-[#F9FAFB] text-xs text-[#667085] hover:text-[#111827] hover:border-[#D0D5DD] cursor-pointer whitespace-nowrap shrink-0"
+              title="Jump to destination (Cmd/Ctrl+K)"
             >
               <Search className="w-3.5 h-3.5" />
               <span>Jump to...</span>
@@ -369,11 +337,11 @@ export const AppShell: React.FC<AppShellProps> = ({
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() => onSelectTab('ask')}
+                  onClick={() => onSelectTab('copilot')}
                   iconLeft={<MessageSquare className="w-3.5 h-3.5" />}
-                  className="hidden xl:inline-flex"
+                  className="hidden xl:inline-flex whitespace-nowrap shrink-0"
                 >
-                  Ask AURA
+                  AURA Copilot
                 </Button>
                 {datasets.length >= 2 && onMergeClick && (
                   <Button
@@ -381,7 +349,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     variant="secondary"
                     onClick={onMergeClick}
                     iconLeft={<Layers className="w-3.5 h-3.5" />}
-                    className="hidden lg:inline-flex"
+                    className="hidden lg:inline-flex whitespace-nowrap shrink-0"
                   >
                     Merge
                   </Button>
@@ -392,7 +360,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     variant="secondary"
                     onClick={onExportCsv}
                     iconLeft={<Download className="w-3.5 h-3.5" />}
-                    className="hidden md:inline-flex"
+                    className="hidden md:inline-flex whitespace-nowrap shrink-0"
                     title="Export cleaned dataset as CSV"
                   >
                     Export
@@ -402,7 +370,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <button
                     type="button"
                     onClick={onDeleteDataset}
-                    className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-[#E4E7EC] text-[#667085] hover:text-[#DC2626] hover:border-[#FECACA] hover:bg-[#FEF2F2] cursor-pointer"
+                    className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-[#E4E7EC] text-[#667085] hover:text-[#DC2626] hover:border-[#FECACA] hover:bg-[#FEF2F2] cursor-pointer shrink-0"
                     title="Remove active dataset"
                     aria-label="Remove active dataset"
                   >
@@ -417,12 +385,13 @@ export const AppShell: React.FC<AppShellProps> = ({
               variant="primary"
               onClick={onUploadClick}
               iconLeft={activeDataset ? <Plus className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}
+              className="whitespace-nowrap shrink-0"
             >
               <span className="hidden sm:inline">{activeDataset ? 'Add Data' : 'Upload Dataset'}</span>
             </Button>
 
             {isAuthenticated && profile ? (
-              <div className="flex items-center gap-1.5 pl-2 border-l border-[#E4E7EC]">
+              <div className="flex items-center gap-1.5 pl-2 border-l border-[#E4E7EC] shrink-0">
                 <div className="hidden sm:block text-right leading-tight">
                   <div className="text-xs font-semibold text-[#111827] max-w-[120px] truncate">
                     {profile.displayName || profile.email}
@@ -445,6 +414,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 variant="secondary"
                 onClick={() => signInWithGoogle()}
                 iconLeft={<LogIn className="w-3.5 h-3.5" />}
+                className="whitespace-nowrap shrink-0"
               >
                 <span className="hidden sm:inline">Sign In</span>
               </Button>
@@ -478,7 +448,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 autoFocus
                 value={commandQuery}
                 onChange={(e) => setCommandQuery(e.target.value)}
-                placeholder="Jump to workspace, analytics module, or admin view..."
+                placeholder="Jump to workspace, analytics lab, or administration..."
                 className="flex-1 text-sm text-[#111827] placeholder:text-[#98A2B3] outline-none bg-transparent"
               />
               <button
@@ -492,7 +462,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             <div className="max-h-80 overflow-y-auto p-2">
               {filteredCommandItems.length === 0 ? (
                 <div className="py-6 text-center text-xs text-[#667085]">
-                  No matching views available.
+                  No matching destinations available.
                 </div>
               ) : (
                 filteredCommandItems.map((item) => {

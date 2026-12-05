@@ -7,7 +7,7 @@ import {
   Database,
   ShieldCheck,
 } from 'lucide-react';
-import { DatasetState, ActiveTab, RawRow, ColumnProfile, ExecutiveBriefing } from './types';
+import { DatasetState, ActiveTab, PrimaryNavTab, RawRow, ColumnProfile, ExecutiveBriefing } from './types';
 import { profileColumns } from './lib/dataProfiler';
 import { auditDataQuality, cleanDataset, purgeDuplicates } from './lib/dataCleaner';
 import { detectDomain, buildStarSchema } from './lib/domainAndModeler';
@@ -33,30 +33,22 @@ import { AppShell } from './components/ui/AppShell';
 import { Button } from './components/ui/Button';
 import { Card } from './components/ui/Card';
 import { ErrorPanel } from './components/ui/ErrorPanel';
-import { StatusBadge } from './components/ui/StatusBadge';
 import { ExportModal } from './components/ExportModal';
 import { MergeFilesModal } from './components/MergeFilesModal';
+import type { CopilotSubView } from './components/AuraCopilotHub';
+import type { AnalysisLabSubView } from './components/AnalysisLabHub';
+import type { DataTrustSubView } from './components/DataTrustHub';
+import type { DataModelingSubView } from './components/DataModelingHub';
 
-const OverviewTab = React.lazy(() => import('./components/OverviewTab').then((module) => ({ default: module.OverviewTab })));
-const DataViewTab = React.lazy(() => import('./components/DataViewTab').then((module) => ({ default: module.DataViewTab })));
-const DataQualityTab = React.lazy(() => import('./components/DataQualityTab').then((module) => ({ default: module.DataQualityTab })));
-const DataModelTab = React.lazy(() => import('./components/DataModelTab').then((module) => ({ default: module.DataModelTab })));
-const SemanticMetricsTab = React.lazy(() => import('./components/SemanticMetricsTab').then((module) => ({ default: module.SemanticMetricsTab })));
-const DashboardTab = React.lazy(() => import('./components/DashboardTab').then((module) => ({ default: module.DashboardTab })));
-const InsightsTab = React.lazy(() => import('./components/InsightsTab').then((module) => ({ default: module.InsightsTab })));
-const AskDataTab = React.lazy(() => import('./components/AskDataTab').then((module) => ({ default: module.AskDataTab })));
-const DaxSqlStudioTab = React.lazy(() => import('./components/DaxSqlStudioTab').then((module) => ({ default: module.DaxSqlStudioTab })));
-const GovernanceTab = React.lazy(() => import('./components/GovernanceTab').then((module) => ({ default: module.GovernanceTab })));
-const RootCauseTab = React.lazy(() => import('./components/RootCauseTab').then((module) => ({ default: module.RootCauseTab })));
-const AnomalyCenterTab = React.lazy(() => import('./components/AnomalyCenterTab').then((module) => ({ default: module.AnomalyCenterTab })));
-const ForecastingTab = React.lazy(() => import('./components/ForecastingTab').then((module) => ({ default: module.ForecastingTab })));
-const ScenarioStudioTab = React.lazy(() => import('./components/ScenarioStudioTab').then((module) => ({ default: module.ScenarioStudioTab })));
-const ConnectorsTab = React.lazy(() => import('./components/ConnectorsTab').then((module) => ({ default: module.ConnectorsTab })));
-const ExecutiveReportTab = React.lazy(() => import('./components/ExecutiveReportTab').then((module) => ({ default: module.ExecutiveReportTab })));
-const AutonomousIntelligenceTab = React.lazy(() => import('./components/AutonomousIntelligenceTab').then((module) => ({ default: module.AutonomousIntelligenceTab })));
-const ValidationCenterTab = React.lazy(() => import('./components/ValidationCenterTab').then((module) => ({ default: module.ValidationCenterTab })));
-const AdministrationTab = React.lazy(() => import('./components/AdministrationTab').then((module) => ({ default: module.AdministrationTab })));
-const MyAnalysisTab = React.lazy(() => import('./components/MyAnalysisTab').then((module) => ({ default: module.MyAnalysisTab })));
+const OverviewTab = React.lazy(() => import('./components/OverviewTab').then((m) => ({ default: m.OverviewTab })));
+const DataViewTab = React.lazy(() => import('./components/DataViewTab').then((m) => ({ default: m.DataViewTab })));
+const DashboardTab = React.lazy(() => import('./components/DashboardTab').then((m) => ({ default: m.DashboardTab })));
+const AuraCopilotHub = React.lazy(() => import('./components/AuraCopilotHub').then((m) => ({ default: m.AuraCopilotHub })));
+const AnalysisLabHub = React.lazy(() => import('./components/AnalysisLabHub').then((m) => ({ default: m.AnalysisLabHub })));
+const DataTrustHub = React.lazy(() => import('./components/DataTrustHub').then((m) => ({ default: m.DataTrustHub })));
+const DataModelingHub = React.lazy(() => import('./components/DataModelingHub').then((m) => ({ default: m.DataModelingHub })));
+const DataSourcesHub = React.lazy(() => import('./components/DataSourcesHub').then((m) => ({ default: m.DataSourcesHub })));
+const AdministrationTab = React.lazy(() => import('./components/AdministrationTab').then((m) => ({ default: m.AdministrationTab })));
 
 export default function App() {
   const {
@@ -70,7 +62,11 @@ export default function App() {
   const [isRestoring, setIsRestoring] = useState(true);
   const [persistenceNotice, setPersistenceNotice] = useState<string | null>(null);
   const [activeDatasetId, setActiveDatasetId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+  const [activeTab, setActiveTab] = useState<PrimaryNavTab>('overview');
+  const [copilotView, setCopilotView] = useState<CopilotSubView>('ask');
+  const [analysisLabView, setAnalysisLabView] = useState<AnalysisLabSubView>('root-cause');
+  const [trustCenterView, setTrustCenterView] = useState<DataTrustSubView>('quality');
+  const [modelingView, setModelingView] = useState<DataModelingSubView>('model');
   const [isProcessing, setIsProcessing] = useState(false);
   const [isAnalyzingAi, setIsAnalyzingAi] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
@@ -79,6 +75,92 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const dropFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Unified route resolver supporting all 9 primary destinations + legacy deep links/bookmarks
+  const navigateToTab = useCallback((target: ActiveTab) => {
+    switch (target) {
+      case 'overview':
+      case 'data':
+      case 'dashboard':
+      case 'copilot':
+      case 'analysis-lab':
+      case 'trust-center':
+      case 'modeling':
+      case 'sources':
+      case 'administration':
+        setActiveTab(target);
+        return;
+      case 'ask':
+        setCopilotView('ask');
+        setActiveTab('copilot');
+        return;
+      case 'autonomous':
+        setCopilotView('brief');
+        setActiveTab('copilot');
+        return;
+      case 'insights':
+        setCopilotView('insights');
+        setActiveTab('copilot');
+        return;
+      case 'reports':
+        setCopilotView('report');
+        setActiveTab('copilot');
+        return;
+      case 'my-analysis':
+        setCopilotView('saved');
+        setActiveTab('copilot');
+        return;
+      case 'root-cause':
+        setAnalysisLabView('root-cause');
+        setActiveTab('analysis-lab');
+        return;
+      case 'anomalies':
+        setAnalysisLabView('anomalies');
+        setActiveTab('analysis-lab');
+        return;
+      case 'forecasting':
+        setAnalysisLabView('forecasting');
+        setActiveTab('analysis-lab');
+        return;
+      case 'scenarios':
+        setAnalysisLabView('scenarios');
+        setActiveTab('analysis-lab');
+        return;
+      case 'quality':
+        setTrustCenterView('quality');
+        setActiveTab('trust-center');
+        return;
+      case 'governance':
+        setTrustCenterView('governance');
+        setActiveTab('trust-center');
+        return;
+      case 'validation':
+        setTrustCenterView('diagnostics');
+        setActiveTab('trust-center');
+        return;
+      case 'model':
+        setModelingView('model');
+        setActiveTab('modeling');
+        return;
+      case 'semantic':
+      case 'metrics':
+        setModelingView('metrics');
+        setActiveTab('modeling');
+        return;
+      case 'dax-sql':
+        setModelingView('dax-sql');
+        setActiveTab('modeling');
+        return;
+      case 'connectors':
+        setActiveTab('sources');
+        return;
+      case 'control-center':
+        setActiveTab('administration');
+        return;
+      default:
+        setActiveTab('overview');
+    }
+  }, []);
 
   // Active dataset derived from multi-dataset workspace
   const dataset = useMemo(() => {
@@ -635,7 +717,7 @@ export default function App() {
     return idx >= 0 ? idx : 0;
   }, [datasets, activeDatasetId]);
 
-  const isDatasetOptionalTab = activeTab === 'administration' || activeTab === 'connectors';
+  const isDatasetOptionalTab = activeTab === 'administration' || activeTab === 'sources';
 
   return (
     <>
@@ -655,7 +737,7 @@ export default function App() {
 
       <AppShell
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={navigateToTab}
         datasets={datasets}
         activeDatasetIndex={activeDatasetIndex}
         onSelectDataset={(idx) => {
@@ -726,7 +808,7 @@ export default function App() {
           </Card>
         )}
 
-        {/* Standalone Administration / Connectors View when no dataset is loaded */}
+        {/* Standalone Administration / Data Sources View when no dataset is loaded */}
         {!isRestoring && !isProcessing && !dataset && isDatasetOptionalTab && (
           <React.Suspense
             fallback={<div className="py-16 text-center text-sm text-[#667085]">Loading workspace module…</div>}
@@ -734,37 +816,30 @@ export default function App() {
             {activeTab === 'administration' && (
               <AdministrationTab currentRole={activeRole ?? 'Viewer'} />
             )}
-            {activeTab === 'connectors' && (
-              <Card padding="lg" className="space-y-3">
-                <h2 className="text-lg font-semibold text-[#111827]">Data Connectors</h2>
-                <p className="text-sm text-[#667085]">
-                  Upload or load a dataset first to inspect schema drift against historical baselines, or sign in via Workspace Admin to configure PostgreSQL / HTTPS reachability probes.
-                </p>
-                <div className="pt-2 flex gap-2">
-                  <Button variant="primary" onClick={() => dropFileInputRef.current?.click()} iconLeft={<Upload className="w-4 h-4" />}>
-                    Upload Dataset
-                  </Button>
-                  <Button variant="secondary" onClick={() => setActiveTab('administration')}>
-                    Open Workspace Admin
-                  </Button>
-                </div>
-              </Card>
+            {activeTab === 'sources' && (
+              <DataSourcesHub
+                datasets={datasets}
+                activeDataset={null}
+                onSelectDataset={handleSelectDataset}
+                onDeleteDataset={handleDeleteDataset}
+                onUploadClick={() => dropFileInputRef.current?.click()}
+                onOpenMergeModal={() => setIsMergeModalOpen(true)}
+              />
             )}
           </React.Suspense>
         )}
 
-        {/* Empty State: AURA 2.0 Upload Workspace */}
+        {/* Empty State: AURA Upload Workspace */}
         {!isRestoring && !isProcessing && !dataset && !isDatasetOptionalTab && (
           <div className="space-y-6">
             <Card padding="lg">
               <div className="max-w-3xl">
-                <div className="flex items-center gap-2 mb-3">
-                  <StatusBadge tone="info">Deterministic BI + Optional AI Narratives</StatusBadge>
-                  {isAuthenticated ? (
-                    <StatusBadge tone="success">PostgreSQL Workspace Active</StatusBadge>
-                  ) : (
-                    <StatusBadge tone="neutral">Browser-Local Mode</StatusBadge>
-                  )}
+                <div className="flex items-center gap-2 text-xs text-[#667085] mb-3">
+                  <span>Deterministic BI + Optional AI Narratives</span>
+                  <span aria-hidden="true">·</span>
+                  <span className={isAuthenticated ? 'text-[#059669] font-medium' : 'text-[#475467]'}>
+                    {isAuthenticated ? 'PostgreSQL Workspace Active' : 'Browser-Local Mode'}
+                  </span>
                 </div>
 
                 <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#111827] leading-tight">
@@ -878,7 +953,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Active Tab View Rendering */}
+        {/* Active 9-Destination Workspace Rendering */}
         {!isProcessing && dataset && (
           <React.Suspense
             fallback={<div className="py-16 text-center text-sm text-[#667085]">Loading analytics module…</div>}
@@ -890,31 +965,47 @@ export default function App() {
                   datasets={datasets}
                   onSelectDataset={handleSelectDataset}
                   onOpenMergeModal={() => setIsMergeModalOpen(true)}
-                  onNavigateTab={setActiveTab}
+                  onNavigateTab={navigateToTab}
                   onOpenExport={() => setIsExportOpen(true)}
                   onDeleteDuplicates={handleDeleteDuplicates}
                 />
-              )}
-
-              {activeTab === 'autonomous' && (
-                <AutonomousIntelligenceTab dataset={dataset} onNavigateTab={setActiveTab} />
               )}
 
               {activeTab === 'data' && (
                 <DataViewTab dataset={dataset} onDeleteDuplicates={handleDeleteDuplicates} />
               )}
 
-              {activeTab === 'quality' && (
-                <DataQualityTab dataset={dataset} onDeleteDuplicates={handleDeleteDuplicates} />
+              {activeTab === 'dashboard' && (
+                <DashboardTab dataset={dataset} datasets={datasets} onNavigateTab={navigateToTab} />
               )}
 
-              {activeTab === 'model' && (
-                <DataModelTab model={dataset.model} domainName={dataset.domain.inferredDomain} />
-              )}
-
-              {(activeTab === 'semantic' || activeTab === 'metrics') && (
-                <SemanticMetricsTab
+              {activeTab === 'copilot' && (
+                <AuraCopilotHub
                   dataset={dataset}
+                  initialView={copilotView}
+                  onNavigateTab={navigateToTab}
+                  onRefreshInsights={handleRefreshInsights}
+                  isAnalyzingAi={isAnalyzingAi}
+                />
+              )}
+
+              {activeTab === 'analysis-lab' && (
+                <AnalysisLabHub dataset={dataset} initialView={analysisLabView} />
+              )}
+
+              {activeTab === 'trust-center' && (
+                <DataTrustHub
+                  dataset={dataset}
+                  initialView={trustCenterView}
+                  onDeleteDuplicates={handleDeleteDuplicates}
+                  onNavigateTab={navigateToTab}
+                />
+              )}
+
+              {activeTab === 'modeling' && (
+                <DataModelingHub
+                  dataset={dataset}
+                  initialView={modelingView}
                   onUpdateMetrics={(updated) => {
                     setDatasets((prev) =>
                       prev.map((d) => (d.filename === dataset.filename ? { ...d, semanticMetrics: updated } : d))
@@ -923,45 +1014,20 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'dashboard' && (
-                <DashboardTab dataset={dataset} datasets={datasets} onNavigateTab={setActiveTab} />
-              )}
-
-              {activeTab === 'root-cause' && <RootCauseTab dataset={dataset} />}
-
-              {activeTab === 'anomalies' && <AnomalyCenterTab dataset={dataset} />}
-
-              {activeTab === 'forecasting' && <ForecastingTab dataset={dataset} />}
-
-              {activeTab === 'scenarios' && <ScenarioStudioTab dataset={dataset} />}
-
-              {activeTab === 'connectors' && <ConnectorsTab dataset={dataset} />}
-
-              {activeTab === 'reports' && <ExecutiveReportTab dataset={dataset} />}
-
-              {activeTab === 'insights' && (
-                <InsightsTab
-                  dataset={dataset}
-                  onRefreshInsights={handleRefreshInsights}
-                  isAnalyzing={isAnalyzingAi}
+              {activeTab === 'sources' && (
+                <DataSourcesHub
+                  datasets={datasets}
+                  activeDataset={dataset}
+                  onSelectDataset={handleSelectDataset}
+                  onDeleteDataset={handleDeleteDataset}
+                  onUploadClick={() => dropFileInputRef.current?.click()}
+                  onOpenMergeModal={() => setIsMergeModalOpen(true)}
                 />
               )}
-
-              {activeTab === 'dax-sql' && <DaxSqlStudioTab dataset={dataset} />}
-
-              {activeTab === 'governance' && <GovernanceTab dataset={dataset} />}
-
-              {activeTab === 'validation' && <ValidationCenterTab dataset={dataset} />}
 
               {activeTab === 'administration' && (
                 <AdministrationTab currentRole={activeRole ?? 'Viewer'} />
               )}
-
-              {activeTab === 'my-analysis' && (
-                <MyAnalysisTab dataset={dataset} onNavigateTab={setActiveTab} />
-              )}
-
-              {activeTab === 'ask' && <AskDataTab dataset={dataset} />}
             </>
           </React.Suspense>
         )}
