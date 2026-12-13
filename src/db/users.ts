@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import { users, workspaces, workspaceMembers } from './schema.ts';
@@ -8,10 +9,19 @@ export interface AuthenticatedUserRecord {
   email: string;
   displayName: string;
   role: string;
+  emailVerified: boolean;
   defaultWorkspaceId: string;
 }
 
 const BOOTSTRAP_OWNER_LOCK_KEY = 742819201;
+
+/**
+ * Collision-resistant personal workspace ID derived from SHA-256 of the full Firebase UID.
+ */
+export function computePersonalWorkspaceId(uid: string): string {
+  const hash = crypto.createHash('sha256').update(uid, 'utf8').digest('hex').slice(0, 16);
+  return `ws-${hash}`;
+}
 
 /**
  * Resolves an authenticated Firebase user in PostgreSQL and provisions their personal workspace
@@ -29,7 +39,8 @@ export async function getOrCreateUser(
   const normalizedEmail = email.trim().toLowerCase();
   const resolvedDisplayName = displayName.trim() || normalizedEmail.split('@')[0] || 'User';
   const bootstrapOwnerEmail = (process.env.BOOTSTRAP_OWNER_EMAIL || '').trim().toLowerCase();
-  const personalWsId = `ws-${uid.slice(0, 12)}`;
+  const hashedWsId = computePersonalWorkspaceId(uid);
+  const legacyWsId = `ws-${uid.slice(0, 12)}`;
 
   try {
     return await db.transaction(async (tx) => {
@@ -75,14 +86,23 @@ export async function getOrCreateUser(
         userRow = inserted[0];
       }
 
-      // Ensure user has a personal tenant workspace and Owner membership in the same transaction.
+      // Preserve any existing personal workspace owned by this exact UID (backward compatibility),
+      // otherwise provision a collision-resistant SHA-256-hashed personal workspace ID.
+      const existingLegacy = await tx
+        .select({ id: workspaces.id })
+        .from(workspaces)
+        .where(and(eq(workspaces.id, legacyWsId), eq(workspaces.ownerUid, uid)))
+        .limit(1);
+
+      const personalWsId = existingLegacy[0]?.id ?? hashedWsId;
+
       await tx
         .insert(workspaces)
         .values({
           id: personalWsId,
           ownerUid: uid,
           name: `${userRow.displayName || 'Personal'} Workspace`,
-          slug: `ws-${uid.slice(0, 8).toLowerCase()}`,
+          slug: personalWsId.slice(0, 12),
           description: 'Tenant-isolated analytics workspace backed by PostgreSQL.',
         })
         .onConflictDoNothing();
@@ -102,6 +122,7 @@ export async function getOrCreateUser(
         email: userRow.email,
         displayName: userRow.displayName,
         role: userRow.role,
+        emailVerified,
         defaultWorkspaceId: personalWsId,
       };
     });

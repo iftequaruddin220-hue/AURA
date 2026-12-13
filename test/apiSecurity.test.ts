@@ -7,19 +7,22 @@ import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import { eq } from 'drizzle-orm';
 import { createApp } from '../server.ts';
-import { hasMinimumRole } from '../server/middleware/auth.ts';
+import { extractRequestedWorkspaceId, hasMinimumRole, type AuthRequest } from '../server/middleware/auth.ts';
 import {
   limitAiTraffic,
+  limitConnectorProbeTraffic,
   getAiTrafficStats,
   getAiWindowCountForKey,
   resetAiTrafficForTests,
 } from '../server/middleware/rateLimit.ts';
 import { inspectAndRedactAiPayload } from '../server/services/dlpService.ts';
+import { resolveOpenAiTimeoutMs } from '../server/services/openaiService.ts';
 import {
   createWorkspaceInvitation,
   generateSecureInvitationToken,
   hashInvitationToken,
   redeemWorkspaceInvitation,
+  selectHigherWorkspaceRole,
 } from '../server/services/invitationService.ts';
 import {
   isPrivateOrBlockedIp,
@@ -28,9 +31,13 @@ import {
 } from '../server/services/connectorProbeService.ts';
 import { aiRouter, validateGeneratedCode } from '../server/routes/aiRoutes.ts';
 import {
+  cleanupAbandonedUploads,
   CrossTenantWriteConflictError,
+  finalizeDatasetUploadLocked,
   OptimisticLockConflictError,
+  parsePagination,
   patchWorkspaceDashboardAtomic,
+  saveDatasetChunkLocked,
   upsertWorkspaceDashboardAtomic,
   upsertWorkspaceDatasetAtomic,
 } from '../server/routes/workspaceRoutes.ts';
@@ -50,7 +57,7 @@ import {
 } from '../src/lib/datasetPersistence.ts';
 import { calculateDataTrustScore } from '../src/lib/autonomousOrchestrator.ts';
 import { evaluateProductionQualityGate } from '../src/lib/productionQualityGate.ts';
-import { db, isDatabaseConfigured, pool } from '../src/db/index.ts';
+import { db, isDatabaseConfigured, parseSqlPort, parseSqlSsl, pool } from '../src/db/index.ts';
 import {
   dashboards,
   dashboardVersions,
@@ -60,7 +67,7 @@ import {
   users,
   workspaceMembers,
 } from '../src/db/schema.ts';
-import { getOrCreateUser } from '../src/db/users.ts';
+import { computePersonalWorkspaceId, getOrCreateUser } from '../src/db/users.ts';
 import { scanTextForSecrets } from '../scripts/checkSecrets.mjs';
 import type { ColumnProfile, DatasetState } from '../src/types.ts';
 
@@ -228,6 +235,82 @@ async function runTests() {
       typeof readyBody.databaseReachable === 'boolean' && typeof readyBody.coreReady === 'boolean',
       '/api/ready reports live databaseReachable and coreReady booleans'
     );
+    assert(
+      !('aiModel' in healthBody) && !('aiModel' in readyBody) && !('productionBlockers' in readyBody),
+      '/api/health and /api/ready omit internal model names and verbose diagnostic blocker prose'
+    );
+    assert(
+      Boolean(healthRes.headers.get('content-security-policy')) &&
+        Boolean(healthRes.headers.get('strict-transport-security')) &&
+        healthRes.headers.get('x-content-type-options') === 'nosniff',
+      'Helmet security headers (CSP, HSTS, X-Content-Type-Options) are present on responses'
+    );
+
+    // Unknown /api/* routes must return 404 (not 401 from unscoped AI middleware!)
+    const unknownApiRes = await fetch(`${baseUrl}/api/non-existent-route-probe`);
+    assert(
+      unknownApiRes.status === 404,
+      'Unknown /api/* route returns 404 instead of 401 (AI middleware is scoped to AI routes only)',
+      `status=${unknownApiRes.status}`
+    );
+
+    // Workspace header extraction & UID hash collision resistance & DB SSL/port & OpenAI timeout
+    const wsFromHeader = extractRequestedWorkspaceId({
+      headers: { 'x-workspace-id': 'ws-shared-999' },
+      params: {},
+      query: {},
+      body: {},
+      authUser: { defaultWorkspaceId: 'ws-personal-1' },
+    } as unknown as AuthRequest);
+    assert(
+      wsFromHeader === 'ws-shared-999',
+      'extractRequestedWorkspaceId respects X-Workspace-Id header over defaultWorkspaceId'
+    );
+    assert(
+      computePersonalWorkspaceId('sameprefix12_userA') !== computePersonalWorkspaceId('sameprefix12_userB'),
+      'computePersonalWorkspaceId hashes full UID so shared 12-char prefixes never collide'
+    );
+    assert(
+      parseSqlPort('5433') === 5433 &&
+        parseSqlPort(undefined) === 5432 &&
+        parseSqlSsl('true', 'true') !== false &&
+        parseSqlSsl('false', undefined) === false,
+      'PostgreSQL pool helpers parse custom SQL_PORT and SQL_SSL settings'
+    );
+    assert(
+      resolveOpenAiTimeoutMs() >= 30_000,
+      'OpenAI client timeout is raised to >= 30 seconds for complex dashboard generation'
+    );
+    assert(
+      parsePagination({ limit: '500', offset: '-5' }, 50, 100).limit === 100 &&
+        parsePagination({ limit: '500', offset: '-5' }, 50, 100).offset === 0,
+      'parsePagination clamps limit and rejects negative offsets safely'
+    );
+
+    // Connector probe rate limiter blocks >10 probes/min to prevent TCP port-scanning abuse
+    resetAiTrafficForTests();
+    let probe429Seen = false;
+    for (let i = 0; i < 12; i++) {
+      let statusSent = 200;
+      const fakeReq = {
+        headers: {},
+        ip: '127.0.0.1',
+        socket: { remoteAddress: '127.0.0.1' },
+        authUser: { uid: 'probe-rate-test-uid' },
+      } as unknown as AuthRequest;
+      const fakeRes = {
+        setHeader() {},
+        status(code: number) {
+          statusSent = code;
+          return this;
+        },
+        json() {},
+      } as any;
+      limitConnectorProbeTraffic(fakeReq, fakeRes, () => {});
+      if (statusSent === 429) probe429Seen = true;
+    }
+    assert(probe429Seen, 'limitConnectorProbeTraffic blocks excessive connector probes with HTTP 429');
+    resetAiTrafficForTests();
 
     // -----------------------------------------------------------------------
     // SUITE 2: Authentication Enforcement & Anti-Header-Spoofing
@@ -306,12 +389,17 @@ async function runTests() {
     const dlpResult = inspectAndRedactAiPayload({
       question: 'Analyze orders for alice.smith@acme.com with SSN 123-45-6789 and card 4111-2222-3333-4444 or phone 415-555-9876',
       note: 'Secret sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+      numericCard: 4532015112830366,
+      revenueFigure: 1234567890,
+      orderId: 98765432109876,
     });
     const serializedDlp = JSON.stringify(dlpResult.sanitized);
-    assert(dlpResult.report.redactedCount >= 4, 'DLP redacts multiple PII/secret patterns', `count=${dlpResult.report.redactedCount}`);
-    assert(!serializedDlp.includes('alice.smith@acme.com'), 'Raw email removed before AI egress');
+    assert(dlpResult.report.redactedCount >= 5, 'DLP redacts multiple PII/secret patterns including numeric Luhn cards', `count=${dlpResult.report.redactedCount}`);
+    assert(!serializedDlp.includes('alice.smith@acme.com') && !serializedDlp.includes('acme.com'), 'Email address AND domain are masked before AI egress');
     assert(!serializedDlp.includes('123-45-6789'), 'Raw SSN removed before AI egress');
-    assert(!serializedDlp.includes('4111-2222-3333-4444'), 'Raw credit card removed before AI egress');
+    assert(!serializedDlp.includes('4111-2222-3333-4444'), 'Formatted credit card removed before AI egress');
+    assert(!serializedDlp.includes('4532015112830366'), 'Numeric JSON Luhn-valid credit card removed before AI egress');
+    assert(dlpResult.sanitized.revenueFigure === 1234567890 && dlpResult.sanitized.orderId === 98765432109876, 'Ordinary 10-digit revenue figures and non-Luhn IDs are NOT corrupted by DLP');
     const leakedSecretPrefix = 'sk-proj-' + 'abcdefghijklmnopqrstuvwxyz';
     assert(!serializedDlp.includes(leakedSecretPrefix), 'API secret removed before AI egress');
 
@@ -601,16 +689,20 @@ async function runTests() {
       'limitAiTraffic releases active concurrency idempotently on finish/close'
     );
 
-    // Verify aiRouter mounts limitAiTraffic ONLY once at router level (not duplicated on route handlers)
-    const routeLimitMatches = (aiRouter.stack || []).filter(
-      (layer: any) =>
-        layer.route &&
-        Array.isArray(layer.route.stack) &&
-        layer.route.stack.some((s: any) => s.handle === limitAiTraffic)
-    );
+    // Verify aiRouter has ZERO unscoped router-level middleware (so /api/v1/* and unknown /api/* are never intercepted)
+    // and each AI route mounts limitAiTraffic exactly once (never double-mounted).
+    const unscopedAiMiddleware = (aiRouter.stack || []).filter((layer: any) => !layer.route);
+    const routeLimitCounts = (aiRouter.stack || [])
+      .filter((layer: any) => Boolean(layer.route))
+      .map((layer: any) =>
+        (layer.route.stack || []).filter((s: any) => s.handle === limitAiTraffic).length
+      );
     assert(
-      routeLimitMatches.length === 0,
-      'AI route handlers (/analyze, /ask, /dax-sql) do not double-mount limitAiTraffic'
+      unscopedAiMiddleware.length === 0 &&
+        routeLimitCounts.length === 5 &&
+        routeLimitCounts.every((count: number) => count === 1),
+      'aiRouter has zero unscoped middleware and mounts limitAiTraffic exactly once on each of the 5 AI routes',
+      `unscoped=${unscopedAiMiddleware.length}, routeCounts=${JSON.stringify(routeLimitCounts)}`
     );
     resetAiTrafficForTests();
 
@@ -749,7 +841,7 @@ async function runTests() {
           'getOrCreateUser provisions user and personal workspace transactionally in PostgreSQL'
         );
 
-        // 13B: Concurrent single-use invitation redemption (exactly 1 wins, 1 gets INVITATION_USED)
+        // 13B: Unverified email rejected; concurrent verified invitation redemption (1 winner); no role demotion
         const { oneTimeToken } = await createWorkspaceInvitation({
           workspaceId: ownerRecord.defaultWorkspaceId,
           email: inviteeEmail,
@@ -757,16 +849,34 @@ async function runTests() {
           invitedByUid: ownerUid,
         });
 
+        let unverifiedRejected = false;
+        try {
+          await redeemWorkspaceInvitation({
+            rawToken: oneTimeToken,
+            userUid: inviteeUid,
+            userEmail: inviteeEmail,
+            emailVerified: false,
+          });
+        } catch (err) {
+          unverifiedRejected = err instanceof Error && err.message === 'INVITATION_EMAIL_UNVERIFIED';
+        }
+        assert(
+          unverifiedRejected,
+          'Invitation redemption rejects unverified email accounts (INVITATION_EMAIL_UNVERIFIED)'
+        );
+
         const raceResults = await Promise.allSettled([
           redeemWorkspaceInvitation({
             rawToken: oneTimeToken,
             userUid: inviteeUid,
             userEmail: inviteeEmail,
+            emailVerified: true,
           }),
           redeemWorkspaceInvitation({
             rawToken: oneTimeToken,
             userUid: inviteeUid,
             userEmail: inviteeEmail,
+            emailVerified: true,
           }),
         ]);
 
@@ -781,6 +891,25 @@ async function runTests() {
           `fulfilled=${fulfilledCount}, rejected=${rejectedReasons.join(',')}`
         );
 
+        // Role demotion protection: inviting an existing Editor as Viewer must preserve Editor role
+        const { oneTimeToken: lowerRoleToken } = await createWorkspaceInvitation({
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          email: inviteeEmail,
+          role: 'Viewer',
+          invitedByUid: ownerUid,
+        });
+        const demotionCheck = await redeemWorkspaceInvitation({
+          rawToken: lowerRoleToken,
+          userUid: inviteeUid,
+          userEmail: inviteeEmail,
+          emailVerified: true,
+        });
+        assert(
+          demotionCheck.role === 'Editor' && selectHigherWorkspaceRole('Owner', 'Viewer') === 'Owner',
+          'Redeeming a lower-role invitation never demotes an existing member or Owner',
+          `effectiveRole=${demotionCheck.role}`
+        );
+
         const membershipRows = await db
           .select()
           .from(workspaceMembers)
@@ -789,7 +918,7 @@ async function runTests() {
           membershipRows.some(
             (m) => m.workspaceId === ownerRecord.defaultWorkspaceId && m.role === 'Editor'
           ),
-          'Invitation transaction persisted workspace membership role cleanly'
+          'Invitation transaction persisted workspace membership role cleanly without demotion'
         );
 
         // 13C: Staged chunked dataset upload state visibility + full chunked round-trip
@@ -811,26 +940,22 @@ async function runTests() {
 
         const chunk0 = fixture.cleanedRows.slice(0, 2);
         const chunk1 = fixture.cleanedRows.slice(2);
-        await db.insert(datasetChunks).values([
-          {
-            datasetId: stagedDatasetId,
-            workspaceId: ownerRecord.defaultWorkspaceId,
-            chunkIndex: 0,
-            rowCount: chunk0.length,
-            byteSize: Buffer.byteLength(JSON.stringify(chunk0), 'utf8'),
-            chunkHash: crypto.createHash('sha256').update(JSON.stringify(chunk0), 'utf8').digest('hex'),
-            rowsJson: chunk0,
-          },
-          {
-            datasetId: stagedDatasetId,
-            workspaceId: ownerRecord.defaultWorkspaceId,
-            chunkIndex: 1,
-            rowCount: chunk1.length,
-            byteSize: Buffer.byteLength(JSON.stringify(chunk1), 'utf8'),
-            chunkHash: crypto.createHash('sha256').update(JSON.stringify(chunk1), 'utf8').digest('hex'),
-            rowsJson: chunk1,
-          },
-        ]);
+        const c0Res = await saveDatasetChunkLocked({
+          datasetId: stagedDatasetId,
+          actorUid: ownerUid,
+          chunkIndex: 0,
+          rows: chunk0,
+        });
+        const c1Res = await saveDatasetChunkLocked({
+          datasetId: stagedDatasetId,
+          actorUid: ownerUid,
+          chunkIndex: 1,
+          rows: chunk1,
+        });
+        assert(
+          c0Res.status === 201 && c1Res.status === 201,
+          'Row-locked saveDatasetChunkLocked persists staged dataset chunks cleanly'
+        );
 
         const readyBeforeFinalize = await db
           .select({ id: datasets.id })
@@ -841,10 +966,37 @@ async function runTests() {
           'Staged UPLOADING dataset is excluded from READY dataset queries until finalized'
         );
 
-        await db
-          .update(datasets)
-          .set({ uploadState: 'READY', chunkCount: 2 })
-          .where(eq(datasets.id, stagedDatasetId));
+        // Concurrent finalization + late chunk upload race under SELECT ... FOR UPDATE lock
+        const [finalizeRaceRes, lateChunkRes] = await Promise.all([
+          finalizeDatasetUploadLocked({
+            datasetId: stagedDatasetId,
+            actorUid: ownerUid,
+            actorEmail: ownerEmail,
+          }),
+          saveDatasetChunkLocked({
+            datasetId: stagedDatasetId,
+            actorUid: ownerUid,
+            chunkIndex: 1,
+            rows: [{ order_date: '2026-04-01', region: 'East', revenue: 999 }],
+          }),
+        ]);
+        assert(
+          finalizeRaceRes.status === 200 && lateChunkRes.status === 409,
+          'Concurrent finalize + late conflicting chunk race is serialized by row lock (finalize succeeds, late chunk gets 409)',
+          `finalize=${finalizeRaceRes.status}, lateChunk=${lateChunkRes.status}`
+        );
+
+        // Post-finalization chunk upload is also strictly rejected with 409
+        const postFinalizeChunk = await saveDatasetChunkLocked({
+          datasetId: stagedDatasetId,
+          actorUid: ownerUid,
+          chunkIndex: 0,
+          rows: chunk0,
+        });
+        assert(
+          postFinalizeChunk.status === 409,
+          'Chunk uploads against READY finalized datasets are rejected with 409'
+        );
 
         const [storedChunkedHeader] = await db
           .select()
@@ -864,7 +1016,35 @@ async function runTests() {
             reassembled.cleanedRows.length === 3 &&
             reassembled.qualityReport.healthScore === 'EXCELLENT' &&
             reassembled.model.factTable.name === 'Fact_Sales',
-          'Chunked dataset survives PostgreSQL persistence and reassembles into a restorable DatasetState'
+          'Chunked dataset survives row-locked finalization and reassembles into a restorable DatasetState'
+        );
+
+        // Abandoned UPLOADING cleanup deletes stale staged rows without touching READY datasets
+        const abandonedId = `ds-abandoned-${runSuffix}`;
+        await upsertWorkspaceDatasetAtomic({
+          parsed: saveDatasetRequestSchema.parse({
+            ...serializeDatasetForServer(fixture, { omitRows: true }),
+            id: abandonedId,
+            storageMode: 'CHUNKED_DB',
+            totalRowCount: 3,
+            chunkCount: 1,
+            expectedByteSize: 128,
+          }),
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          actorUid: ownerUid,
+          actorEmail: ownerEmail,
+          actorRole: 'Owner',
+        });
+        await db
+          .update(datasets)
+          .set({ updatedAt: new Date(Date.now() - 4 * 60 * 60 * 1000) })
+          .where(eq(datasets.id, abandonedId));
+        const cleanedCount = await cleanupAbandonedUploads(60 * 60 * 1000);
+        const [stillExistsAbandoned] = await db.select().from(datasets).where(eq(datasets.id, abandonedId));
+        const [stillExistsReady] = await db.select().from(datasets).where(eq(datasets.id, stagedDatasetId));
+        assert(
+          cleanedCount >= 1 && !stillExistsAbandoned && Boolean(stillExistsReady),
+          'cleanupAbandonedUploads removes stale UPLOADING datasets while preserving READY datasets'
         );
 
         // 13D: Inline dataset PostgreSQL round-trip

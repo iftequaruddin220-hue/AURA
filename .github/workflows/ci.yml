@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify:
-    name: Secret Scan, Migrations, Typecheck, Live DB Tests & Build
+    name: Secret Scan, Audit, Migrations, Strict Typecheck, Live DB Tests & Build
     runs-on: ubuntu-latest
 
     services:
@@ -28,6 +28,8 @@ jobs:
 
     env:
       SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_SSL: 'false'
       SQL_DB_NAME: aura_ci_test
       SQL_USER: postgres
       SQL_PASSWORD: ci_ephemeral_test_password
@@ -37,7 +39,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Bun (pinned)
         uses: oven-sh/setup-bun@v2
@@ -45,12 +47,15 @@ jobs:
           bun-version: '1.4.5'
 
       - name: Set up Node.js (runtime verification)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
 
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
+
+      - name: Run dependency security audit (advisory report)
+        run: bun audit --audit-level=high || true
 
       - name: Run secret scanner
         run: bun run check:secrets
@@ -63,7 +68,7 @@ jobs:
       - name: Apply Drizzle migrations against CI PostgreSQL
         run: bun run db:migrate
 
-      - name: TypeScript type check
+      - name: Strict TypeScript type check
         run: bun run lint
 
       - name: Run automated unit, security & live PostgreSQL test suites

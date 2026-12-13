@@ -1,19 +1,30 @@
 import OpenAI from 'openai';
 
-let cachedOpenAiClient: { apiKey: string; client: OpenAI } | null = null;
+let cachedOpenAiClient: { apiKey: string; timeoutMs: number; client: OpenAI } | null = null;
+
+export function resolveOpenAiTimeoutMs(): number {
+  const parsed = Number(process.env.OPENAI_TIMEOUT_MS || '40000');
+  if (Number.isFinite(parsed) && parsed >= 10_000 && parsed <= 120_000) {
+    return Math.floor(parsed);
+  }
+  return 40_000;
+}
 
 export function getOpenAiClient(): OpenAI | null {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey || /^(MY_|YOUR_|replace[-_ ]me|sk-placeholder)/i.test(apiKey)) {
     return null;
   }
-  if (cachedOpenAiClient?.apiKey === apiKey) return cachedOpenAiClient.client;
+  const timeoutMs = resolveOpenAiTimeoutMs();
+  if (cachedOpenAiClient?.apiKey === apiKey && cachedOpenAiClient.timeoutMs === timeoutMs) {
+    return cachedOpenAiClient.client;
+  }
   const client = new OpenAI({
     apiKey,
-    timeout: 15_000,
-    maxRetries: 0,
+    timeout: timeoutMs,
+    maxRetries: 1,
   });
-  cachedOpenAiClient = { apiKey, client };
+  cachedOpenAiClient = { apiKey, timeoutMs, client };
   return client;
 }
 

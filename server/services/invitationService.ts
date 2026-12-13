@@ -1,8 +1,9 @@
 import crypto from 'crypto';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../../src/db/index.ts';
-import { invitations, workspaceMembers } from '../../src/db/schema.ts';
+import { invitations, workspaceMembers, workspaces } from '../../src/db/schema.ts';
 import type { UserRole } from '../../src/types.ts';
+import { ROLE_RANK } from '../middleware/auth.ts';
 
 export function generateSecureInvitationToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
@@ -12,6 +13,15 @@ export function generateSecureInvitationToken(): { rawToken: string; tokenHash: 
 
 export function hashInvitationToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+export function selectHigherWorkspaceRole(existingRole: string | null | undefined, invitedRole: string): UserRole {
+  const existingRank = existingRole ? (ROLE_RANK[existingRole as UserRole] ?? 0) : 0;
+  const invitedRank = ROLE_RANK[invitedRole as UserRole] ?? 1;
+  if (existingRank >= invitedRank && existingRole && existingRole in ROLE_RANK) {
+    return existingRole as UserRole;
+  }
+  return (invitedRole in ROLE_RANK ? invitedRole : 'Viewer') as UserRole;
 }
 
 export async function createWorkspaceInvitation(params: {
@@ -64,7 +74,12 @@ export async function redeemWorkspaceInvitation(params: {
   rawToken: string;
   userUid: string;
   userEmail: string;
-}): Promise<{ workspaceId: string; role: string }> {
+  emailVerified: boolean;
+}): Promise<{ workspaceId: string; role: UserRole }> {
+  if (!params.emailVerified) {
+    throw new Error('INVITATION_EMAIL_UNVERIFIED');
+  }
+
   const tokenHash = hashInvitationToken(params.rawToken.trim());
   const normalizedUserEmail = params.userEmail.trim().toLowerCase();
 
@@ -104,20 +119,41 @@ export async function redeemWorkspaceInvitation(params: {
         throw new Error('INVITATION_USED');
       }
 
-      // Upsert workspace membership atomically within the same transaction.
+      // Never demote an existing workspace owner or higher-privileged member when redeeming an invite.
+      const [ws] = await tx
+        .select({ ownerUid: workspaces.ownerUid })
+        .from(workspaces)
+        .where(eq(workspaces.id, inv.workspaceId))
+        .limit(1);
+
+      const [existingMember] = await tx
+        .select({ role: workspaceMembers.role })
+        .from(workspaceMembers)
+        .where(
+          and(
+            eq(workspaceMembers.workspaceId, inv.workspaceId),
+            eq(workspaceMembers.userUid, params.userUid)
+          )
+        )
+        .limit(1);
+
+      const currentHighestRole =
+        ws?.ownerUid === params.userUid ? 'Owner' : existingMember?.role ?? null;
+      const effectiveRole = selectHigherWorkspaceRole(currentHighestRole, inv.role);
+
       await tx
         .insert(workspaceMembers)
         .values({
           workspaceId: inv.workspaceId,
           userUid: params.userUid,
-          role: inv.role,
+          role: effectiveRole,
         })
         .onConflictDoUpdate({
           target: [workspaceMembers.workspaceId, workspaceMembers.userUid],
-          set: { role: inv.role },
+          set: { role: effectiveRole },
         });
 
-      return { workspaceId: inv.workspaceId, role: inv.role };
+      return { workspaceId: inv.workspaceId, role: effectiveRole };
     });
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('INVITATION_')) {

@@ -88,6 +88,7 @@ export const AiGenerationModal: React.FC<AiGenerationModalProps> = ({
           }>(
             '/api/ai/dashboards/generate',
             {
+              workspaceId: activeWorkspaceId || undefined,
               preset: selectedPreset,
               prompt: customGoal.trim() || undefined,
               profile,

@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, lt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../src/db/index.ts';
 import {
@@ -27,16 +27,61 @@ import {
 import { ROLE_PERMISSIONS } from '../../src/lib/rbacEngine.ts';
 import type { UserRole } from '../../src/types.ts';
 import { AuthRequest, hasMinimumRole, requireAuth } from '../middleware/auth.ts';
+import { limitConnectorProbeTraffic, limitWorkspaceApiTraffic } from '../middleware/rateLimit.ts';
 import { recordServerAuditLog } from '../services/auditService.ts';
 import { createWorkspaceInvitation, redeemWorkspaceInvitation } from '../services/invitationService.ts';
 import { probeConnector } from '../services/connectorProbeService.ts';
 
 export const workspaceRouter = Router();
 
-// All /api/v1/* routes require verified Firebase authentication — zero header-spoofing fallback.
+// All /api/v1/* routes require verified Firebase authentication and per-identity rate limiting.
 workspaceRouter.use(requireAuth);
+workspaceRouter.use(limitWorkspaceApiTraffic);
 
 const MAX_CHUNK_BYTE_SIZE = 1_500_000;
+const ABANDONED_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000;
+
+function resolveQuotaLimit(envValue: string | undefined, fallback: number): number {
+  const parsed = Number(envValue);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function parsePagination(
+  query: Record<string, unknown>,
+  defaultLimit = 50,
+  maxLimit = 100
+): { limit: number; offset: number } {
+  const rawLimit = typeof query.limit === 'string' ? Number(query.limit) : defaultLimit;
+  const rawOffset = typeof query.offset === 'string' ? Number(query.offset) : 0;
+  const limit =
+    Number.isSafeInteger(rawLimit) && rawLimit > 0
+      ? Math.min(rawLimit, maxLimit)
+      : defaultLimit;
+  const offset =
+    Number.isSafeInteger(rawOffset) && rawOffset >= 0
+      ? Math.min(rawOffset, 100_000)
+      : 0;
+  return { limit, offset };
+}
+
+export class WorkspaceQuotaExceededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceQuotaExceededError';
+  }
+}
+
+/**
+ * Removes abandoned UPLOADING staged datasets older than maxAgeMs (cascades to dataset_chunks).
+ */
+export async function cleanupAbandonedUploads(maxAgeMs = ABANDONED_UPLOAD_TTL_MS): Promise<number> {
+  const cutoff = new Date(Date.now() - Math.max(1000, maxAgeMs));
+  const deleted = await db
+    .delete(datasets)
+    .where(and(eq(datasets.uploadState, 'UPLOADING'), lt(datasets.updatedAt, cutoff)))
+    .returning({ id: datasets.id });
+  return deleted.length;
+}
 
 async function getAccessibleWorkspaceIds(userUid: string): Promise<string[]> {
   const owned = await db
@@ -48,6 +93,24 @@ async function getAccessibleWorkspaceIds(userUid: string): Promise<string[]> {
     .from(workspaceMembers)
     .where(eq(workspaceMembers.userUid, userUid));
   return Array.from(new Set([...owned.map((w) => w.id), ...memberOf.map((m) => m.workspaceId)]));
+}
+
+/**
+ * Returns only workspace IDs where the user holds Admin or Owner privileges.
+ */
+async function getAdminWorkspaceIds(userUid: string): Promise<string[]> {
+  const owned = await db
+    .select({ id: workspaces.id })
+    .from(workspaces)
+    .where(eq(workspaces.ownerUid, userUid));
+  const adminMemberships = await db
+    .select({ workspaceId: workspaceMembers.workspaceId, role: workspaceMembers.role })
+    .from(workspaceMembers)
+    .where(eq(workspaceMembers.userUid, userUid));
+  const eligibleMembers = adminMemberships
+    .filter((m) => hasMinimumRole(m.role, 'Admin'))
+    .map((m) => m.workspaceId);
+  return Array.from(new Set([...owned.map((w) => w.id), ...eligibleMembers]));
 }
 
 function sha256Hex(value: string): string {
@@ -158,8 +221,21 @@ workspaceRouter.post('/workspaces', async (req: AuthRequest, res) => {
   const id = `ws-${crypto.randomBytes(6).toString('hex')}`;
   const slug = parsed.data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 50) || id;
 
+  const maxWorkspaces = resolveQuotaLimit(process.env.MAX_WORKSPACES_PER_USER, 20);
+
   try {
     const created = await db.transaction(async (tx) => {
+      const [{ count }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(workspaces)
+        .where(eq(workspaces.ownerUid, user.uid));
+
+      if (count >= maxWorkspaces) {
+        throw new WorkspaceQuotaExceededError(
+          `Workspace limit reached (maximum ${maxWorkspaces} owned workspaces per account).`
+        );
+      }
+
       const [ws] = await tx
         .insert(workspaces)
         .values({
@@ -203,6 +279,9 @@ workspaceRouter.post('/workspaces', async (req: AuthRequest, res) => {
       },
     });
   } catch (error) {
+    if (error instanceof WorkspaceQuotaExceededError) {
+      return res.status(429).json({ code: 'WORKSPACE_QUOTA_EXCEEDED', error: error.message });
+    }
     console.error('Failed to create workspace:', error);
     res.status(500).json({ error: 'Failed to create workspace.' });
   }
@@ -282,6 +361,8 @@ export async function upsertWorkspaceDatasetAtomic(params: {
       ...updateValues,
     };
 
+    const maxDatasetsPerWorkspace = resolveQuotaLimit(process.env.MAX_DATASETS_PER_WORKSPACE, 50);
+
     if (suppliedId) {
       // Step 1: Atomic workspace-scoped UPDATE (only matches if owned by caller's workspace)
       const updated = await tx
@@ -291,6 +372,17 @@ export async function upsertWorkspaceDatasetAtomic(params: {
         .returning({ id: datasets.id });
 
       if (updated.length === 0) {
+        const [{ count }] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(datasets)
+          .where(eq(datasets.workspaceId, workspaceId));
+
+        if (count >= maxDatasetsPerWorkspace) {
+          throw new WorkspaceQuotaExceededError(
+            `Workspace dataset limit reached (maximum ${maxDatasetsPerWorkspace} datasets per workspace).`
+          );
+        }
+
         // Step 2: Atomic INSERT with conflict guard — if another workspace already holds `id`, DO NOTHING
         const inserted = await tx
           .insert(datasets)
@@ -303,6 +395,17 @@ export async function upsertWorkspaceDatasetAtomic(params: {
         }
       }
     } else {
+      const [{ count }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(datasets)
+        .where(eq(datasets.workspaceId, workspaceId));
+
+      if (count >= maxDatasetsPerWorkspace) {
+        throw new WorkspaceQuotaExceededError(
+          `Workspace dataset limit reached (maximum ${maxDatasetsPerWorkspace} datasets per workspace).`
+        );
+      }
+
       await tx.insert(datasets).values(insertValues);
     }
 
@@ -343,7 +446,10 @@ workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
     const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ datasets: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 50, 100);
+    if (!wsIds.length) {
+      return res.json({ datasets: [], pagination: { limit, offset, count: 0, hasMore: false } });
+    }
 
     const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : null;
     if (requestedWs && !wsIds.includes(requestedWs)) {
@@ -367,9 +473,13 @@ workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
       })
       .from(datasets)
       .where(and(inArray(datasets.workspaceId, filterIds), eq(datasets.uploadState, 'READY')))
-      .orderBy(desc(datasets.updatedAt));
+      .orderBy(desc(datasets.updatedAt))
+      .limit(limit + 1)
+      .offset(offset);
 
-    res.json({ datasets: rows });
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    res.json({ datasets: page, pagination: { limit, offset, count: page.length, hasMore } });
   } catch (error) {
     console.error('Failed to list datasets:', error);
     res.status(500).json({ error: 'Failed to load datasets.' });
@@ -474,10 +584,318 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
     if (error instanceof CrossTenantWriteConflictError) {
       return res.status(403).json({ error: error.message });
     }
+    if (error instanceof WorkspaceQuotaExceededError) {
+      return res.status(429).json({ code: 'DATASET_QUOTA_EXCEEDED', error: error.message });
+    }
     console.error('Failed to persist dataset:', error);
     res.status(500).json({ error: 'Failed to save dataset.' });
   }
 });
+
+export type SaveChunkLockedResult =
+  | { status: 404; body: { error: string } }
+  | { status: 403; body: { error: string } }
+  | { status: 409; body: { error: string } }
+  | { status: 400; body: { error: string } }
+  | { status: 413; body: { error: string } }
+  | { status: 422; body: { error: string } }
+  | {
+      status: 200 | 201;
+      body: {
+        datasetId: string;
+        chunkIndex: number;
+        rowCount: number;
+        byteSize: number;
+        chunkHash: string;
+        status: 'CHUNK_SAVED' | 'CHUNK_ALREADY_SAVED';
+      };
+    };
+
+/**
+ * Row-locked transactional chunk insertion: acquires SELECT ... FOR UPDATE on the parent dataset
+ * row before checking uploadState and inserting the chunk, preventing races with /finalize.
+ */
+export async function saveDatasetChunkLocked(params: {
+  datasetId: string;
+  actorUid: string;
+  chunkIndex: number;
+  rows: Record<string, unknown>[];
+  chunkHash?: string;
+}): Promise<SaveChunkLockedResult> {
+  const serializedRows = JSON.stringify(params.rows);
+  const byteSize = Buffer.byteLength(serializedRows, 'utf8');
+  if (byteSize > MAX_CHUNK_BYTE_SIZE) {
+    return {
+      status: 413,
+      body: { error: `Chunk exceeds maximum UTF-8 byte size (${MAX_CHUNK_BYTE_SIZE} bytes).` },
+    };
+  }
+
+  const computedHash = sha256Hex(serializedRows);
+  if (params.chunkHash && params.chunkHash.toLowerCase() !== computedHash) {
+    return { status: 422, body: { error: 'Chunk SHA-256 checksum mismatch.' } };
+  }
+
+  return db.transaction(async (tx) => {
+    const [record] = await tx
+      .select()
+      .from(datasets)
+      .where(eq(datasets.id, params.datasetId))
+      .for('update')
+      .limit(1);
+
+    if (!record) return { status: 404, body: { error: 'Dataset not found.' } };
+
+    const role = await getUserWorkspaceRole(record.workspaceId, params.actorUid);
+    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      return {
+        status: 403,
+        body: { error: 'Forbidden: Analyst role or higher required to upload dataset chunks.' },
+      };
+    }
+
+    if (record.storageMode !== 'CHUNKED_DB' || record.uploadState !== 'UPLOADING') {
+      return {
+        status: 409,
+        body: {
+          error: `Dataset is not accepting chunk uploads (storageMode=${record.storageMode}, uploadState=${record.uploadState}).`,
+        },
+      };
+    }
+
+    if (params.chunkIndex < 0 || params.chunkIndex >= record.expectedChunkCount) {
+      return {
+        status: 400,
+        body: {
+          error: `chunkIndex ${params.chunkIndex} out of range (expected 0..${Math.max(0, record.expectedChunkCount - 1)}).`,
+        },
+      };
+    }
+
+    const [existingChunk] = await tx
+      .select({ chunkHash: datasetChunks.chunkHash, rowCount: datasetChunks.rowCount })
+      .from(datasetChunks)
+      .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.chunkIndex, params.chunkIndex)))
+      .limit(1);
+
+    if (existingChunk) {
+      if (existingChunk.chunkHash === computedHash) {
+        return {
+          status: 200,
+          body: {
+            datasetId: record.id,
+            chunkIndex: params.chunkIndex,
+            rowCount: existingChunk.rowCount,
+            byteSize,
+            chunkHash: computedHash,
+            status: 'CHUNK_ALREADY_SAVED',
+          },
+        };
+      }
+      return {
+        status: 409,
+        body: {
+          error: `Chunk ${params.chunkIndex} already exists with different content. Restart upload to replace dataset.`,
+        },
+      };
+    }
+
+    await tx.insert(datasetChunks).values({
+      datasetId: record.id,
+      workspaceId: record.workspaceId,
+      chunkIndex: params.chunkIndex,
+      rowCount: params.rows.length,
+      byteSize,
+      chunkHash: computedHash,
+      rowsJson: params.rows,
+    });
+
+    return {
+      status: 201,
+      body: {
+        datasetId: record.id,
+        chunkIndex: params.chunkIndex,
+        rowCount: params.rows.length,
+        byteSize,
+        chunkHash: computedHash,
+        status: 'CHUNK_SAVED',
+      },
+    };
+  });
+}
+
+export type FinalizeDatasetLockedResult =
+  | { status: 404; body: { error: string } }
+  | { status: 403; body: { error: string } }
+  | { status: 409; body: { error: string; uploadState: string } }
+  | { status: 422; body: { error: string; uploadState: 'FAILED'; details: string[] } }
+  | {
+      status: 200;
+      body: {
+        id: string;
+        workspaceId: string;
+        uploadState: string;
+        chunkCount?: number;
+        rowCount?: number;
+        checksum?: string | null;
+        status: 'READY';
+      };
+    };
+
+/**
+ * Row-locked transactional dataset finalization: acquires SELECT ... FOR UPDATE on the parent
+ * dataset row before validating chunks and transitioning uploadState to READY/FAILED.
+ */
+export async function finalizeDatasetUploadLocked(params: {
+  datasetId: string;
+  actorUid: string;
+  actorEmail: string;
+  checksum?: string;
+}): Promise<FinalizeDatasetLockedResult> {
+  return db.transaction(async (tx) => {
+    const [record] = await tx
+      .select()
+      .from(datasets)
+      .where(eq(datasets.id, params.datasetId))
+      .for('update')
+      .limit(1);
+
+    if (!record) return { status: 404, body: { error: 'Dataset not found.' } };
+
+    const role = await getUserWorkspaceRole(record.workspaceId, params.actorUid);
+    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      return {
+        status: 403,
+        body: { error: 'Forbidden: Analyst role or higher required to finalize datasets.' },
+      };
+    }
+
+    if (record.storageMode !== 'CHUNKED_DB') {
+      return {
+        status: 200,
+        body: {
+          id: record.id,
+          workspaceId: record.workspaceId,
+          uploadState: record.uploadState,
+          status: 'READY',
+        },
+      };
+    }
+
+    if (record.uploadState === 'READY') {
+      return {
+        status: 200,
+        body: {
+          id: record.id,
+          workspaceId: record.workspaceId,
+          uploadState: 'READY',
+          chunkCount: record.chunkCount,
+          rowCount: record.rowCount,
+          checksum: record.checksum,
+          status: 'READY',
+        },
+      };
+    }
+
+    if (record.uploadState !== 'UPLOADING') {
+      return {
+        status: 409,
+        body: {
+          error: `Dataset cannot be finalized from state ${record.uploadState}.`,
+          uploadState: record.uploadState,
+        },
+      };
+    }
+
+    const chunks = await tx
+      .select({
+        chunkIndex: datasetChunks.chunkIndex,
+        rowCount: datasetChunks.rowCount,
+        byteSize: datasetChunks.byteSize,
+        chunkHash: datasetChunks.chunkHash,
+      })
+      .from(datasetChunks)
+      .where(eq(datasetChunks.datasetId, record.id))
+      .orderBy(asc(datasetChunks.chunkIndex));
+
+    const errors: string[] = [];
+    if (chunks.length !== record.expectedChunkCount) {
+      errors.push(`Expected ${record.expectedChunkCount} chunks but received ${chunks.length}.`);
+    }
+    for (let i = 0; i < chunks.length; i++) {
+      if (chunks[i].chunkIndex !== i) {
+        errors.push(`Missing or out-of-order chunk index ${i}.`);
+        break;
+      }
+    }
+
+    const actualRows = chunks.reduce((sum, c) => sum + c.rowCount, 0);
+    if (actualRows !== record.expectedRowCount) {
+      errors.push(`Expected ${record.expectedRowCount} total rows across chunks but found ${actualRows}.`);
+    }
+
+    const manifestChecksum = sha256Hex(chunks.map((c) => c.chunkHash || '').join('\n'));
+    const expectedChecksum = (params.checksum || record.checksum || '').trim().toLowerCase();
+    if (expectedChecksum && expectedChecksum !== manifestChecksum) {
+      errors.push('Final dataset manifest checksum did not match uploaded chunks.');
+    }
+
+    if (errors.length > 0) {
+      await tx
+        .update(datasets)
+        .set({ uploadState: 'FAILED', updatedAt: new Date() })
+        .where(eq(datasets.id, record.id));
+      return {
+        status: 422,
+        body: {
+          error: 'Dataset upload finalization failed verification.',
+          uploadState: 'FAILED',
+          details: errors,
+        },
+      };
+    }
+
+    const totalBytes = chunks.reduce((sum, c) => sum + c.byteSize, 0);
+    await tx
+      .update(datasets)
+      .set({
+        uploadState: 'READY',
+        chunkCount: chunks.length,
+        rowCount: actualRows,
+        expectedByteSize: totalBytes,
+        checksum: manifestChecksum,
+        updatedAt: new Date(),
+      })
+      .where(eq(datasets.id, record.id));
+
+    await recordServerAuditLog(
+      {
+        workspaceId: record.workspaceId,
+        actorUid: params.actorUid,
+        actorEmail: params.actorEmail,
+        actorRole: role,
+        action: 'FINALIZE_DATASET',
+        targetType: 'DATASET',
+        targetId: record.id,
+        details: `Finalized chunked dataset "${record.filename}" (${actualRows} rows, ${chunks.length} chunks, ${totalBytes} bytes).`,
+      },
+      { tx }
+    );
+
+    return {
+      status: 200,
+      body: {
+        id: record.id,
+        workspaceId: record.workspaceId,
+        uploadState: 'READY',
+        chunkCount: chunks.length,
+        rowCount: actualRows,
+        checksum: manifestChecksum,
+        status: 'READY',
+      },
+    };
+  });
+}
 
 workspaceRouter.post('/datasets/:id/chunks', async (req: AuthRequest, res) => {
   const parsed = saveDatasetChunkSchema.safeParse(req.body);
@@ -486,84 +904,17 @@ workspaceRouter.post('/datasets/:id/chunks', async (req: AuthRequest, res) => {
   }
   const user = req.authUser!;
   try {
-    const [record] = await db.select().from(datasets).where(eq(datasets.id, req.params.id)).limit(1);
-    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
-
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Analyst')) {
-      return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to upload dataset chunks.' });
-    }
-
-    if (record.storageMode !== 'CHUNKED_DB' || record.uploadState !== 'UPLOADING') {
-      return res.status(409).json({
-        error: `Dataset is not accepting chunk uploads (storageMode=${record.storageMode}, uploadState=${record.uploadState}).`,
-      });
-    }
-
-    if (parsed.data.chunkIndex < 0 || parsed.data.chunkIndex >= record.expectedChunkCount) {
-      return res.status(400).json({
-        error: `chunkIndex ${parsed.data.chunkIndex} out of range (expected 0..${Math.max(0, record.expectedChunkCount - 1)}).`,
-      });
-    }
-
-    const serializedRows = JSON.stringify(parsed.data.rows);
-    const byteSize = Buffer.byteLength(serializedRows, 'utf8');
-    if (byteSize > MAX_CHUNK_BYTE_SIZE) {
-      return res.status(413).json({
-        error: `Chunk exceeds maximum UTF-8 byte size (${MAX_CHUNK_BYTE_SIZE} bytes).`,
-      });
-    }
-
-    const computedHash = sha256Hex(serializedRows);
-    if (parsed.data.chunkHash && parsed.data.chunkHash.toLowerCase() !== computedHash) {
-      return res.status(422).json({
-        error: 'Chunk SHA-256 checksum mismatch.',
-      });
-    }
-
-    const [existingChunk] = await db
-      .select({ chunkHash: datasetChunks.chunkHash, rowCount: datasetChunks.rowCount })
-      .from(datasetChunks)
-      .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.chunkIndex, parsed.data.chunkIndex)))
-      .limit(1);
-
-    if (existingChunk) {
-      if (existingChunk.chunkHash === computedHash) {
-        return res.status(200).json({
-          datasetId: record.id,
-          chunkIndex: parsed.data.chunkIndex,
-          rowCount: existingChunk.rowCount,
-          byteSize,
-          chunkHash: computedHash,
-          status: 'CHUNK_ALREADY_SAVED',
-        });
-      }
-      return res.status(409).json({
-        error: `Chunk ${parsed.data.chunkIndex} already exists with different content. Restart upload to replace dataset.`,
-      });
-    }
-
-    await db.insert(datasetChunks).values({
-      datasetId: record.id,
-      workspaceId: record.workspaceId,
+    const result = await saveDatasetChunkLocked({
+      datasetId: req.params.id,
+      actorUid: user.uid,
       chunkIndex: parsed.data.chunkIndex,
-      rowCount: parsed.data.rows.length,
-      byteSize,
-      chunkHash: computedHash,
-      rowsJson: parsed.data.rows,
+      rows: parsed.data.rows,
+      chunkHash: parsed.data.chunkHash,
     });
-
-    res.status(201).json({
-      datasetId: record.id,
-      chunkIndex: parsed.data.chunkIndex,
-      rowCount: parsed.data.rows.length,
-      byteSize,
-      chunkHash: computedHash,
-      status: 'CHUNK_SAVED',
-    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Failed to persist dataset chunk:', error);
-    res.status(500).json({ error: 'Failed to save dataset chunk.' });
+    return res.status(500).json({ error: 'Failed to save dataset chunk.' });
   }
 });
 
@@ -575,126 +926,16 @@ workspaceRouter.post('/datasets/:id/finalize', async (req: AuthRequest, res) => 
 
   const user = req.authUser!;
   try {
-    const [record] = await db.select().from(datasets).where(eq(datasets.id, req.params.id)).limit(1);
-    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
-
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Analyst')) {
-      return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to finalize datasets.' });
-    }
-
-    if (record.storageMode !== 'CHUNKED_DB') {
-      return res.status(200).json({
-        id: record.id,
-        workspaceId: record.workspaceId,
-        uploadState: record.uploadState,
-        status: 'READY',
-      });
-    }
-
-    if (record.uploadState === 'READY') {
-      return res.status(200).json({
-        id: record.id,
-        workspaceId: record.workspaceId,
-        uploadState: 'READY',
-        chunkCount: record.chunkCount,
-        rowCount: record.rowCount,
-        status: 'READY',
-      });
-    }
-
-    const result = await db.transaction(async (tx) => {
-      const chunks = await tx
-        .select({
-          chunkIndex: datasetChunks.chunkIndex,
-          rowCount: datasetChunks.rowCount,
-          byteSize: datasetChunks.byteSize,
-          chunkHash: datasetChunks.chunkHash,
-        })
-        .from(datasetChunks)
-        .where(eq(datasetChunks.datasetId, record.id))
-        .orderBy(asc(datasetChunks.chunkIndex));
-
-      const errors: string[] = [];
-      if (chunks.length !== record.expectedChunkCount) {
-        errors.push(`Expected ${record.expectedChunkCount} chunks but received ${chunks.length}.`);
-      }
-      for (let i = 0; i < chunks.length; i++) {
-        if (chunks[i].chunkIndex !== i) {
-          errors.push(`Missing or out-of-order chunk index ${i}.`);
-          break;
-        }
-      }
-
-      const actualRows = chunks.reduce((sum, c) => sum + c.rowCount, 0);
-      if (actualRows !== record.expectedRowCount) {
-        errors.push(`Expected ${record.expectedRowCount} total rows across chunks but found ${actualRows}.`);
-      }
-
-      const manifestChecksum = sha256Hex(chunks.map((c) => c.chunkHash || '').join('\n'));
-      const expectedChecksum = (parsedBody.data.checksum || record.checksum || '').trim().toLowerCase();
-      if (expectedChecksum && expectedChecksum !== manifestChecksum) {
-        errors.push('Final dataset manifest checksum did not match uploaded chunks.');
-      }
-
-      if (errors.length > 0) {
-        await tx
-          .update(datasets)
-          .set({ uploadState: 'FAILED', updatedAt: new Date() })
-          .where(eq(datasets.id, record.id));
-        return { ok: false as const, errors };
-      }
-
-      const totalBytes = chunks.reduce((sum, c) => sum + c.byteSize, 0);
-      await tx
-        .update(datasets)
-        .set({
-          uploadState: 'READY',
-          chunkCount: chunks.length,
-          rowCount: actualRows,
-          expectedByteSize: totalBytes,
-          checksum: manifestChecksum,
-          updatedAt: new Date(),
-        })
-        .where(eq(datasets.id, record.id));
-
-      await recordServerAuditLog(
-        {
-          workspaceId: record.workspaceId,
-          actorUid: user.uid,
-          actorEmail: user.email,
-          actorRole: role,
-          action: 'FINALIZE_DATASET',
-          targetType: 'DATASET',
-          targetId: record.id,
-          details: `Finalized chunked dataset "${record.filename}" (${actualRows} rows, ${chunks.length} chunks, ${totalBytes} bytes).`,
-        },
-        { tx }
-      );
-
-      return { ok: true as const, chunkCount: chunks.length, rowCount: actualRows, checksum: manifestChecksum };
+    const result = await finalizeDatasetUploadLocked({
+      datasetId: req.params.id,
+      actorUid: user.uid,
+      actorEmail: user.email,
+      checksum: parsedBody.data.checksum,
     });
-
-    if (!result.ok) {
-      return res.status(422).json({
-        error: 'Dataset upload finalization failed verification.',
-        uploadState: 'FAILED',
-        details: result.errors,
-      });
-    }
-
-    res.status(200).json({
-      id: record.id,
-      workspaceId: record.workspaceId,
-      uploadState: 'READY',
-      chunkCount: result.chunkCount,
-      rowCount: result.rowCount,
-      checksum: result.checksum,
-      status: 'READY',
-    });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Failed to finalize dataset:', error);
-    res.status(500).json({ error: 'Failed to finalize dataset upload.' });
+    return res.status(500).json({ error: 'Failed to finalize dataset upload.' });
   }
 });
 
@@ -741,16 +982,27 @@ workspaceRouter.get('/jobs', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
     const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ jobs: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 50, 100);
+    if (!wsIds.length) {
+      return res.json({
+        executionMode: 'SYNCHRONOUS',
+        jobs: [],
+        pagination: { limit, offset, count: 0, hasMore: false },
+      });
+    }
     const list = await db
       .select()
       .from(jobs)
       .where(inArray(jobs.workspaceId, wsIds))
       .orderBy(desc(jobs.createdAt))
-      .limit(50);
+      .limit(limit + 1)
+      .offset(offset);
+    const hasMore = list.length > limit;
+    const page = hasMore ? list.slice(0, limit) : list;
     res.json({
       executionMode: 'SYNCHRONOUS',
-      jobs: list.map((j) => ({ ...j, executionMode: 'SYNCHRONOUS' })),
+      jobs: page.map((j) => ({ ...j, executionMode: 'SYNCHRONOUS' })),
+      pagination: { limit, offset, count: page.length, hasMore },
     });
   } catch (error) {
     console.error('Failed to list jobs:', error);
@@ -918,6 +1170,7 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
     }
 
     const completedAt = new Date();
+    // Conditional transition: only advance RUNNING -> COMPLETED so terminal states are never overwritten.
     const [finished] = await db
       .update(jobs)
       .set({
@@ -926,8 +1179,12 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
         resultJson: resultPayload,
         completedAt,
       })
-      .where(eq(jobs.id, jobId))
+      .where(and(eq(jobs.id, jobId), eq(jobs.status, 'RUNNING')))
       .returning();
+
+    const finalJob =
+      finished ||
+      (await db.select().from(jobs).where(eq(jobs.id, jobId)).limit(1))[0];
 
     await recordServerAuditLog({
       workspaceId,
@@ -942,7 +1199,7 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
 
     res.status(201).json({
       executionMode: 'SYNCHRONOUS',
-      job: { ...finished, executionMode: 'SYNCHRONOUS' },
+      job: { ...finalJob, executionMode: 'SYNCHRONOUS' },
     });
   } catch (error) {
     console.error('Failed to execute synchronous job:', error instanceof Error ? error.message : 'Unknown error');
@@ -955,7 +1212,7 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
             errorMessage: 'Operation failed during server execution.',
             completedAt: new Date(),
           })
-          .where(eq(jobs.id, jobId));
+          .where(and(eq(jobs.id, jobId), eq(jobs.status, 'RUNNING')));
       } catch (updateErr) {
         console.error('Failed to mark job row as FAILED:', updateErr instanceof Error ? updateErr.message : 'Unknown');
       }
@@ -978,21 +1235,20 @@ workspaceRouter.post('/jobs/:id/cancel', async (req: AuthRequest, res) => {
     if (job.status === 'COMPLETED' || job.status === 'FAILED' || job.status === 'CANCELLED') {
       return res.status(409).json({
         code: 'JOB_ALREADY_TERMINAL',
-        error: `Job is already in terminal state (${job.status}) and cannot be cancelled. Synchronous operations run to completion.`,
+        error: `Job is already in terminal state (${job.status}) and cannot be cancelled.`,
         job,
       });
     }
 
-    const [updated] = await db
-      .update(jobs)
-      .set({ status: 'CANCELLED', completedAt: new Date() })
-      .where(and(eq(jobs.id, job.id), eq(jobs.status, job.status)))
-      .returning();
-
-    res.json({ success: true, job: updated });
+    // Synchronous operations run inside the initiating request and cannot be cancelled mid-execution.
+    return res.status(409).json({
+      code: 'SYNCHRONOUS_JOB_NOT_CANCELLABLE',
+      error: 'Synchronous analytical jobs run to completion and cannot be cancelled mid-execution.',
+      job,
+    });
   } catch (error) {
-    console.error('Failed to cancel job:', error);
-    res.status(500).json({ error: 'Failed to cancel job.' });
+    console.error('Failed to evaluate job cancellation:', error);
+    res.status(500).json({ error: 'Failed to process job cancellation request.' });
   }
 });
 
@@ -1008,8 +1264,22 @@ const createInvitationSchema = z.object({
 workspaceRouter.get('/invitations', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ invitations: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 50, 100);
+    const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : null;
+
+    let filterIds: string[];
+    if (requestedWs) {
+      const role = await getUserWorkspaceRole(requestedWs, user.uid);
+      if (!role || !hasMinimumRole(role, 'Admin')) {
+        return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to list invitations.' });
+      }
+      filterIds = [requestedWs];
+    } else {
+      filterIds = await getAdminWorkspaceIds(user.uid);
+      if (!filterIds.length) {
+        return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to list invitations.' });
+      }
+    }
 
     const list = await db
       .select({
@@ -1023,10 +1293,14 @@ workspaceRouter.get('/invitations', async (req: AuthRequest, res) => {
         createdAt: invitations.createdAt,
       })
       .from(invitations)
-      .where(inArray(invitations.workspaceId, wsIds))
-      .orderBy(desc(invitations.createdAt));
+      .where(inArray(invitations.workspaceId, filterIds))
+      .orderBy(desc(invitations.createdAt))
+      .limit(limit + 1)
+      .offset(offset);
 
-    res.json({ invitations: list });
+    const hasMore = list.length > limit;
+    const page = hasMore ? list.slice(0, limit) : list;
+    res.json({ invitations: page, pagination: { limit, offset, count: page.length, hasMore } });
   } catch (error) {
     console.error('Failed to list invitations:', error);
     res.status(500).json({ error: 'Failed to load invitations.' });
@@ -1084,6 +1358,7 @@ workspaceRouter.post('/invitations/accept', async (req: AuthRequest, res) => {
       rawToken: token,
       userUid: user.uid,
       userEmail: user.email,
+      emailVerified: user.emailVerified,
     });
 
     await recordServerAuditLog({
@@ -1100,6 +1375,12 @@ workspaceRouter.post('/invitations/accept', async (req: AuthRequest, res) => {
     res.json({ success: true, ...redeemed });
   } catch (error) {
     const code = error instanceof Error ? error.message : 'UNKNOWN';
+    if (code === 'INVITATION_EMAIL_UNVERIFIED') {
+      return res.status(403).json({
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error: 'A verified email address is required to redeem workspace invitations.',
+      });
+    }
     if (code === 'INVITATION_INVALID') return res.status(404).json({ error: 'Invalid invitation token.' });
     if (code === 'INVITATION_USED') return res.status(409).json({ error: 'Invitation has already been used.' });
     if (code === 'INVITATION_EXPIRED') return res.status(410).json({ error: 'Invitation has expired.' });
@@ -1133,7 +1414,10 @@ workspaceRouter.get('/baselines', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
     const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ baselines: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 20, 100);
+    if (!wsIds.length) {
+      return res.json({ baselines: [], pagination: { limit, offset, count: 0, hasMore: false } });
+    }
 
     const datasetName = typeof req.query.datasetName === 'string' ? req.query.datasetName : null;
     const rows = await db
@@ -1145,9 +1429,12 @@ workspaceRouter.get('/baselines', async (req: AuthRequest, res) => {
           : inArray(historicalBaselines.workspaceId, wsIds)
       )
       .orderBy(desc(historicalBaselines.capturedAt))
-      .limit(20);
+      .limit(limit + 1)
+      .offset(offset);
 
-    res.json({ baselines: rows });
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    res.json({ baselines: page, pagination: { limit, offset, count: page.length, hasMore } });
   } catch (error) {
     console.error('Failed to fetch baselines:', error);
     res.status(500).json({ error: 'Failed to fetch historical baselines.' });
@@ -1207,16 +1494,34 @@ const createConnectorSchema = z.object({
 workspaceRouter.get('/connectors', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ connectors: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 50, 100);
+    const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : null;
+
+    let filterIds: string[];
+    if (requestedWs) {
+      const role = await getUserWorkspaceRole(requestedWs, user.uid);
+      if (!role || !hasMinimumRole(role, 'Admin')) {
+        return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to list connectors.' });
+      }
+      filterIds = [requestedWs];
+    } else {
+      filterIds = await getAdminWorkspaceIds(user.uid);
+      if (!filterIds.length) {
+        return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to list connectors.' });
+      }
+    }
 
     const list = await db
       .select()
       .from(connectors)
-      .where(inArray(connectors.workspaceId, wsIds))
-      .orderBy(desc(connectors.createdAt));
+      .where(inArray(connectors.workspaceId, filterIds))
+      .orderBy(desc(connectors.createdAt))
+      .limit(limit + 1)
+      .offset(offset);
 
-    res.json({ connectors: list });
+    const hasMore = list.length > limit;
+    const page = hasMore ? list.slice(0, limit) : list;
+    res.json({ connectors: page, pagination: { limit, offset, count: page.length, hasMore } });
   } catch (error) {
     console.error('Failed to list connectors:', error);
     res.status(500).json({ error: 'Failed to load connectors.' });
@@ -1265,15 +1570,15 @@ workspaceRouter.post('/connectors', async (req: AuthRequest, res) => {
   }
 });
 
-workspaceRouter.post('/connectors/:id/test', async (req: AuthRequest, res) => {
+workspaceRouter.post('/connectors/:id/test', limitConnectorProbeTraffic, async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
     const [conn] = await db.select().from(connectors).where(eq(connectors.id, req.params.id)).limit(1);
     if (!conn) return res.status(404).json({ error: 'Connector not found.' });
 
     const role = await getUserWorkspaceRole(conn.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Analyst')) {
-      return res.status(403).json({ error: 'Forbidden: cannot test connector outside your workspace.' });
+    if (!role || !hasMinimumRole(role, 'Admin')) {
+      return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to test connectors.' });
     }
 
     const probe = await probeConnector({
@@ -1551,7 +1856,10 @@ workspaceRouter.get('/dashboards', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
     const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ dashboards: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 50, 100);
+    if (!wsIds.length) {
+      return res.json({ dashboards: [], pagination: { limit, offset, count: 0, hasMore: false } });
+    }
 
     const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : null;
     if (requestedWs && !wsIds.includes(requestedWs)) {
@@ -1569,9 +1877,12 @@ workspaceRouter.get('/dashboards', async (req: AuthRequest, res) => {
           : inArray(dashboards.workspaceId, filterIds)
       )
       .orderBy(desc(dashboards.updatedAt))
-      .limit(50);
+      .limit(limit + 1)
+      .offset(offset);
 
-    res.json({ dashboards: rows });
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    res.json({ dashboards: page, pagination: { limit, offset, count: page.length, hasMore } });
   } catch (error) {
     console.error('Failed to load dashboards:', error);
     res.status(500).json({ error: 'Failed to load dashboards.' });
@@ -1835,7 +2146,10 @@ workspaceRouter.get('/saved-insights', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
     const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ savedInsights: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 50, 100);
+    if (!wsIds.length) {
+      return res.json({ savedInsights: [], pagination: { limit, offset, count: 0, hasMore: false } });
+    }
 
     const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : null;
     if (requestedWs && !wsIds.includes(requestedWs)) {
@@ -1854,9 +2168,12 @@ workspaceRouter.get('/saved-insights', async (req: AuthRequest, res) => {
           : inArray(savedInsights.workspaceId, filterIds)
       )
       .orderBy(desc(savedInsights.updatedAt))
-      .limit(100);
+      .limit(limit + 1)
+      .offset(offset);
 
-    res.json({ savedInsights: rows });
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    res.json({ savedInsights: page, pagination: { limit, offset, count: page.length, hasMore } });
   } catch (error) {
     console.error('Failed to list saved insights:', error);
     res.status(500).json({ error: 'Failed to load saved insights.' });
@@ -1959,17 +2276,34 @@ workspaceRouter.delete('/saved-insights/:id', async (req: AuthRequest, res) => {
 workspaceRouter.get('/audit-logs', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    if (!wsIds.length) return res.json({ auditLogs: [] });
+    const { limit, offset } = parsePagination(req.query as Record<string, unknown>, 50, 100);
+    const requestedWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : null;
+
+    let filterIds: string[];
+    if (requestedWs) {
+      const role = await getUserWorkspaceRole(requestedWs, user.uid);
+      if (!role || !hasMinimumRole(role, 'Admin')) {
+        return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to read audit logs.' });
+      }
+      filterIds = [requestedWs];
+    } else {
+      filterIds = await getAdminWorkspaceIds(user.uid);
+      if (!filterIds.length) {
+        return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to read audit logs.' });
+      }
+    }
 
     const logs = await db
       .select()
       .from(auditLogs)
-      .where(inArray(auditLogs.workspaceId, wsIds))
+      .where(inArray(auditLogs.workspaceId, filterIds))
       .orderBy(desc(auditLogs.createdAt))
-      .limit(100);
+      .limit(limit + 1)
+      .offset(offset);
 
-    res.json({ auditLogs: logs });
+    const hasMore = logs.length > limit;
+    const page = hasMore ? logs.slice(0, limit) : logs;
+    res.json({ auditLogs: page, pagination: { limit, offset, count: page.length, hasMore } });
   } catch (error) {
     console.error('Failed to load audit logs:', error);
     res.status(500).json({ error: 'Failed to load server audit logs.' });

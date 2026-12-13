@@ -63,10 +63,10 @@ interface ServerAuditLog {
 
 interface ReadinessSnapshot {
   status: string;
+  coreReady?: boolean;
   productionReady: boolean;
-  productionBlockers: string[];
-  aiProvider: string;
-  aiModel: string;
+  blockerCodes?: string[];
+  aiCapability?: 'AVAILABLE' | 'NOT_CONFIGURED';
   aiProviderConfigured: boolean;
   storageMode: string;
   authMode: string;
@@ -129,19 +129,16 @@ export const AdministrationTab: React.FC<AdministrationTabProps> = ({ currentRol
     const token = await getIdToken();
     if (!token) return;
 
-    try {
-      const [invRes, jobRes, logRes] = await Promise.all([
-        getJson<{ invitations: ServerInvitation[] }>('/api/v1/invitations', { token }),
-        getJson<{ jobs: ServerJob[] }>('/api/v1/jobs', { token }),
-        getJson<{ auditLogs: ServerAuditLog[] }>('/api/v1/audit-logs', { token }),
-      ]);
-      setInvitations(invRes.invitations || []);
-      setJobs(jobRes.jobs || []);
-      setAuditLogs(logRes.auditLogs || []);
-    } catch (error) {
-      console.warn('Could not load workspace admin data:', error);
-    }
-  }, [isAuthenticated, getIdToken]);
+    const wsQuery = activeWorkspaceId ? `?workspaceId=${encodeURIComponent(activeWorkspaceId)}` : '';
+    const [invRes, jobRes, logRes] = await Promise.allSettled([
+      getJson<{ invitations: ServerInvitation[] }>(`/api/v1/invitations${wsQuery}`, { token }),
+      getJson<{ jobs: ServerJob[] }>('/api/v1/jobs', { token }),
+      getJson<{ auditLogs: ServerAuditLog[] }>(`/api/v1/audit-logs${wsQuery}`, { token }),
+    ]);
+    setInvitations(invRes.status === 'fulfilled' ? invRes.value.invitations || [] : []);
+    setJobs(jobRes.status === 'fulfilled' ? jobRes.value.jobs || [] : []);
+    setAuditLogs(logRes.status === 'fulfilled' ? logRes.value.auditLogs || [] : []);
+  }, [isAuthenticated, getIdToken, activeWorkspaceId]);
 
   useEffect(() => {
     void loadWorkspaceAdminData();
@@ -775,20 +772,20 @@ export const AdministrationTab: React.FC<AdministrationTabProps> = ({ currentRol
                   <div className="text-[#1a1a1a]/60 uppercase text-[10px]">AI Synthesis</div>
                   <div className="font-bold text-[#1a1a1a]">
                     {readiness.aiProviderConfigured
-                      ? `${readiness.aiProvider} (${readiness.aiModel})`
+                      ? 'Configured (Server-Side)'
                       : 'Not Configured (Deterministic Only)'}
                   </div>
                 </div>
               </div>
 
-              {readiness.productionBlockers.length > 0 ? (
+              {(readiness.blockerCodes?.length ?? 0) > 0 ? (
                 <div className="p-4 bg-amber-50 border border-amber-300 text-xs font-mono-space text-amber-950 space-y-2">
                   <div className="font-bold flex items-center space-x-2">
                     <AlertTriangle className="w-4 h-4 text-amber-700" />
-                    <span>Remaining Readiness Blockers ({readiness.productionBlockers.length})</span>
+                    <span>Remaining Readiness Blockers ({readiness.blockerCodes?.length ?? 0})</span>
                   </div>
-                  {readiness.productionBlockers.map((blocker, idx) => (
-                    <div key={idx}>&bull; {blocker}</div>
+                  {(readiness.blockerCodes ?? []).map((code, idx) => (
+                    <div key={idx}>&bull; {code}</div>
                   ))}
                 </div>
               ) : (

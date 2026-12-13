@@ -1,9 +1,14 @@
 import Papa from 'papaparse';
-import type * as XLSXTypes from 'xlsx';
+import type { Sheet, SheetData } from 'read-excel-file/browser';
 import { RawRow, DatasetState } from '../types';
 import { parseDateDeterministic, formatDateKey } from './calendarEngine';
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+export interface ExcelWorkbookHandle {
+  sheetNames: string[];
+  sheetsByName: Record<string, SheetData>;
+}
 
 export interface ExcelWorkbookInfo {
   filename: string;
@@ -17,20 +22,19 @@ export interface ExcelWorkbookInfo {
  * Never converts objects into "[object Object]".
  */
 export function flattenObjectSafely(
-  obj: Record<string, any>,
+  obj: Record<string, unknown>,
   prefix = ''
-): Record<string, any> {
-  const result: Record<string, any> = {};
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
 
   for (const key of Object.keys(obj)) {
     const val = obj[key];
     const prefixedKey = prefix ? `${prefix}_${key}` : key;
 
     if (val !== null && typeof val === 'object' && !Array.isArray(val) && !(val instanceof Date)) {
-      const nested = flattenObjectSafely(val, prefixedKey);
+      const nested = flattenObjectSafely(val as Record<string, unknown>, prefixedKey);
       Object.assign(result, nested);
     } else if (Array.isArray(val)) {
-      // If primitive array, join with comma; if object array, summarize or stringify cleanly
       if (val.length > 0 && typeof val[0] === 'object') {
         result[prefixedKey] = JSON.stringify(val);
       } else {
@@ -44,105 +48,127 @@ export function flattenObjectSafely(
   return result;
 }
 
+function normalizeExcelCellValue(val: unknown, colName: string): unknown {
+  if (val === null || val === undefined) return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return formatDateKey(val);
+  }
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) {
+    return val.trim();
+  }
+  if (typeof val === 'number' && val > 25000 && val < 65000 && colName.toLowerCase().includes('date')) {
+    const d = parseDateDeterministic(val);
+    return d ? formatDateKey(d) : val;
+  }
+  return val;
+}
+
 /**
- * Inspect an Excel workbook to extract all available sheets and preview dimensions.
+ * Inspect an Excel (.xlsx) workbook to extract all available sheets and row counts.
  */
 export async function inspectExcelWorkbook(file: File): Promise<{
   sheetNames: string[];
   sheetsRecordCounts: Record<string, number>;
-  workbook: XLSXTypes.WorkBook;
+  workbook: ExcelWorkbookHandle;
 }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      try {
-        const XLSX = await import('xlsx');
-        const buffer = e.target?.result as ArrayBuffer;
-        const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array', cellDates: true });
-        const sheetNames = workbook.SheetNames;
-        const sheetsRecordCounts: Record<string, number> = {};
+  if (file.name.toLowerCase().endsWith('.xls')) {
+    throw new Error(
+      'Legacy binary .xls files are no longer supported for security reasons. Please re-save as .xlsx or .csv.'
+    );
+  }
 
-        sheetNames.forEach((name) => {
-          const sheet = workbook.Sheets[name];
-          const range = XLSX.utils.decode_range(sheet['!ref'] || 'A1:A1');
-          sheetsRecordCounts[name] = Math.max(0, range.e.r - range.s.r);
-        });
+  try {
+    const { default: readXlsxFile } = await import('read-excel-file/browser');
+    const sheets: Sheet[] = await readXlsxFile(file);
+    const sheetNames: string[] = [];
+    const sheetsRecordCounts: Record<string, number> = {};
+    const sheetsByName: Record<string, SheetData> = {};
 
-        resolve({ sheetNames, sheetsRecordCounts, workbook });
-      } catch (err: any) {
-        reject(new Error(`Failed to inspect Excel workbook: ${err?.message || 'Invalid format'}`));
-      }
+    for (const s of sheets) {
+      sheetNames.push(s.sheet);
+      sheetsByName[s.sheet] = s.data;
+      sheetsRecordCounts[s.sheet] = Math.max(0, s.data.length - 1);
+    }
+
+    return {
+      sheetNames,
+      sheetsRecordCounts,
+      workbook: { sheetNames, sheetsByName },
     };
-    reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
-    reader.readAsArrayBuffer(file);
-  });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Invalid format';
+    throw new Error(`Failed to inspect Excel workbook: ${msg}`);
+  }
 }
 
 /**
- * Parse a specific sheet from an inspected workbook.
+ * Parse a specific sheet from an inspected .xlsx workbook.
  */
-export function parseExcelSheet(
-  workbook: XLSXTypes.WorkBook,
+export async function parseExcelSheet(
+  workbook: ExcelWorkbookHandle,
   sheetName: string
 ): Promise<RawRow[]> {
-  return import('xlsx').then((XLSX) => {
-  const worksheet = workbook.Sheets[sheetName];
-  if (!worksheet) {
+  const grid = workbook.sheetsByName[sheetName];
+  if (!grid) {
     throw new Error(`Sheet "${sheetName}" not found in workbook.`);
   }
+  if (grid.length < 2) {
+    return [];
+  }
 
-  // Use raw: false or cellDates: true to preserve dates and formatted values
-  const rawData = XLSX.utils.sheet_to_json<Record<string, any>>(worksheet, {
-    defval: null,
-    raw: false,
-    dateNF: 'yyyy-mm-dd',
+  const rawHeaders = grid[0];
+  const headers: string[] = rawHeaders.map((cell: unknown, idx: number) => {
+    const clean = cell === null || cell === undefined ? '' : String(cell).trim().replace(/^\uFEFF/, '');
+    return clean || `Column_${idx + 1}`;
   });
 
-  return rawData.map((row) => {
-    const cleanRow: RawRow = {};
-    for (const k of Object.keys(row)) {
-      const cleanKey = k.trim().replace(/^\uFEFF/, '');
-      let val = row[k];
-
-      // Check if value is Excel serial date or formatted date
-      if (typeof val === 'string' && val.match(/^\d{4}-\d{2}-\d{2}$/)) {
-        cleanRow[cleanKey] = val;
-      } else if (typeof val === 'number' && val > 25000 && val < 65000 && cleanKey.toLowerCase().includes('date')) {
-        const d = parseDateDeterministic(val);
-        cleanRow[cleanKey] = d ? formatDateKey(d) : val;
-      } else {
-        cleanRow[cleanKey] = val;
-      }
+  const result: RawRow[] = [];
+  for (let r = 1; r < grid.length; r++) {
+    const rowCells = grid[r];
+    if (!rowCells || rowCells.every((v: unknown) => v === null || v === undefined || String(v).trim() === '')) {
+      continue;
     }
-    return cleanRow;
-  });
-  });
+    const cleanRow: RawRow = {};
+    for (let c = 0; c < headers.length; c++) {
+      const colName = headers[c];
+      cleanRow[colName] = normalizeExcelCellValue(rowCells[c], colName);
+    }
+    result.push(cleanRow);
+  }
+
+  return result;
 }
 
 /**
  * Universal file ingestion parser:
- * Supports CSV, TSV, Semicolon CSV, multi-sheet Excel (.xlsx/.xls), and flat/nested JSON.
+ * Supports CSV, TSV, Semicolon CSV, multi-sheet Excel (.xlsx), and flat/nested JSON.
  */
 export async function parseUploadedFile(
   file: File,
   targetSheetName?: string
 ): Promise<{ filename: string; rows: RawRow[]; sheetNames?: string[] }> {
   if (file.size > MAX_UPLOAD_BYTES) {
-    throw new Error(`File exceeds the 50 MB client-side limit. Split it into smaller files or connect a server-side ingestion service.`);
+    throw new Error(
+      'File exceeds the 50 MB client-side limit. Split it into smaller files or connect a server-side ingestion service.'
+    );
   }
 
   const extension = file.name.toLowerCase();
-  if (!['.xlsx', '.xls', '.json', '.csv', '.tsv'].some((suffix) => extension.endsWith(suffix))) {
-    throw new Error('Unsupported file type. Upload a CSV, TSV, XLS, XLSX, or JSON file.');
+  if (extension.endsWith('.xls')) {
+    throw new Error(
+      'Legacy binary .xls files are not supported. Save the workbook as .xlsx or export as .csv and try again.'
+    );
   }
-  const isExcel = extension.endsWith('.xlsx') || extension.endsWith('.xls');
+  if (!['.xlsx', '.json', '.csv', '.tsv'].some((suffix) => extension.endsWith(suffix))) {
+    throw new Error('Unsupported file type. Upload a CSV, TSV, XLSX, or JSON file.');
+  }
+  const isExcel = extension.endsWith('.xlsx');
   const isJson = extension.endsWith('.json');
 
   if (isExcel) {
     const { sheetNames, workbook } = await inspectExcelWorkbook(file);
-    const chosenSheet = targetSheetName && sheetNames.includes(targetSheetName)
-      ? targetSheetName
-      : sheetNames[0];
+    const chosenSheet =
+      targetSheetName && sheetNames.includes(targetSheetName) ? targetSheetName : sheetNames[0];
 
     if (!chosenSheet) {
       throw new Error(`Excel file ${file.name} contains no readable sheets.`);
@@ -166,18 +192,18 @@ export async function parseUploadedFile(
       reader.onload = (e) => {
         try {
           const text = e.target?.result as string;
-          const parsed = JSON.parse(text);
+          const parsed: unknown = JSON.parse(text);
 
-          let rawArray: any[] = [];
+          let rawArray: unknown[] = [];
           if (Array.isArray(parsed)) {
             rawArray = parsed;
           } else if (parsed && typeof parsed === 'object') {
-            // Find first array property (e.g. data, items, rows, results)
-            const arrayKey = Object.keys(parsed).find((k) => Array.isArray(parsed[k]));
-            if (arrayKey) {
-              rawArray = parsed[arrayKey];
+            const record = parsed as Record<string, unknown>;
+            const arrayKey = Object.keys(record).find((k) => Array.isArray(record[k]));
+            if (arrayKey && Array.isArray(record[arrayKey])) {
+              rawArray = record[arrayKey] as unknown[];
             } else {
-              rawArray = [parsed];
+              rawArray = [record];
             }
           }
 
@@ -185,13 +211,16 @@ export async function parseUploadedFile(
             return reject(new Error(`JSON in ${file.name} contains no records.`));
           }
 
-          const flattenedRows = rawArray.map((item) =>
-            typeof item === 'object' && item !== null ? flattenObjectSafely(item) : { value: item }
+          const flattenedRows: RawRow[] = rawArray.map((item) =>
+            typeof item === 'object' && item !== null
+              ? (flattenObjectSafely(item as Record<string, unknown>) as RawRow)
+              : { value: item }
           );
 
           resolve({ filename: file.name, rows: flattenedRows });
-        } catch (err: any) {
-          reject(new Error(`JSON Parsing Error in ${file.name}: ${err?.message || 'Invalid syntax'}`));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Invalid syntax';
+          reject(new Error(`JSON Parsing Error in ${file.name}: ${msg}`));
         }
       };
       reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
@@ -204,7 +233,6 @@ export async function parseUploadedFile(
     const reader = new FileReader();
     reader.onload = (e) => {
       let text = (e.target?.result as string) || '';
-      // Strip UTF-8 BOM
       if (text.charCodeAt(0) === 0xfeff) {
         text = text.substring(1);
       }
@@ -220,7 +248,6 @@ export async function parseUploadedFile(
         transformHeader: (h: string) => h.trim().replace(/^\uFEFF/, ''),
         complete: (results: Papa.ParseResult<RawRow>) => {
           if (results.data && results.data.length > 0) {
-            // Filter out completely empty rows
             const validRows = results.data.filter((r) => {
               return Object.values(r).some((v) => v !== null && v !== undefined && String(v).trim() !== '');
             });
@@ -258,7 +285,6 @@ export function unionDatasets(
       ? outputName.trim()
       : `Merged_Union (${sourceFiles.slice(0, 2).join(' + ')}${sourceFiles.length > 2 ? ` + ${sourceFiles.length - 2} more` : ''})`;
 
-  // Canonicalize column names (lowercase mapping -> canonical display name)
   const canonicalColMap = new Map<string, string>();
   canonicalColMap.set('_source_file', '_source_file');
 
@@ -279,8 +305,7 @@ export function unionDatasets(
     d.rawRows.forEach((r) => {
       const rowCopy: RawRow = { _source_file: d.filename };
 
-      // Map each column of r to its canonical name
-      const rowLowerMap = new Map<string, any>();
+      const rowLowerMap = new Map<string, unknown>();
       Object.keys(r).forEach((k) => {
         rowLowerMap.set(k.trim().toLowerCase(), r[k]);
       });
@@ -304,7 +329,7 @@ export function unionDatasets(
 
 /**
  * Relational Join (Indexed Hash Join on Key):
- * Fast O(N + M) hash join supporting Left, Inner, Right, and Full joins.
+ * Fast O(N + M) hash join supporting Left, Inner, and Full joins.
  * Normalizes join keys and detects many-to-many row multiplication risks.
  */
 export function joinDatasets(
@@ -323,7 +348,6 @@ export function joinDatasets(
       ? outputName.trim()
       : `Joined (${leftDataset.filename} + ${rightDataset.filename} on ${joinKey})`;
 
-  // Build index for right dataset on joinKey
   const rightIndex = new Map<string, RawRow[]>();
   let maxRightBucketSize = 0;
 

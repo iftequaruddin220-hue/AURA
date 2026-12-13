@@ -21,6 +21,20 @@ if (!password) {
   throw new Error('SQL_ADMIN_PASSWORD must be set in environment variables.');
 }
 
+const rawPort = process.env.SQL_PORT?.trim();
+const port = rawPort ? Number(rawPort) : 5432;
+if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+  throw new Error('SQL_PORT must be an integer between 1 and 65535.');
+}
+
+const rawSsl = (process.env.SQL_SSL || '').trim().toLowerCase();
+const ssl =
+  !rawSsl || rawSsl === 'false' || rawSsl === '0' || rawSsl === 'disable' || rawSsl === 'off'
+    ? false
+    : rawSsl === 'no-verify' || rawSsl === 'allow-self-signed'
+      ? { rejectUnauthorized: false }
+      : { rejectUnauthorized: (process.env.SQL_SSL_REJECT_UNAUTHORIZED || 'true').trim().toLowerCase() !== 'false' };
+
 export default defineConfig({
   schema: './src/db/schema.ts',
   out: './drizzle',
@@ -28,10 +42,11 @@ export default defineConfig({
   schemaFilter: ['public'],
   dbCredentials: {
     host: sqlHost,
+    port,
     user,
     password,
     database: sqlDbName,
-    ssl: false,
+    ssl,
   },
   verbose: true,
 });

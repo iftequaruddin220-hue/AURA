@@ -16,10 +16,8 @@ import { SUPPORTED_VISUAL_TYPES } from '../../src/lib/dashboard/visualCatalog.ts
 
 export const aiRouter = Router();
 
-// All AI endpoints require verified Firebase authentication and authorized workspace access.
-aiRouter.use(requireAuth);
-aiRouter.use(requireWorkspaceRole('Viewer'));
-aiRouter.use(limitAiTraffic);
+// Applied explicitly to each AI endpoint so /api/v1/* and unknown /api/* routes are never intercepted.
+const aiGuard = [requireAuth, requireWorkspaceRole('Viewer'), limitAiTraffic] as const;
 
 function asObject(value: unknown): Record<string, any> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -95,7 +93,7 @@ export function validateGeneratedCode(params: {
 }
 
 // Autonomous Executive Analysis Endpoint (with DLP payload redaction)
-aiRouter.post('/analyze', async (req, res) => {
+aiRouter.post('/analyze', ...aiGuard, async (req, res) => {
   try {
     const body = asObject(req.body);
     if (!body) return res.status(400).json({ error: 'Request body must be a JSON object.' });
@@ -214,7 +212,7 @@ aiRouter.post('/analyze', async (req, res) => {
 });
 
 // Natural Language Analytics ("Ask Data") Endpoint (with DLP payload redaction)
-aiRouter.post('/ask', async (req, res) => {
+aiRouter.post('/ask', ...aiGuard, async (req, res) => {
   try {
     const body = asObject(req.body);
     if (!body) return res.status(400).json({ error: 'Request body must be a JSON object.' });
@@ -349,7 +347,7 @@ aiRouter.post('/ask', async (req, res) => {
 });
 
 // Model-Aware, Dialect-Validated DAX & SQL Draft Generation Endpoint
-aiRouter.post('/dax-sql', async (req, res) => {
+aiRouter.post('/dax-sql', ...aiGuard, async (req, res) => {
   const parsedBody = daxSqlBodySchema.safeParse(req.body);
   if (!parsedBody.success) {
     return res.status(400).json({
@@ -888,7 +886,7 @@ async function planDashboardSpecWithAi(params: {
   }
 }
 
-aiRouter.post('/ai/dashboards/generate', async (req, res) => {
+aiRouter.post('/ai/dashboards/generate', ...aiGuard, async (req, res) => {
   const parsed = generateDashboardBodySchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -919,7 +917,7 @@ aiRouter.post('/ai/dashboards/generate', async (req, res) => {
   return res.json(result);
 });
 
-aiRouter.post('/ai/dashboards/refine', async (req, res) => {
+aiRouter.post('/ai/dashboards/refine', ...aiGuard, async (req, res) => {
   const parsed = refineDashboardBodySchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({

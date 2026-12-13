@@ -7,9 +7,10 @@ import type { UserRole } from '../../src/types.ts';
 export interface AuthRequest extends Request {
   authUser?: AuthenticatedUserRecord;
   workspaceRole?: UserRole;
+  workspaceId?: string;
 }
 
-const ROLE_RANK: Record<UserRole, number> = {
+export const ROLE_RANK: Record<UserRole, number> = {
   Viewer: 1,
   Analyst: 2,
   Editor: 3,
@@ -21,6 +22,25 @@ export function hasMinimumRole(actualRole: string, requiredRole: UserRole): bool
   const actual = ROLE_RANK[actualRole as UserRole] ?? 0;
   const required = ROLE_RANK[requiredRole] ?? 5;
   return actual >= required;
+}
+
+export function extractRequestedWorkspaceId(req: AuthRequest): string {
+  const headerVal = req.headers['x-workspace-id'];
+  const workspaceHeader =
+    typeof headerVal === 'string'
+      ? headerVal.trim()
+      : Array.isArray(headerVal) && typeof headerVal[0] === 'string'
+        ? headerVal[0].trim()
+        : '';
+
+  const paramWs = typeof req.params?.workspaceId === 'string' ? req.params.workspaceId.trim() : '';
+  const queryWs = typeof req.query?.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+  const bodyWs =
+    req.body && typeof req.body === 'object' && typeof (req.body as Record<string, unknown>).workspaceId === 'string'
+      ? ((req.body as Record<string, unknown>).workspaceId as string).trim()
+      : '';
+
+  return paramWs || queryWs || bodyWs || workspaceHeader || req.authUser?.defaultWorkspaceId || '';
 }
 
 /**
@@ -91,6 +111,7 @@ export async function requireAuth(
 
 /**
  * Enforces workspace membership and minimum role on workspace-scoped routes.
+ * Supports route param, query param, request body workspaceId, and X-Workspace-Id header.
  * Rejects cross-tenant access with HTTP 403.
  */
 export function requireWorkspaceRole(requiredRole: UserRole) {
@@ -100,11 +121,11 @@ export function requireWorkspaceRole(requiredRole: UserRole) {
       return;
     }
 
-    const rawWorkspaceId =
-      (typeof req.params.workspaceId === 'string' && req.params.workspaceId) ||
-      (typeof req.query.workspaceId === 'string' && req.query.workspaceId) ||
-      (req.body && typeof req.body.workspaceId === 'string' && req.body.workspaceId) ||
-      req.authUser.defaultWorkspaceId;
+    const rawWorkspaceId = extractRequestedWorkspaceId(req);
+    if (!rawWorkspaceId) {
+      res.status(400).json({ error: 'Workspace context is required.' });
+      return;
+    }
 
     try {
       const role = await getUserWorkspaceRole(rawWorkspaceId, req.authUser.uid);
@@ -118,6 +139,7 @@ export function requireWorkspaceRole(requiredRole: UserRole) {
         });
         return;
       }
+      req.workspaceId = rawWorkspaceId;
       req.workspaceRole = role as UserRole;
       next();
     } catch (error) {
