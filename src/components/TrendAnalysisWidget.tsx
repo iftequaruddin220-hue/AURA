@@ -656,7 +656,7 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                     ]}
                     labelFormatter={(label) => `Period: ${label}`}
                   />
-                  <Bar dataKey="value" maxBarSize={64}>
+                  <Bar dataKey="value" maxBarSize={64} radius={[8, 8, 0, 0]}>
                     {comparisonChartData.map((entry, index) => (
                       <Cell key={`cell-${index}`} fill={entry.fill} />
                     ))}
@@ -684,7 +684,7 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                       activeMetric.name,
                     ]}
                   />
-                  <Bar dataKey="value" maxBarSize={48}>
+                  <Bar dataKey="value" maxBarSize={48} radius={[8, 8, 0, 0]}>
                     {timelineChartData.map((entry, index) => (
                       <Cell
                         key={`cell-timeline-${index}`}
