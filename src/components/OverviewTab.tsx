@@ -32,6 +32,7 @@ import {
 } from 'recharts';
 import { DatasetState, ActiveTab, MetricKPI, RawRow } from '../types';
 import {
+  AURA_CHART_COLORS,
   AURA_CHART_GRID,
   AURA_CHART_PALETTE,
   AURA_CHART_TOOLTIP,
@@ -423,7 +424,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   <AreaChart data={trendData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
                     <defs>
                       <linearGradient id="auraTrendFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#8b5cf6" stopOpacity={0.28} />
+                        <stop offset="0%" stopColor={AURA_CHART_COLORS.violet} stopOpacity={0.28} />
                         <stop offset="95%" stopColor="#8b5cf6" stopOpacity={0.015} />
                       </linearGradient>
                     </defs>
@@ -431,7 +432,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                     <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 11 }} dy={10} />
                     <YAxis axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
                     <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} {...AURA_CHART_TOOLTIP} />
-                    <Area type="monotone" dataKey="value" stroke="#7c3aed" strokeWidth={3} fill="url(#auraTrendFill)" activeDot={{ r: 5, fill: '#7c3aed', stroke: '#fff', strokeWidth: 2 }} />
+                    <Area type="monotone" dataKey="value" stroke={AURA_CHART_COLORS.primary} strokeWidth={2.75} fill="url(#auraTrendFill)" activeDot={{ r: 5, fill: AURA_CHART_COLORS.primary, stroke: '#fff', strokeWidth: 2 }} />
                   </AreaChart>
                 </ResponsiveContainer>
               ) : !dateColumn && segmentData.length > 0 ? (
@@ -440,8 +441,8 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                     <CartesianGrid {...AURA_CHART_GRID} />
                     <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} interval={0} angle={-12} textAnchor="end" height={44} tickFormatter={(v) => truncateAxisLabel(v, 14)} />
                     <YAxis axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
-                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 14, fontSize: 12 }} />
-                    <Bar dataKey="value" fill="#7c3aed" radius={[8, 8, 0, 0]} />
+                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} {...AURA_CHART_TOOLTIP} />
+                    <Bar dataKey="value" fill={AURA_CHART_COLORS.primary} radius={[8, 8, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               ) : (
