@@ -6,6 +6,7 @@ import 'dotenv/config';
 import { healthRouter } from './server/routes/healthRoutes.ts';
 import { aiRouter } from './server/routes/aiRoutes.ts';
 import { cleanupAbandonedUploads, workspaceRouter } from './server/routes/workspaceRoutes.ts';
+import { limitUnauthenticatedTraffic } from './server/middleware/rateLimit.ts';
 import { isDatabaseConfigured, pool } from './src/db/index.ts';
 
 function resolveRequestId(rawHeader: string | string[] | undefined): string {
@@ -27,9 +28,6 @@ export function createApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-
-  // Apply a small IP-based guard before authentication to limit abusive unauthenticated traffic.
-  app.use('/api/v1', limitUnauthenticatedTraffic);
 
   const isPreviewIframe = process.env.DISABLE_HMR === 'true' && !isProductionRuntime();
   const isProduction = isProductionRuntime();
@@ -90,6 +88,9 @@ export function createApp(): express.Express {
   });
 
   app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '2mb' }));
+
+  // Bound unauthenticated /api/v1 traffic before Firebase token verification.
+  app.use('/api/v1', limitUnauthenticatedTraffic);
 
   // Modular API routers
   app.use('/api', healthRouter);
