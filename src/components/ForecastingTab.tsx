@@ -23,6 +23,12 @@ import {
 import { DatasetState, ForecastDataPoint, ForecastModelMetadata } from '../types';
 import { generateTimeSeriesForecast } from '../lib/forecastingEngine';
 import { formatSmartNumber } from '../lib/dashboardVisualEngine';
+import {
+  AURA_CHART_COLORS,
+  AURA_CHART_GRID,
+  AURA_CHART_LEGEND_STYLE,
+  AURA_CHART_TOOLTIP,
+} from './charts/chartTheme';
 
 interface ForecastingTabProps {
   dataset: DatasetState;
@@ -63,15 +69,15 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
     const pt = payload[0].payload as ForecastDataPoint;
 
     return (
-      <div className="bg-[#1a1a1a] text-white p-3 border border-white/20 shadow-xl text-xs font-mono-space min-w-[200px] z-50">
-        <div className="font-bold text-amber-300 pb-1 mb-1.5 border-b border-white/10 flex justify-between">
+      <div className="min-w-[200px] rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-900 shadow-xl">
+        <div className="mb-1.5 flex justify-between border-b border-slate-100 pb-1 font-semibold text-slate-900">
           <span>{label}</span>
           <span>{pt.isForecast ? 'Projected' : 'Historical'}</span>
         </div>
         <div className="space-y-1">
           {pt.actual !== undefined && (
             <div className="flex justify-between">
-              <span className="text-white/60">Actual Value:</span>
+              <span className="text-slate-500">Actual Value:</span>
               <span className="font-bold">{formatSmartNumber(pt.actual, isCurrency)}</span>
             </div>
           )}
@@ -204,7 +210,7 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
       )}
 
       {/* Forecast Interactive Chart */}
-      <div className="bg-white border border-[#1a1a1a] p-6 space-y-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
         <div className="flex items-center justify-between pb-3 border-b border-[#e2e1de]">
           <div>
             <h3 className="text-sm font-bold font-mono-space text-[#1a1a1a]">
@@ -216,19 +222,20 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
           </div>
         </div>
 
-        <div className="h-80 w-full pt-4">
+        <div className="aura-recharts h-80 w-full min-w-0 pt-4">
           <ResponsiveContainer width="100%" height="100%">
             <ComposedChart data={points} margin={{ top: 10, right: 30, left: 10, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e1de" vertical={false} />
-              <XAxis dataKey="date" stroke="#1a1a1a" fontSize={10} tickLine={false} />
+              <CartesianGrid {...AURA_CHART_GRID} />
+              <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{ fill: AURA_CHART_COLORS.axis, fontSize: 11, fontWeight: 500 }} tickMargin={8} />
               <YAxis
-                stroke="#1a1a1a"
-                fontSize={10}
+                axisLine={false}
+                tick={{ fill: AURA_CHART_COLORS.axis, fontSize: 11, fontWeight: 500 }}
                 tickFormatter={(val) => formatSmartNumber(val, isCurrency)}
                 tickLine={false}
+                tickMargin={8}
               />
               <Tooltip content={<CustomForecastTooltip />} />
-              <Legend wrapperStyle={{ fontSize: 11, fontFamily: 'monospace' }} />
+              <Legend wrapperStyle={AURA_CHART_LEGEND_STYLE} />
 
               {/* Confidence Interval Upper Bound Area */}
               <Area
@@ -245,9 +252,9 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
                 type="monotone"
                 dataKey="actual"
                 name="Historical Actuals"
-                stroke="#1a1a1a"
+                stroke={AURA_CHART_COLORS.slate}
                 strokeWidth={2.5}
-                dot={{ r: 2.5, fill: '#1a1a1a' }}
+                dot={{ r: 2.5, fill: AURA_CHART_COLORS.slate, stroke: '#FFFFFF', strokeWidth: 1.5 }}
                 isAnimationActive={false}
               />
 
@@ -256,10 +263,10 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
                 type="monotone"
                 dataKey="forecast"
                 name="Projected Value"
-                stroke="#248a3d"
+                stroke={AURA_CHART_COLORS.teal}
                 strokeWidth={2.5}
-                strokeDasharray="4 4"
-                dot={{ r: 3, fill: '#248a3d' }}
+                strokeDasharray="5 4"
+                dot={{ r: 3, fill: AURA_CHART_COLORS.teal, stroke: '#FFFFFF', strokeWidth: 1.5 }}
                 isAnimationActive={false}
               />
             </ComposedChart>
