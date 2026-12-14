@@ -254,6 +254,19 @@ async function runTests() {
       `status=${unknownApiRes.status}`
     );
 
+    // Unauthenticated workspace API requests are IP-rate-limited before auth verification.
+    const preAuthRateLimitResponses = await Promise.all(
+      Array.from({ length: 61 }, () =>
+        fetch(`${baseUrl}/api/v1/workspaces`, {
+          headers: { 'X-Forwarded-For': '198.51.100.27' },
+        })
+      )
+    );
+    assert(
+      preAuthRateLimitResponses.some((response) => response.status === 429),
+      'Unauthenticated /api/v1 traffic is rate-limited by client IP before authentication'
+    );
+
     // Workspace header extraction & UID hash collision resistance & DB SSL/port & OpenAI timeout
     const wsFromHeader = extractRequestedWorkspaceId({
       headers: { 'x-workspace-id': 'ws-shared-999' },
