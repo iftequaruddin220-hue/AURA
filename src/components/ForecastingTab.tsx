@@ -83,7 +83,7 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
           )}
           {pt.forecast !== undefined && (
             <>
-              <div className="flex justify-between text-emerald-400">
+              <div className="flex justify-between text-emerald-700">
                 <span>Forecast:</span>
                 <span className="font-bold">{formatSmartNumber(pt.forecast, isCurrency)}</span>
               </div>
@@ -217,7 +217,7 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
               Historical Data vs Projected Trajectory with {confidenceLevel}% Uncertainty Interval
             </h3>
             <span className="text-[11px] text-[#1a1a1a]/60 font-mono-space">
-              Solid black = Observed historical baseline &bull; Emerald dashed = Projected trajectory &bull; Shaded = Confidence envelope
+              Slate = Observed history &bull; Teal dashed = Forecast &bull; Shaded = Uncertainty band
             </span>
           </div>
         </div>
@@ -243,7 +243,7 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
                 dataKey="upperBound"
                 name={`${confidenceLevel}% Upper Bound`}
                 stroke="none"
-                fill="#248a3d"
+                fill={AURA_CHART_COLORS.teal}
                 fillOpacity={0.12}
               />
 
