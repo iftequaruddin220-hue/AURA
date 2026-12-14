@@ -28,6 +28,9 @@ export function createApp(): express.Express {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  // Apply a small IP-based guard before authentication to limit abusive unauthenticated traffic.
+  app.use('/api/v1', limitUnauthenticatedTraffic);
+
   const isPreviewIframe = process.env.DISABLE_HMR === 'true' && !isProductionRuntime();
   const isProduction = isProductionRuntime();
 
