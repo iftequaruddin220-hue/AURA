@@ -111,7 +111,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
           <span>{item.name || label}</span>
           {item.sharePct !== undefined && <span>{item.sharePct}%</span>}
         </div>
-        <div className="space-y-1 text-white/90">
+        <div className={tokens.isDark ? "space-y-1 text-white/90" : "space-y-1 text-slate-700"}>
           {isScatter ? (
             <>
               <div className="flex justify-between gap-3">
@@ -264,11 +264,11 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Donut / Pie View
   if (config.type === 'donut') {
     return (
-      <div className="aura-recharts h-64 w-full min-w-0">
+      <div className={`aura-recharts ${tokens.isDark ? 'aura-recharts-dark' : ''} h-64 w-full min-w-0`}>
         <ResponsiveContainer width="100%" height="100%">
           <PieChart>
             <Tooltip content={<CustomTooltip />} />
-            {config.showLegend && <Legend wrapperStyle={AURA_CHART_LEGEND_STYLE} />}
+            {config.showLegend && <Legend wrapperStyle={tokens.isDark ? { ...AURA_CHART_LEGEND_STYLE, color: '#CBD5E1' } : AURA_CHART_LEGEND_STYLE} />}
             <Pie
               data={data}
               dataKey="value"
@@ -318,7 +318,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Stacked Bar Chart
   if (config.type === 'stacked-bar' && seriesKeys && seriesKeys.length > 0) {
     return (
-      <div className="aura-recharts h-64 w-full min-w-0">
+      <div className={`aura-recharts ${tokens.isDark ? 'aura-recharts-dark' : ''} h-64 w-full min-w-0`}>
         <ResponsiveContainer width="100%" height="100%">
           <BarChart
             data={data}
@@ -343,7 +343,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
               tick={{ fontSize: 10, fill: tokens.tickFill }}
             />
             <Tooltip content={<CustomTooltip />} />
-            {config.showLegend && <Legend wrapperStyle={AURA_CHART_LEGEND_STYLE} />}
+            {config.showLegend && <Legend wrapperStyle={tokens.isDark ? { ...AURA_CHART_LEGEND_STYLE, color: '#CBD5E1' } : AURA_CHART_LEGEND_STYLE} />}
             {seriesKeys.map((sKey, idx) => (
               <Bar
                 key={sKey}
@@ -362,7 +362,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Histogram
   if (config.type === 'histogram') {
     return (
-      <div className="aura-recharts h-64 w-full min-w-0">
+      <div className={`aura-recharts ${tokens.isDark ? 'aura-recharts-dark' : ''} h-64 w-full min-w-0`}>
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={data} margin={{ top: 15, right: 20, left: 0, bottom: 25 }} barCategoryGap={2}>
             <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
@@ -393,7 +393,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Horizontal Bar Chart
   if (config.type === 'horizontal-bar') {
     return (
-      <div className="aura-recharts h-64 w-full min-w-0">
+      <div className={`aura-recharts ${tokens.isDark ? 'aura-recharts-dark' : ''} h-64 w-full min-w-0`}>
         <ResponsiveContainer width="100%" height="100%">
           <BarChart
             layout="vertical"
@@ -448,7 +448,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Area / Line Chart
   if (config.type === 'area' || config.type === 'line') {
     return (
-      <div className="aura-recharts h-64 w-full min-w-0">
+      <div className={`aura-recharts ${tokens.isDark ? 'aura-recharts-dark' : ''} h-64 w-full min-w-0`}>
         <ResponsiveContainer width="100%" height="100%">
           {config.type === 'area' ? (
             <AreaChart
@@ -538,7 +538,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Scatter Plot (never cross-filters by synthetic "Point N" labels)
   if (config.type === 'scatter') {
     return (
-      <div className="aura-recharts h-64 w-full min-w-0">
+      <div className={`aura-recharts ${tokens.isDark ? 'aura-recharts-dark' : ''} h-64 w-full min-w-0`}>
         <ResponsiveContainer width="100%" height="100%">
           <ScatterChart margin={{ top: 20, right: 20, bottom: 20, left: 20 }}>
             <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
@@ -580,7 +580,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
 
   // Default: Column / Vertical Bar Chart
   return (
-    <div className="aura-recharts h-64 w-full min-w-0">
+    <div className={`aura-recharts ${tokens.isDark ? 'aura-recharts-dark' : ''} h-64 w-full min-w-0`}>
       <ResponsiveContainer width="100%" height="100%">
         <BarChart
           data={data}
