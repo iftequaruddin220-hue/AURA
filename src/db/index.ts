@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool, type PoolConfig } from 'pg';
@@ -6,6 +7,22 @@ import * as schema from './schema.ts';
 declare global {
   var _postgresPool: Pool | undefined;
 }
+
+export const TENANT_RLS_TABLES = [
+  'workspaces',
+  'workspace_members',
+  'datasets',
+  'dataset_chunks',
+  'dashboards',
+  'dashboard_versions',
+  'jobs',
+  'invitations',
+  'historical_baselines',
+  'connectors',
+  'saved_insights',
+  'audit_logs',
+  'ai_usage_ledger',
+] as const;
 
 export function isDatabaseConfigured(): boolean {
   return Boolean(
@@ -32,15 +49,29 @@ export function parseSqlPort(rawPort: string | undefined): number {
   return parsed;
 }
 
+export function resolveSqlCa(rawCa: string | undefined): string | undefined {
+  const trimmed = rawCa?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('-----BEGIN')) {
+    return trimmed.replace(/\\n/g, '\n');
+  }
+  try {
+    return fs.readFileSync(trimmed, 'utf8');
+  } catch (error) {
+    throw new Error('Invalid SQL_SSL_CA configuration: unable to read CA certificate.', { cause: error });
+  }
+}
+
 export function parseSqlSsl(
   rawSsl: string | undefined,
   rawRejectUnauthorized: string | undefined,
-  options?: { production?: boolean }
+  options?: { production?: boolean; rawCa?: string }
 ): PoolConfig['ssl'] {
   const production = options?.production ?? isProductionEnvironment();
   const normalized = (rawSsl || '').trim().toLowerCase();
   const rejectUnauthorizedExplicitFalse =
     (rawRejectUnauthorized || '').trim().toLowerCase() === 'false';
+  const ca = resolveSqlCa(options?.rawCa ?? process.env.SQL_SSL_CA);
 
   if (production) {
     if (
@@ -62,7 +93,6 @@ export function parseSqlSsl(
         'Invalid production database configuration: PostgreSQL TLS certificate verification (rejectUnauthorized=true) is mandatory in production.'
       );
     }
-    const ca = process.env.SQL_SSL_CA?.trim();
     return ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
   }
 
@@ -79,14 +109,15 @@ export function parseSqlSsl(
     return { rejectUnauthorized: false };
   }
   const rejectUnauthorized = !rejectUnauthorizedExplicitFalse;
-  const ca = process.env.SQL_SSL_CA?.trim();
   return ca ? { rejectUnauthorized, ca } : { rejectUnauthorized };
 }
 
 export function assertProductionDatabaseSecurity(env: NodeJS.ProcessEnv = process.env): void {
   if (!isProductionEnvironment(env)) return;
-  if (!isDatabaseConfigured()) return;
-  parseSqlSsl(env.SQL_SSL, env.SQL_SSL_REJECT_UNAUTHORIZED, { production: true });
+  parseSqlSsl(env.SQL_SSL, env.SQL_SSL_REJECT_UNAUTHORIZED, {
+    production: true,
+    rawCa: env.SQL_SSL_CA,
+  });
 }
 
 export function buildPoolConfig(): PoolConfig {
@@ -108,6 +139,7 @@ export function buildPoolConfig(): PoolConfig {
     database: process.env.SQL_DB_NAME,
     ssl: parseSqlSsl(process.env.SQL_SSL, process.env.SQL_SSL_REJECT_UNAUTHORIZED, {
       production: productionTls,
+      rawCa: process.env.SQL_SSL_CA,
     }),
     max: 10,
     idleTimeoutMillis: 30_000,
@@ -134,27 +166,69 @@ export type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /**
  * Executes a database transaction bound to the authenticated user's PostgreSQL RLS context
- * (`app.current_user_uid`) and drops superuser/BYPASSRLS privileges via `SET LOCAL ROLE aura_tenant_rls`
- * when the restricted role is present so tenant isolation is enforced directly at the SQL layer.
+ * (`app.current_user_uid`) and fails closed unless `SET LOCAL ROLE aura_tenant_rls` succeeds,
+ * ensuring superuser/BYPASSRLS privileges are always dropped and tenant RLS is enforced.
  */
 export async function withTenantTransaction<T>(
   userUid: string,
   fn: (tx: DbTransaction) => Promise<T>
 ): Promise<T> {
+  if (!userUid?.trim()) {
+    throw new Error('Tenant transaction requires an authenticated userUid.');
+  }
   return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT set_config('app.current_user_uid', ${userUid}, true)`);
-    await tx.execute(sql`
-      DO $$
-      BEGIN
-        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aura_tenant_rls') THEN
-          EXECUTE 'SET LOCAL ROLE aura_tenant_rls';
-        END IF;
-      EXCEPTION WHEN insufficient_privilege THEN
-        NULL;
-      END $$;
-    `);
+    await tx.execute(sql`SET LOCAL ROLE aura_tenant_rls`);
     return fn(tx);
   });
+}
+
+/**
+ * Verifies at SQL level that `aura_tenant_rls` exists without bypass privileges,
+ * all tenant tables enforce FORCE ROW LEVEL SECURITY, and the runtime database login can assume `aura_tenant_rls`.
+ */
+export async function verifyDatabaseRlsEnforcement(): Promise<{
+  roleValid: boolean;
+  canAssumeRole: boolean;
+  forcedTablesCount: number;
+  missingForcedTables: string[];
+}> {
+  const roleRes = await pool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+    `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'aura_tenant_rls' LIMIT 1`
+  );
+  const roleRow = roleRes.rows[0];
+  const roleValid = Boolean(roleRow && !roleRow.rolsuper && !roleRow.rolbypassrls);
+
+  const tablesRes = await pool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+    `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+     FROM pg_class c
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])`,
+    [[...TENANT_RLS_TABLES]]
+  );
+  const tableMap = new Map(tablesRes.rows.map((r) => [r.relname, r]));
+  const missingForcedTables = TENANT_RLS_TABLES.filter((name) => {
+    const info = tableMap.get(name);
+    return !info || !info.relrowsecurity || !info.relforcerowsecurity;
+  });
+
+  let canAssumeRole = false;
+  try {
+    await withTenantTransaction('__rls_probe__', async (tx) => {
+      const res = await tx.execute(sql`SELECT current_user AS active_role`);
+      const activeRole = (res.rows?.[0] as { active_role?: string } | undefined)?.active_role;
+      canAssumeRole = activeRole === 'aura_tenant_rls';
+    });
+  } catch {
+    canAssumeRole = false;
+  }
+
+  return {
+    roleValid,
+    canAssumeRole,
+    forcedTablesCount: TENANT_RLS_TABLES.length - missingForcedTables.length,
+    missingForcedTables,
+  };
 }
 
 export { pool };

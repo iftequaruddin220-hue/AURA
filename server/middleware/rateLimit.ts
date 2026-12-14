@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
+import rateLimit from 'express-rate-limit';
 import { and, eq, lt, sql } from 'drizzle-orm';
-import { db, isDatabaseConfigured } from '../../src/db/index.ts';
+import { db, isDatabaseConfigured, withTenantTransaction } from '../../src/db/index.ts';
 import { aiUsageLedger, rateLimitBuckets } from '../../src/db/schema.ts';
 import type { AuthRequest } from './auth.ts';
 
@@ -18,6 +19,43 @@ const preAuthIpWindows = new Map<string, { count: number; resetAt: number }>();
 const requestWindows = new Map<string, { count: number; resetAt: number }>();
 const apiV1Windows = new Map<string, { count: number; resetAt: number }>();
 const connectorProbeWindows = new Map<string, { count: number; resetAt: number }>();
+
+/**
+ * Recognized express-rate-limit guards for workspace API, AI endpoints, and production SPA file serving.
+ * Complements the PostgreSQL shared bucket limiter and pre-auth IP limiter.
+ */
+export const expressWorkspaceLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 240,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    code: 'IP_RATE_LIMIT_EXCEEDED',
+    error: 'Too many requests from this IP address. Please retry shortly.',
+  },
+});
+
+export const expressAiLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 60,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    code: 'AI_RATE_LIMIT_EXCEEDED',
+    error: 'AI request limit reached. Try again shortly.',
+  },
+});
+
+export const expressStaticLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 300,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    code: 'STATIC_RATE_LIMIT_EXCEEDED',
+    error: 'Too many page requests. Please retry shortly.',
+  },
+});
 
 function resolvePositiveLimit(raw: string | undefined, fallback: number): number {
   const parsed = Number(raw);
@@ -285,11 +323,27 @@ export function currentUsageMonthKey(now = new Date()): string {
   return now.toISOString().slice(0, 7);
 }
 
+export class AiUsageLedgerError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'AiUsageLedgerError';
+  }
+}
+
+export interface AiBudgetReservation {
+  workspaceId: string;
+  userUid: string;
+  monthKey: string;
+  reservedTokens: number;
+  settled: boolean;
+}
+
 /**
- * Checks whether a workspace has remaining monthly AI request & token budget in PostgreSQL.
+ * Checks whether a workspace has remaining monthly AI request & token budget inside RLS tenant context.
  */
 export async function checkWorkspaceAiBudget(
-  workspaceId: string
+  workspaceId: string,
+  userUid: string
 ): Promise<{ allowed: boolean; requestsCount: number; estimatedTokens: number; maxRequests: number; maxTokens: number }> {
   const quotas = getAiMonthlyQuotas();
   if (!isDatabaseConfigured()) {
@@ -301,14 +355,16 @@ export async function checkWorkspaceAiBudget(
     };
   }
   const monthKey = currentUsageMonthKey();
-  const [row] = await db
-    .select({
-      requestsCount: aiUsageLedger.requestsCount,
-      estimatedTokens: aiUsageLedger.estimatedTokens,
-    })
-    .from(aiUsageLedger)
-    .where(and(eq(aiUsageLedger.workspaceId, workspaceId), eq(aiUsageLedger.monthKey, monthKey)))
-    .limit(1);
+  const [row] = await withTenantTransaction(userUid, (tx) =>
+    tx
+      .select({
+        requestsCount: aiUsageLedger.requestsCount,
+        estimatedTokens: aiUsageLedger.estimatedTokens,
+      })
+      .from(aiUsageLedger)
+      .where(and(eq(aiUsageLedger.workspaceId, workspaceId), eq(aiUsageLedger.monthKey, monthKey)))
+      .limit(1)
+  );
 
   const requestsCount = row?.requestsCount ?? 0;
   const estimatedTokens = row?.estimatedTokens ?? 0;
@@ -321,11 +377,197 @@ export async function checkWorkspaceAiBudget(
 }
 
 /**
- * Atomically records AI request and token usage against the workspace's monthly budget ledger.
+ * Atomically checks and reserves 1 AI request (and optional estimated tokens) using a row-locked
+ * `SELECT ... FOR UPDATE` on `(workspace_id, month_key)` inside the tenant RLS transaction.
+ * Concurrent requests serialize cleanly on the ledger row so spending limits cannot be overrun.
+ */
+export async function reserveWorkspaceAiBudget(params: {
+  workspaceId: string;
+  userUid: string;
+  reservedTokens?: number;
+}): Promise<{
+  allowed: boolean;
+  requestsCount: number;
+  estimatedTokens: number;
+  maxRequests: number;
+  maxTokens: number;
+  reservation: AiBudgetReservation | null;
+}> {
+  const quotas = getAiMonthlyQuotas();
+  const safeReservedTokens = Math.max(0, Math.round(params.reservedTokens ?? 0));
+  const monthKey = currentUsageMonthKey();
+
+  if (!isDatabaseConfigured()) {
+    return {
+      allowed: true,
+      requestsCount: 1,
+      estimatedTokens: safeReservedTokens,
+      ...quotas,
+      reservation: null,
+    };
+  }
+
+  return withTenantTransaction(params.userUid, async (tx) => {
+    const id = `aiu-${crypto.randomBytes(6).toString('hex')}`;
+    await tx
+      .insert(aiUsageLedger)
+      .values({
+        id,
+        workspaceId: params.workspaceId,
+        monthKey,
+        requestsCount: 0,
+        estimatedTokens: 0,
+        updatedAt: new Date(),
+      })
+      .onConflictDoNothing({ target: [aiUsageLedger.workspaceId, aiUsageLedger.monthKey] });
+
+    const [locked] = await tx
+      .select({
+        id: aiUsageLedger.id,
+        requestsCount: aiUsageLedger.requestsCount,
+        estimatedTokens: aiUsageLedger.estimatedTokens,
+      })
+      .from(aiUsageLedger)
+      .where(and(eq(aiUsageLedger.workspaceId, params.workspaceId), eq(aiUsageLedger.monthKey, monthKey)))
+      .for('update')
+      .limit(1);
+
+    const currentRequests = locked?.requestsCount ?? 0;
+    const currentTokens = locked?.estimatedTokens ?? 0;
+
+    if (
+      currentRequests + 1 > quotas.maxRequests ||
+      currentTokens >= quotas.maxTokens ||
+      (safeReservedTokens > 0 && currentTokens + safeReservedTokens > quotas.maxTokens)
+    ) {
+      return {
+        allowed: false,
+        requestsCount: currentRequests,
+        estimatedTokens: currentTokens,
+        ...quotas,
+        reservation: null,
+      };
+    }
+
+    const [updated] = await tx
+      .update(aiUsageLedger)
+      .set({
+        requestsCount: sql`${aiUsageLedger.requestsCount} + 1`,
+        estimatedTokens: sql`${aiUsageLedger.estimatedTokens} + ${safeReservedTokens}`,
+        updatedAt: new Date(),
+      })
+      .where(eq(aiUsageLedger.id, locked.id))
+      .returning({
+        requestsCount: aiUsageLedger.requestsCount,
+        estimatedTokens: aiUsageLedger.estimatedTokens,
+      });
+
+    return {
+      allowed: true,
+      requestsCount: updated?.requestsCount ?? currentRequests + 1,
+      estimatedTokens: updated?.estimatedTokens ?? currentTokens + safeReservedTokens,
+      ...quotas,
+      reservation: {
+        workspaceId: params.workspaceId,
+        userUid: params.userUid,
+        monthKey,
+        reservedTokens: safeReservedTokens,
+        settled: false,
+      },
+    };
+  });
+}
+
+/**
+ * Reconciles an active pre-call AI budget reservation with actual provider token usage.
+ * Fails loudly via AiUsageLedgerError so quota accounting errors are never silently swallowed.
+ */
+export async function reconcileWorkspaceAiUsage(
+  reservation: AiBudgetReservation,
+  actualTotalTokens: number
+): Promise<{ requestsCount: number; estimatedTokens: number }> {
+  if (reservation.settled) {
+    return { requestsCount: 0, estimatedTokens: 0 };
+  }
+  const safeActual = Math.max(0, Math.round(actualTotalTokens));
+  const tokenDelta = safeActual - reservation.reservedTokens;
+  reservation.settled = true;
+
+  if (!isDatabaseConfigured()) {
+    return { requestsCount: 1, estimatedTokens: safeActual };
+  }
+
+  try {
+    return await withTenantTransaction(reservation.userUid, async (tx) => {
+      const [row] = await tx
+        .update(aiUsageLedger)
+        .set({
+          estimatedTokens: sql`GREATEST(0, ${aiUsageLedger.estimatedTokens} + ${tokenDelta})`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(aiUsageLedger.workspaceId, reservation.workspaceId),
+            eq(aiUsageLedger.monthKey, reservation.monthKey)
+          )
+        )
+        .returning({
+          requestsCount: aiUsageLedger.requestsCount,
+          estimatedTokens: aiUsageLedger.estimatedTokens,
+        });
+
+      if (!row) {
+        throw new AiUsageLedgerError('Workspace AI usage ledger reservation row was not found.');
+      }
+      return row;
+    });
+  } catch (error) {
+    reservation.settled = false;
+    if (error instanceof AiUsageLedgerError) throw error;
+    throw new AiUsageLedgerError('Failed to persist AI token usage reconciliation.', { cause: error });
+  }
+}
+
+/**
+ * Releases an unused pre-call AI reservation (e.g., request validation failure, AI unconfigured, or provider error).
+ */
+export async function releaseWorkspaceAiReservation(
+  reservation: AiBudgetReservation | null | undefined
+): Promise<void> {
+  if (!reservation || reservation.settled) return;
+  reservation.settled = true;
+  if (!isDatabaseConfigured()) return;
+
+  try {
+    await withTenantTransaction(reservation.userUid, async (tx) => {
+      await tx
+        .update(aiUsageLedger)
+        .set({
+          requestsCount: sql`GREATEST(0, ${aiUsageLedger.requestsCount} - 1)`,
+          estimatedTokens: sql`GREATEST(0, ${aiUsageLedger.estimatedTokens} - ${reservation.reservedTokens})`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(aiUsageLedger.workspaceId, reservation.workspaceId),
+            eq(aiUsageLedger.monthKey, reservation.monthKey)
+          )
+        );
+    });
+  } catch (error) {
+    reservation.settled = false;
+    throw new AiUsageLedgerError('Failed to release unused AI usage reservation.', { cause: error });
+  }
+}
+
+/**
+ * Atomically records AI request and token usage against the workspace's monthly budget ledger
+ * inside the caller's tenant RLS transaction.
  */
 export async function recordWorkspaceAiUsage(
   workspaceId: string,
-  tokensUsed: number
+  tokensUsed: number,
+  userUid: string
 ): Promise<{ requestsCount: number; estimatedTokens: number }> {
   if (!isDatabaseConfigured()) {
     return { requestsCount: 1, estimatedTokens: Math.max(0, Math.round(tokensUsed)) };
@@ -333,49 +575,60 @@ export async function recordWorkspaceAiUsage(
   const monthKey = currentUsageMonthKey();
   const safeTokens = Math.max(0, Math.round(tokensUsed));
   const id = `aiu-${crypto.randomBytes(6).toString('hex')}`;
-  const [row] = await db
-    .insert(aiUsageLedger)
-    .values({
-      id,
-      workspaceId,
-      monthKey,
-      requestsCount: 1,
-      estimatedTokens: safeTokens,
-      updatedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: [aiUsageLedger.workspaceId, aiUsageLedger.monthKey],
-      set: {
-        requestsCount: sql`${aiUsageLedger.requestsCount} + 1`,
-        estimatedTokens: sql`${aiUsageLedger.estimatedTokens} + ${safeTokens}`,
-        updatedAt: new Date(),
-      },
-    })
-    .returning({
-      requestsCount: aiUsageLedger.requestsCount,
-      estimatedTokens: aiUsageLedger.estimatedTokens,
+  try {
+    return await withTenantTransaction(userUid, async (tx) => {
+      const [row] = await tx
+        .insert(aiUsageLedger)
+        .values({
+          id,
+          workspaceId,
+          monthKey,
+          requestsCount: 1,
+          estimatedTokens: safeTokens,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: [aiUsageLedger.workspaceId, aiUsageLedger.monthKey],
+          set: {
+            requestsCount: sql`${aiUsageLedger.requestsCount} + 1`,
+            estimatedTokens: sql`${aiUsageLedger.estimatedTokens} + ${safeTokens}`,
+            updatedAt: new Date(),
+          },
+        })
+        .returning({
+          requestsCount: aiUsageLedger.requestsCount,
+          estimatedTokens: aiUsageLedger.estimatedTokens,
+        });
+      return {
+        requestsCount: row?.requestsCount ?? 1,
+        estimatedTokens: row?.estimatedTokens ?? safeTokens,
+      };
     });
-  return {
-    requestsCount: row?.requestsCount ?? 1,
-    estimatedTokens: row?.estimatedTokens ?? safeTokens,
-  };
+  } catch (error) {
+    throw new AiUsageLedgerError('Failed to record workspace AI usage.', { cause: error });
+  }
+}
+
+export interface AiBudgetAwareRequest extends AuthRequest {
+  aiBudgetReservation?: AiBudgetReservation | null;
 }
 
 /**
- * Express middleware enforcing persistent monthly workspace AI usage & token quotas before invoking AI routes.
+ * Express middleware atomically reserving persistent monthly workspace AI quota BEFORE invoking AI routes.
  */
 export async function enforceAiUsageBudget(
-  req: AuthRequest,
+  req: AiBudgetAwareRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> {
   const workspaceId = req.workspaceId;
-  if (!workspaceId || !isDatabaseConfigured()) {
+  const userUid = req.authUser?.uid;
+  if (!workspaceId || !userUid || !isDatabaseConfigured()) {
     next();
     return;
   }
   try {
-    const budget = await checkWorkspaceAiBudget(workspaceId);
+    const budget = await reserveWorkspaceAiBudget({ workspaceId, userUid });
     if (!budget.allowed) {
       res.status(429).json({
         code: 'AI_USAGE_BUDGET_EXCEEDED',
@@ -383,10 +636,14 @@ export async function enforceAiUsageBudget(
       });
       return;
     }
+    req.aiBudgetReservation = budget.reservation;
     next();
   } catch (error) {
-    console.error('Failed to verify workspace AI budget:', error instanceof Error ? error.message : 'Unknown error');
-    res.status(503).json({ error: 'Unable to verify workspace AI usage quota. Retry shortly.' });
+    console.error('Failed to reserve workspace AI budget:', error instanceof Error ? error.message : 'Unknown error');
+    res.status(503).json({
+      code: 'AI_USAGE_LEDGER_UNAVAILABLE',
+      error: 'Unable to verify workspace AI usage quota. Retry shortly.',
+    });
   }
 }
 

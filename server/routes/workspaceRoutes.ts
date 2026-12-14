@@ -33,6 +33,7 @@ import type { UserRole } from '../../src/types.ts';
 import { AuthRequest, hasMinimumRole, requireAuth } from '../middleware/auth.ts';
 import {
   enforceSharedWorkspaceRateLimit,
+  expressWorkspaceLimiter,
   limitConnectorProbeTraffic,
   limitPreAuthIpTraffic,
   limitWorkspaceApiTraffic,
@@ -44,12 +45,14 @@ import { probeConnector } from '../services/connectorProbeService.ts';
 export const workspaceRouter = Router();
 
 // Pre-auth IP throttling runs BEFORE Firebase token verification to block unauthenticated/forged-token floods.
+workspaceRouter.use(expressWorkspaceLimiter);
 workspaceRouter.use(limitPreAuthIpTraffic);
 workspaceRouter.use(requireAuth);
 workspaceRouter.use(limitWorkspaceApiTraffic);
 workspaceRouter.use(enforceSharedWorkspaceRateLimit);
 
 const MAX_CHUNK_BYTE_SIZE = 1_500_000;
+const MAX_CHUNKS_PER_PAGE = 16;
 const ABANDONED_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000;
 
 function resolveQuotaLimit(envValue: string | undefined, fallback: number): number {
@@ -66,11 +69,17 @@ export function resolveMaxDatasetRowCount(): number {
 }
 
 export function resolveMaxWorkspaceStorageBytes(): number {
-  return resolveQuotaLimit(process.env.MAX_WORKSPACE_STORAGE_BYTES, MAX_WORKSPACE_STORAGE_BYTES);
+  return Math.min(
+    MAX_WORKSPACE_STORAGE_BYTES,
+    resolveQuotaLimit(process.env.MAX_WORKSPACE_STORAGE_BYTES, MAX_WORKSPACE_STORAGE_BYTES)
+  );
 }
 
 export function resolveMaxInMemoryDatasetBytes(): number {
-  return resolveQuotaLimit(process.env.MAX_IN_MEMORY_DATASET_BYTES, MAX_IN_MEMORY_DATASET_BYTES);
+  return Math.min(
+    MAX_IN_MEMORY_DATASET_BYTES,
+    resolveQuotaLimit(process.env.MAX_IN_MEMORY_DATASET_BYTES, MAX_IN_MEMORY_DATASET_BYTES)
+  );
 }
 
 export function parsePagination(
@@ -159,45 +168,72 @@ async function getWorkspaceUsedStorageBytes(
 }
 
 /**
- * Removes abandoned UPLOADING staged datasets older than maxAgeMs (cascades to dataset_chunks).
+ * Removes abandoned UPLOADING staged datasets older than maxAgeMs (cascades to dataset_chunks)
+ * via SECURITY DEFINER helper compatible with FORCE ROW LEVEL SECURITY.
  */
 export async function cleanupAbandonedUploads(maxAgeMs = ABANDONED_UPLOAD_TTL_MS): Promise<number> {
   const cutoff = new Date(Date.now() - Math.max(1000, maxAgeMs));
-  const deleted = await db
-    .delete(datasets)
-    .where(and(eq(datasets.uploadState, 'UPLOADING'), lt(datasets.updatedAt, cutoff)))
-    .returning({ id: datasets.id });
-  return deleted.length;
+  const res = await db.execute(
+    sql`SELECT public.aura_cleanup_abandoned_uploads(${cutoff.toISOString()}::timestamp) AS deleted_count`
+  );
+  const row = res.rows?.[0] as { deleted_count?: number | string } | undefined;
+  return Number(row?.deleted_count ?? 0);
+}
+
+async function getUserWorkspaceRoleInTx(
+  tx: DbTransaction,
+  workspaceId: string,
+  userUid: string
+): Promise<UserRole | null> {
+  const [ws] = await tx
+    .select({ ownerUid: workspaces.ownerUid })
+    .from(workspaces)
+    .where(eq(workspaces.id, workspaceId))
+    .limit(1);
+  if (!ws) return null;
+  if (ws.ownerUid === userUid) return 'Owner';
+
+  const [member] = await tx
+    .select({ role: workspaceMembers.role })
+    .from(workspaceMembers)
+    .where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.userUid, userUid)))
+    .limit(1);
+
+  return member?.role ? toUserRole(member.role) : null;
 }
 
 async function getAccessibleWorkspaceIds(userUid: string): Promise<string[]> {
-  const owned = await db
-    .select({ id: workspaces.id })
-    .from(workspaces)
-    .where(eq(workspaces.ownerUid, userUid));
-  const memberOf = await db
-    .select({ workspaceId: workspaceMembers.workspaceId })
-    .from(workspaceMembers)
-    .where(eq(workspaceMembers.userUid, userUid));
-  return Array.from(new Set([...owned.map((w) => w.id), ...memberOf.map((m) => m.workspaceId)]));
+  return withTenantTransaction(userUid, async (tx) => {
+    const owned = await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.ownerUid, userUid));
+    const memberOf = await tx
+      .select({ workspaceId: workspaceMembers.workspaceId })
+      .from(workspaceMembers)
+      .where(eq(workspaceMembers.userUid, userUid));
+    return Array.from(new Set([...owned.map((w) => w.id), ...memberOf.map((m) => m.workspaceId)]));
+  });
 }
 
 /**
  * Returns only workspace IDs where the user holds Admin or Owner privileges.
  */
 async function getAdminWorkspaceIds(userUid: string): Promise<string[]> {
-  const owned = await db
-    .select({ id: workspaces.id })
-    .from(workspaces)
-    .where(eq(workspaces.ownerUid, userUid));
-  const adminMemberships = await db
-    .select({ workspaceId: workspaceMembers.workspaceId, role: workspaceMembers.role })
-    .from(workspaceMembers)
-    .where(eq(workspaceMembers.userUid, userUid));
-  const eligibleMembers = adminMemberships
-    .filter((m) => hasMinimumRole(m.role, 'Admin'))
-    .map((m) => m.workspaceId);
-  return Array.from(new Set([...owned.map((w) => w.id), ...eligibleMembers]));
+  return withTenantTransaction(userUid, async (tx) => {
+    const owned = await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.ownerUid, userUid));
+    const adminMemberships = await tx
+      .select({ workspaceId: workspaceMembers.workspaceId, role: workspaceMembers.role })
+      .from(workspaceMembers)
+      .where(eq(workspaceMembers.userUid, userUid));
+    const eligibleMembers = adminMemberships
+      .filter((m) => hasMinimumRole(m.role, 'Admin'))
+      .map((m) => m.workspaceId);
+    return Array.from(new Set([...owned.map((w) => w.id), ...eligibleMembers]));
+  });
 }
 
 function sha256Hex(value: string): string {
@@ -217,19 +253,31 @@ function toUserRole(role: string | null | undefined): UserRole {
 workspaceRouter.get('/auth/me', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    const [userWorkspaces, memberships] = await Promise.all([
-      wsIds.length ? db.select().from(workspaces).where(inArray(workspaces.id, wsIds)) : Promise.resolve([]),
-      wsIds.length
-        ? db
-            .select({
-              workspaceId: workspaceMembers.workspaceId,
-              role: workspaceMembers.role,
-            })
-            .from(workspaceMembers)
-            .where(and(eq(workspaceMembers.userUid, user.uid), inArray(workspaceMembers.workspaceId, wsIds)))
-        : Promise.resolve([]),
-    ]);
+    const { userWorkspaces, memberships } = await withTenantTransaction(user.uid, async (tx) => {
+      const owned = await tx
+        .select({ id: workspaces.id })
+        .from(workspaces)
+        .where(eq(workspaces.ownerUid, user.uid));
+      const memberOf = await tx
+        .select({ workspaceId: workspaceMembers.workspaceId })
+        .from(workspaceMembers)
+        .where(eq(workspaceMembers.userUid, user.uid));
+      const wsIds = Array.from(new Set([...owned.map((w) => w.id), ...memberOf.map((m) => m.workspaceId)]));
+      if (!wsIds.length) {
+        return { userWorkspaces: [], memberships: [] };
+      }
+      const [wsRows, memberRows] = await Promise.all([
+        tx.select().from(workspaces).where(inArray(workspaces.id, wsIds)),
+        tx
+          .select({
+            workspaceId: workspaceMembers.workspaceId,
+            role: workspaceMembers.role,
+          })
+          .from(workspaceMembers)
+          .where(and(eq(workspaceMembers.userUid, user.uid), inArray(workspaceMembers.workspaceId, wsIds))),
+      ]);
+      return { userWorkspaces: wsRows, memberships: memberRows };
+    });
 
     const membershipMap = new Map<string, UserRole>();
     for (const m of memberships) {
@@ -310,7 +358,7 @@ workspaceRouter.post('/workspaces', async (req: AuthRequest, res) => {
   const maxWorkspaces = resolveQuotaLimit(process.env.MAX_WORKSPACES_PER_USER, 20);
 
   try {
-    const created = await db.transaction(async (tx) => {
+    const created = await withTenantTransaction(user.uid, async (tx) => {
       const [{ count }] = await tx
         .select({ count: sql<number>`count(*)::int` })
         .from(workspaces)
@@ -441,7 +489,18 @@ export async function upsertWorkspaceDatasetAtomic(params: {
   const finalChecksum = isChunked ? parsed.checksum ?? null : sha256Hex(serializedInline);
   const now = new Date();
 
-  await db.transaction(async (tx) => {
+  await withTenantTransaction(actorUid, async (tx) => {
+    // Global lock order: workspaces -> datasets, serializing concurrent storage quota checks.
+    const [lockedWs] = await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, workspaceId))
+      .for('update')
+      .limit(1);
+    if (!lockedWs) {
+      throw new CrossTenantWriteConflictError('DATASET');
+    }
+
     const updateValues = {
       filename: parsed.filename,
       rowCount: effectiveRowCount,
@@ -602,99 +661,135 @@ workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
 workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [record] = await db
-      .select()
-      .from(datasets)
-      .where(eq(datasets.id, req.params.id))
-      .limit(1);
-
-    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
-
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role) {
-      await recordServerAuditLog({
-        workspaceId: record.workspaceId,
-        actorUid: user.uid,
-        actorEmail: user.email,
-        actorRole: user.role,
-        action: 'CROSS_TENANT_ACCESS_DENIED',
-        targetType: 'DATASET',
-        targetId: record.id,
-        details: 'Blocked unauthorized attempt to read dataset outside user workspaces.',
-        status: 'BLOCKED',
-      });
-      return res.status(403).json({ error: 'Forbidden: dataset belongs to another tenant workspace.' });
-    }
-
-    if (record.uploadState !== 'READY') {
-      return res.status(409).json({
-        error: `Dataset is not ready for reading (uploadState=${record.uploadState}).`,
-        uploadState: record.uploadState,
-      });
-    }
-
     const includeRows = req.query.includeRows !== 'false';
+    const maxInMemoryBytes = resolveMaxInMemoryDatasetBytes();
 
-    if (record.storageMode === 'CHUNKED_DB') {
+    const payload = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select()
+        .from(datasets)
+        .where(eq(datasets.id, req.params.id))
+        .limit(1);
+
+      if (!record) return { kind: 'NOT_FOUND' as const };
+
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      if (!role) return { kind: 'FORBIDDEN' as const, record };
+
+      if (record.uploadState !== 'READY') {
+        return { kind: 'NOT_READY' as const, uploadState: record.uploadState };
+      }
+
       if (!includeRows) {
         const restoredMeta = deserializeDatasetFromServer(record.payloadJson, {
           id: record.id,
           reassembledRows: [],
         });
-        if (!restoredMeta) {
-          return res.status(500).json({ error: 'Stored dataset metadata could not be restored.' });
-        }
-        return res.json({
-          ...restoredMeta,
-          storageMode: record.storageMode,
-          chunkCount: record.chunkCount,
-          totalRowCount: record.rowCount,
-          rowsPaginated: true,
-        });
+        if (!restoredMeta) return { kind: 'CORRUPT' as const };
+        return {
+          kind: 'OK' as const,
+          body: {
+            ...restoredMeta,
+            storageMode: record.storageMode,
+            chunkCount: record.chunkCount,
+            totalRowCount: record.rowCount,
+            rowsPaginated: record.storageMode === 'CHUNKED_DB',
+          },
+        };
       }
 
-      const maxInMemoryBytes = resolveMaxInMemoryDatasetBytes();
-      const [chunkSizeCheck] = await withTenantTransaction(user.uid, async (tx) =>
-        tx
+      if (record.storageMode === 'CHUNKED_DB') {
+        const [chunkSizeCheck] = await tx
           .select({ totalBytes: sql<number>`coalesce(sum(${datasetChunks.byteSize}), 0)::bigint` })
           .from(datasetChunks)
-          .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
-      );
+          .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)));
 
-      if (Number(chunkSizeCheck?.totalBytes ?? 0) > maxInMemoryBytes) {
-        return res.status(413).json({
-          code: 'USE_PAGINATED_CHUNKS',
-          error: `Dataset size (${chunkSizeCheck?.totalBytes ?? 0} bytes) exceeds single-response memory cap (${maxInMemoryBytes} bytes). Fetch pages via /api/v1/datasets/${record.id}/chunks.`,
-          chunkEndpoint: `/api/v1/datasets/${record.id}/chunks`,
-          chunkCount: record.chunkCount,
-          totalRowCount: record.rowCount,
-        });
-      }
+        const totalChunkBytes = Number(chunkSizeCheck?.totalBytes ?? 0);
+        if (totalChunkBytes > maxInMemoryBytes) {
+          return {
+            kind: 'TOO_LARGE_CHUNKED' as const,
+            record,
+            totalBytes: totalChunkBytes,
+          };
+        }
 
-      const chunks = await withTenantTransaction(user.uid, async (tx) =>
-        tx
+        const chunks = await tx
           .select({ rowsJson: datasetChunks.rowsJson })
           .from(datasetChunks)
           .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
-          .orderBy(asc(datasetChunks.chunkIndex))
-      );
+          .orderBy(asc(datasetChunks.chunkIndex));
 
-      const reassembledRows = chunks.flatMap((c) => (Array.isArray(c.rowsJson) ? c.rowsJson : []));
-      const restored = deserializeDatasetFromServer(record.payloadJson, {
-        id: record.id,
-        reassembledRows,
-      });
-      if (!restored) {
-        return res.status(500).json({ error: 'Stored dataset payload could not be restored.' });
+        const reassembledRows = chunks.flatMap((c) => (Array.isArray(c.rowsJson) ? c.rowsJson : []));
+        const restored = deserializeDatasetFromServer(record.payloadJson, {
+          id: record.id,
+          reassembledRows,
+        });
+        if (!restored) return { kind: 'CORRUPT' as const };
+
+        const responseBytes = Buffer.byteLength(JSON.stringify(restored), 'utf8');
+        if (responseBytes > maxInMemoryBytes) {
+          return {
+            kind: 'TOO_LARGE_CHUNKED' as const,
+            record,
+            totalBytes: responseBytes,
+          };
+        }
+
+        return { kind: 'OK' as const, body: restored };
       }
-      return res.json(restored);
-    }
 
-    const restored = deserializeDatasetFromServer(record.payloadJson, { id: record.id });
-    if (!restored) {
+      const restored = deserializeDatasetFromServer(record.payloadJson, { id: record.id });
+      if (!restored) return { kind: 'CORRUPT' as const };
+
+      const inlineResponseBytes = Math.max(
+        Number(record.expectedByteSize || 0),
+        Buffer.byteLength(JSON.stringify(restored), 'utf8')
+      );
+      if (inlineResponseBytes > maxInMemoryBytes) {
+        return {
+          kind: 'TOO_LARGE_INLINE' as const,
+          record,
+          totalBytes: inlineResponseBytes,
+        };
+      }
+
+      return { kind: 'OK' as const, body: restored };
+    });
+
+    if (payload.kind === 'NOT_FOUND') {
+      return res.status(404).json({ error: 'Dataset not found.' });
+    }
+    if (payload.kind === 'FORBIDDEN') {
+      return res.status(403).json({ error: 'Forbidden: dataset belongs to another tenant workspace.' });
+    }
+    if (payload.kind === 'NOT_READY') {
+      return res.status(409).json({
+        error: `Dataset is not ready for reading (uploadState=${payload.uploadState}).`,
+        uploadState: payload.uploadState,
+      });
+    }
+    if (payload.kind === 'TOO_LARGE_CHUNKED') {
+      return res.status(413).json({
+        code: 'USE_PAGINATED_CHUNKS',
+        error: `Dataset size (${payload.totalBytes} bytes) exceeds single-response memory cap (${maxInMemoryBytes} bytes). Fetch pages via /api/v1/datasets/${payload.record.id}/chunks.`,
+        chunkEndpoint: `/api/v1/datasets/${payload.record.id}/chunks`,
+        chunkCount: payload.record.chunkCount,
+        totalRowCount: payload.record.rowCount,
+      });
+    }
+    if (payload.kind === 'TOO_LARGE_INLINE') {
+      return res.status(413).json({
+        code: 'RESPONSE_LIMIT_EXCEEDED',
+        error: `Dataset size (${payload.totalBytes} bytes) exceeds single-response memory cap (${maxInMemoryBytes} bytes). Re-save as CHUNKED_DB or pass ?includeRows=false for metadata.`,
+        maxBytes: maxInMemoryBytes,
+        totalRowCount: payload.record.rowCount,
+      });
+    }
+    if (payload.kind === 'CORRUPT') {
       return res.status(500).json({ error: 'Stored dataset payload could not be restored.' });
     }
-    res.json(restored);
+
+    res.json(payload.body);
   } catch (error) {
     console.error('Failed to fetch dataset:', error);
     res.status(500).json({ error: 'Failed to load dataset.' });
@@ -704,36 +799,34 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
 workspaceRouter.get('/datasets/:id/chunks', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [record] = await db
-      .select({
-        id: datasets.id,
-        workspaceId: datasets.workspaceId,
-        uploadState: datasets.uploadState,
-        chunkCount: datasets.chunkCount,
-      })
-      .from(datasets)
-      .where(eq(datasets.id, req.params.id))
-      .limit(1);
-
-    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
-
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role) {
-      return res.status(403).json({ error: 'Forbidden: dataset belongs to another tenant workspace.' });
-    }
-    if (record.uploadState !== 'READY') {
-      return res.status(409).json({
-        error: `Dataset chunks are not ready for reading (uploadState=${record.uploadState}).`,
-      });
-    }
-
     const rawOffset = typeof req.query.chunkOffset === 'string' ? Number(req.query.chunkOffset) : 0;
     const rawLimit = typeof req.query.chunkLimit === 'string' ? Number(req.query.chunkLimit) : 10;
     const chunkOffset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
-    const chunkLimit = Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 25) : 10;
+    const chunkLimit =
+      Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MAX_CHUNKS_PER_PAGE) : 10;
+    const maxPageBytes = resolveMaxInMemoryDatasetBytes();
 
-    const rows = await withTenantTransaction(user.uid, async (tx) =>
-      tx
+    const result = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select({
+          id: datasets.id,
+          workspaceId: datasets.workspaceId,
+          uploadState: datasets.uploadState,
+          chunkCount: datasets.chunkCount,
+        })
+        .from(datasets)
+        .where(eq(datasets.id, req.params.id))
+        .limit(1);
+
+      if (!record) return { kind: 'NOT_FOUND' as const };
+
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      if (!role) return { kind: 'FORBIDDEN' as const };
+      if (record.uploadState !== 'READY') {
+        return { kind: 'NOT_READY' as const, uploadState: record.uploadState };
+      }
+
+      const rows = await tx
         .select({
           chunkIndex: datasetChunks.chunkIndex,
           rowCount: datasetChunks.rowCount,
@@ -744,25 +837,53 @@ workspaceRouter.get('/datasets/:id/chunks', async (req: AuthRequest, res) => {
         .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
         .orderBy(asc(datasetChunks.chunkIndex))
         .limit(chunkLimit + 1)
-        .offset(chunkOffset)
-    );
+        .offset(chunkOffset);
 
-    const hasMore = rows.length > chunkLimit;
-    const page = hasMore ? rows.slice(0, chunkLimit) : rows;
+      const page: typeof rows = [];
+      let pageBytes = 0;
+      for (const row of rows) {
+        if (page.length >= chunkLimit) break;
+        const measuredBytes =
+          row.byteSize > 0 ? row.byteSize : Buffer.byteLength(JSON.stringify(row.rowsJson ?? []), 'utf8');
+        if (page.length > 0 && pageBytes + measuredBytes > maxPageBytes) {
+          break;
+        }
+        page.push(row);
+        pageBytes += measuredBytes;
+      }
 
-    res.json({
-      datasetId: record.id,
-      totalChunks: record.chunkCount,
-      chunkOffset,
-      chunkLimit,
-      hasMore,
-      chunks: page.map((c) => ({
-        chunkIndex: c.chunkIndex,
-        rowCount: c.rowCount,
-        byteSize: c.byteSize,
-        rows: Array.isArray(c.rowsJson) ? c.rowsJson : [],
-      })),
+      const hasMore = rows.length > page.length;
+      return {
+        kind: 'OK' as const,
+        body: {
+          datasetId: record.id,
+          totalChunks: record.chunkCount,
+          chunkOffset,
+          chunkLimit,
+          hasMore,
+          chunks: page.map((c) => ({
+            chunkIndex: c.chunkIndex,
+            rowCount: c.rowCount,
+            byteSize: c.byteSize,
+            rows: Array.isArray(c.rowsJson) ? c.rowsJson : [],
+          })),
+        },
+      };
     });
+
+    if (result.kind === 'NOT_FOUND') {
+      return res.status(404).json({ error: 'Dataset not found.' });
+    }
+    if (result.kind === 'FORBIDDEN') {
+      return res.status(403).json({ error: 'Forbidden: dataset belongs to another tenant workspace.' });
+    }
+    if (result.kind === 'NOT_READY') {
+      return res.status(409).json({
+        error: `Dataset chunks are not ready for reading (uploadState=${result.uploadState}).`,
+      });
+    }
+
+    res.json(result.body);
   } catch (error) {
     console.error('Failed to stream dataset chunks:', error);
     res.status(500).json({ error: 'Failed to load dataset chunks.' });
@@ -868,7 +989,23 @@ export async function saveDatasetChunkLocked(params: {
   const maxDatasetRows = resolveMaxDatasetRowCount();
   const maxWorkspaceStorageBytes = resolveMaxWorkspaceStorageBytes();
 
-  return db.transaction(async (tx) => {
+  return withTenantTransaction(params.actorUid, async (tx) => {
+    const [dsMeta] = await tx
+      .select({ workspaceId: datasets.workspaceId })
+      .from(datasets)
+      .where(eq(datasets.id, params.datasetId))
+      .limit(1);
+
+    if (!dsMeta) return { status: 404, body: { error: 'Dataset not found.' } };
+
+    // Global lock order: workspaces -> datasets, serializing concurrent quota reservations.
+    await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, dsMeta.workspaceId))
+      .for('update')
+      .limit(1);
+
     const [record] = await tx
       .select()
       .from(datasets)
@@ -878,7 +1015,7 @@ export async function saveDatasetChunkLocked(params: {
 
     if (!record) return { status: 404, body: { error: 'Dataset not found.' } };
 
-    const role = await getUserWorkspaceRole(record.workspaceId, params.actorUid);
+    const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, params.actorUid);
     if (!role || !hasMinimumRole(role, 'Analyst')) {
       return {
         status: 403,
@@ -1045,7 +1182,23 @@ export async function finalizeDatasetUploadLocked(params: {
   const maxDatasetRows = resolveMaxDatasetRowCount();
   const maxWorkspaceStorageBytes = resolveMaxWorkspaceStorageBytes();
 
-  return db.transaction(async (tx) => {
+  return withTenantTransaction(params.actorUid, async (tx) => {
+    const [dsMeta] = await tx
+      .select({ workspaceId: datasets.workspaceId })
+      .from(datasets)
+      .where(eq(datasets.id, params.datasetId))
+      .limit(1);
+
+    if (!dsMeta) return { status: 404, body: { error: 'Dataset not found.' } };
+
+    // Global lock order: workspaces -> datasets.
+    await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, dsMeta.workspaceId))
+      .for('update')
+      .limit(1);
+
     const [record] = await tx
       .select()
       .from(datasets)
@@ -1055,7 +1208,7 @@ export async function finalizeDatasetUploadLocked(params: {
 
     if (!record) return { status: 404, body: { error: 'Dataset not found.' } };
 
-    const role = await getUserWorkspaceRole(record.workspaceId, params.actorUid);
+    const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, params.actorUid);
     if (!role || !hasMinimumRole(role, 'Analyst')) {
       return {
         status: 403,
@@ -1254,15 +1407,19 @@ workspaceRouter.post('/datasets/:id/finalize', async (req: AuthRequest, res) => 
 workspaceRouter.delete('/datasets/:id', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [record] = await db.select().from(datasets).where(eq(datasets.id, req.params.id)).limit(1);
-    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
+    const result = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select()
+        .from(datasets)
+        .where(eq(datasets.id, req.params.id))
+        .limit(1);
+      if (!record) return { kind: 'NOT_FOUND' as const };
 
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Admin')) {
-      return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to delete datasets.' });
-    }
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      if (!role || !hasMinimumRole(role, 'Admin')) {
+        return { kind: 'FORBIDDEN' as const };
+      }
 
-    await withTenantTransaction(user.uid, async (tx) => {
       await tx
         .delete(datasets)
         .where(and(eq(datasets.id, record.id), eq(datasets.workspaceId, record.workspaceId)));
@@ -1279,7 +1436,13 @@ workspaceRouter.delete('/datasets/:id', async (req: AuthRequest, res) => {
         },
         { tx, required: true }
       );
+      return { kind: 'OK' as const };
     });
+
+    if (result.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Dataset not found.' });
+    if (result.kind === 'FORBIDDEN') {
+      return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to delete datasets.' });
+    }
 
     res.json({ success: true });
   } catch (error) {
@@ -1349,149 +1512,151 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
     }
 
     jobId = `job-${crypto.randomBytes(6).toString('hex')}`;
-    await db.insert(jobs).values({
-      id: jobId,
-      workspaceId,
-      ownerUid: user.uid,
-      jobType: parsed.data.jobType,
-      status: 'RUNNING',
-      progressPct: 25,
-      payloadJson: { datasetId: parsed.data.datasetId || null, executionMode: 'SYNCHRONOUS' },
-    });
-
-    const wsDatasets = await db
-      .select({
-        id: datasets.id,
-        filename: datasets.filename,
-        rowCount: datasets.rowCount,
-        columnCount: datasets.columnCount,
-        schemaJson: datasets.schemaJson,
+    await withTenantTransaction(user.uid, (tx) =>
+      tx.insert(jobs).values({
+        id: jobId!,
+        workspaceId,
+        ownerUid: user.uid,
+        jobType: parsed.data.jobType,
+        status: 'RUNNING',
+        progressPct: 25,
+        payloadJson: { datasetId: parsed.data.datasetId || null, executionMode: 'SYNCHRONOUS' },
       })
-      .from(datasets)
-      .where(
-        parsed.data.datasetId
-          ? and(
-              eq(datasets.workspaceId, workspaceId),
-              eq(datasets.id, parsed.data.datasetId),
-              eq(datasets.uploadState, 'READY')
-            )
-          : and(eq(datasets.workspaceId, workspaceId), eq(datasets.uploadState, 'READY'))
-      );
-
-    const totalRows = wsDatasets.reduce((acc, d) => acc + d.rowCount, 0);
-    let resultPayload: Record<string, unknown>;
-
-    if (parsed.data.jobType === 'BASELINE_SNAPSHOT') {
-      const capturedBaselineIds: string[] = [];
-      for (const ds of wsDatasets) {
-        const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
-        const columnStats = profiles.map((p) => ({
-          name: String(p.name || 'unknown'),
-          inferredType: String(p.inferredType || 'string'),
-          nullPercentage: Number(p.nullPercentage) || 0,
-          uniqueCount: Number(p.uniqueCount) || 0,
-        }));
-        const baseId = `base-${crypto.randomBytes(6).toString('hex')}`;
-        await db.insert(historicalBaselines).values({
-          id: baseId,
-          workspaceId,
-          ownerUid: user.uid,
-          datasetName: ds.filename,
-          rowCount: ds.rowCount,
-          duplicateRowCount: 0,
-          duplicateIdsCount: 0,
-          columnStatsJson: columnStats,
-        });
-        capturedBaselineIds.push(baseId);
-      }
-      resultPayload = {
-        jobType: 'BASELINE_SNAPSHOT',
-        executionMode: 'SYNCHRONOUS',
-        baselinesCreated: capturedBaselineIds.length,
-        baselineIds: capturedBaselineIds,
-        executedAt: new Date().toISOString(),
-        summary:
-          capturedBaselineIds.length > 0
-            ? `Persisted ${capturedBaselineIds.length} historical baseline snapshot(s) in PostgreSQL for drift comparison.`
-            : 'No ready persisted datasets found in workspace to snapshot.',
-      };
-    } else if (parsed.data.jobType === 'SCHEMA_VALIDATION') {
-      const findings: { dataset: string; status: 'VALID' | 'WARNING'; issues: string[] }[] = [];
-      for (const ds of wsDatasets) {
-        const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
-        const issues: string[] = [];
-        if (profiles.length === 0) issues.push('Missing column profile schema metadata.');
-        const seenNames = new Set<string>();
-        for (const p of profiles) {
-          const colName = String(p.name || '').trim();
-          if (!colName) issues.push('Encountered unnamed column in schema.');
-          const lower = colName.toLowerCase();
-          if (seenNames.has(lower)) issues.push(`Duplicate column name detected: "${colName}".`);
-          seenNames.add(lower);
-          if (Number(p.nullPercentage) >= 50) {
-            issues.push(`Column "${colName}" has high null rate (${Number(p.nullPercentage).toFixed(1)}%).`);
-          }
-        }
-        findings.push({
-          dataset: ds.filename,
-          status: issues.length === 0 ? 'VALID' : 'WARNING',
-          issues,
-        });
-      }
-      const warningCount = findings.filter((f) => f.status === 'WARNING').length;
-      resultPayload = {
-        jobType: 'SCHEMA_VALIDATION',
-        executionMode: 'SYNCHRONOUS',
-        datasetsValidated: wsDatasets.length,
-        warningCount,
-        findings,
-        executedAt: new Date().toISOString(),
-        summary:
-          wsDatasets.length > 0
-            ? `Validated ${wsDatasets.length} dataset schema(s): ${wsDatasets.length - warningCount} valid, ${warningCount} with schema warnings.`
-            : 'No ready persisted datasets found in workspace to validate.',
-      };
-    } else {
-      const datasetAudits = wsDatasets.map((ds) => {
-        const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
-        const highNullCols = profiles
-          .filter((p) => Number(p.nullPercentage) >= 20)
-          .map((p) => ({ name: String(p.name || ''), nullPercentage: Number(p.nullPercentage) }));
-        const avgNullPct =
-          profiles.length > 0
-            ? Number(
-                (
-                  profiles.reduce((sum, p) => sum + (Number(p.nullPercentage) || 0), 0) /
-                  profiles.length
-                ).toFixed(2)
-              )
-            : 0;
-        return {
-          datasetId: ds.id,
-          filename: ds.filename,
-          rowCount: ds.rowCount,
-          columnCount: ds.columnCount,
-          avgNullPct,
-          highNullColumnCount: highNullCols.length,
-          highNullCols,
-        };
-      });
-      resultPayload = {
-        jobType: 'DATASET_AUDIT',
-        executionMode: 'SYNCHRONOUS',
-        datasetsAudited: wsDatasets.length,
-        totalRowsInspected: totalRows,
-        audits: datasetAudits,
-        executedAt: new Date().toISOString(),
-        summary:
-          wsDatasets.length > 0
-            ? `Audited ${wsDatasets.length} dataset(s) (${totalRows.toLocaleString()} rows): ${datasetAudits.reduce((s, a) => s + a.highNullColumnCount, 0)} column(s) exceed 20% null threshold.`
-            : 'Completed DATASET_AUDIT: no ready server-persisted datasets found in workspace yet.',
-      };
-    }
+    );
 
     const completedAt = new Date();
     const finalJob = await withTenantTransaction(user.uid, async (tx) => {
+      const wsDatasets = await tx
+        .select({
+          id: datasets.id,
+          filename: datasets.filename,
+          rowCount: datasets.rowCount,
+          columnCount: datasets.columnCount,
+          schemaJson: datasets.schemaJson,
+        })
+        .from(datasets)
+        .where(
+          parsed.data.datasetId
+            ? and(
+                eq(datasets.workspaceId, workspaceId),
+                eq(datasets.id, parsed.data.datasetId),
+                eq(datasets.uploadState, 'READY')
+              )
+            : and(eq(datasets.workspaceId, workspaceId), eq(datasets.uploadState, 'READY'))
+        );
+
+      const totalRows = wsDatasets.reduce((acc, d) => acc + d.rowCount, 0);
+      let resultPayload: Record<string, unknown>;
+
+      if (parsed.data.jobType === 'BASELINE_SNAPSHOT') {
+        const capturedBaselineIds: string[] = [];
+        for (const ds of wsDatasets) {
+          const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
+          const columnStats = profiles.map((p) => ({
+            name: String(p.name || 'unknown'),
+            inferredType: String(p.inferredType || 'string'),
+            nullPercentage: Number(p.nullPercentage) || 0,
+            uniqueCount: Number(p.uniqueCount) || 0,
+          }));
+          const baseId = `base-${crypto.randomBytes(6).toString('hex')}`;
+          await tx.insert(historicalBaselines).values({
+            id: baseId,
+            workspaceId,
+            ownerUid: user.uid,
+            datasetName: ds.filename,
+            rowCount: ds.rowCount,
+            duplicateRowCount: 0,
+            duplicateIdsCount: 0,
+            columnStatsJson: columnStats,
+          });
+          capturedBaselineIds.push(baseId);
+        }
+        resultPayload = {
+          jobType: 'BASELINE_SNAPSHOT',
+          executionMode: 'SYNCHRONOUS',
+          baselinesCreated: capturedBaselineIds.length,
+          baselineIds: capturedBaselineIds,
+          executedAt: new Date().toISOString(),
+          summary:
+            capturedBaselineIds.length > 0
+              ? `Persisted ${capturedBaselineIds.length} historical baseline snapshot(s) in PostgreSQL for drift comparison.`
+              : 'No ready persisted datasets found in workspace to snapshot.',
+        };
+      } else if (parsed.data.jobType === 'SCHEMA_VALIDATION') {
+        const findings: { dataset: string; status: 'VALID' | 'WARNING'; issues: string[] }[] = [];
+        for (const ds of wsDatasets) {
+          const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
+          const issues: string[] = [];
+          if (profiles.length === 0) issues.push('Missing column profile schema metadata.');
+          const seenNames = new Set<string>();
+          for (const p of profiles) {
+            const colName = String(p.name || '').trim();
+            if (!colName) issues.push('Encountered unnamed column in schema.');
+            const lower = colName.toLowerCase();
+            if (seenNames.has(lower)) issues.push(`Duplicate column name detected: "${colName}".`);
+            seenNames.add(lower);
+            if (Number(p.nullPercentage) >= 50) {
+              issues.push(`Column "${colName}" has high null rate (${Number(p.nullPercentage).toFixed(1)}%).`);
+            }
+          }
+          findings.push({
+            dataset: ds.filename,
+            status: issues.length === 0 ? 'VALID' : 'WARNING',
+            issues,
+          });
+        }
+        const warningCount = findings.filter((f) => f.status === 'WARNING').length;
+        resultPayload = {
+          jobType: 'SCHEMA_VALIDATION',
+          executionMode: 'SYNCHRONOUS',
+          datasetsValidated: wsDatasets.length,
+          warningCount,
+          findings,
+          executedAt: new Date().toISOString(),
+          summary:
+            wsDatasets.length > 0
+              ? `Validated ${wsDatasets.length} dataset schema(s): ${wsDatasets.length - warningCount} valid, ${warningCount} with schema warnings.`
+              : 'No ready persisted datasets found in workspace to validate.',
+        };
+      } else {
+        const datasetAudits = wsDatasets.map((ds) => {
+          const profiles = Array.isArray(ds.schemaJson) ? (ds.schemaJson as Record<string, any>[]) : [];
+          const highNullCols = profiles
+            .filter((p) => Number(p.nullPercentage) >= 20)
+            .map((p) => ({ name: String(p.name || ''), nullPercentage: Number(p.nullPercentage) }));
+          const avgNullPct =
+            profiles.length > 0
+              ? Number(
+                  (
+                    profiles.reduce((sum, p) => sum + (Number(p.nullPercentage) || 0), 0) /
+                    profiles.length
+                  ).toFixed(2)
+                )
+              : 0;
+          return {
+            datasetId: ds.id,
+            filename: ds.filename,
+            rowCount: ds.rowCount,
+            columnCount: ds.columnCount,
+            avgNullPct,
+            highNullColumnCount: highNullCols.length,
+            highNullCols,
+          };
+        });
+        resultPayload = {
+          jobType: 'DATASET_AUDIT',
+          executionMode: 'SYNCHRONOUS',
+          datasetsAudited: wsDatasets.length,
+          totalRowsInspected: totalRows,
+          audits: datasetAudits,
+          executedAt: new Date().toISOString(),
+          summary:
+            wsDatasets.length > 0
+              ? `Audited ${wsDatasets.length} dataset(s) (${totalRows.toLocaleString()} rows): ${datasetAudits.reduce((s, a) => s + a.highNullColumnCount, 0)} column(s) exceed 20% null threshold.`
+              : 'Completed DATASET_AUDIT: no ready server-persisted datasets found in workspace yet.',
+        };
+      }
+
       // Conditional transition: only advance RUNNING -> COMPLETED so terminal states are never overwritten.
       const [finished] = await tx
         .update(jobs)
@@ -1533,14 +1698,16 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
     console.error('Failed to execute synchronous job:', error instanceof Error ? error.message : 'Unknown error');
     if (jobId) {
       try {
-        await db
-          .update(jobs)
-          .set({
-            status: 'FAILED',
-            errorMessage: 'Operation failed during server execution.',
-            completedAt: new Date(),
-          })
-          .where(and(eq(jobs.id, jobId), eq(jobs.status, 'RUNNING')));
+        await withTenantTransaction(user.uid, (tx) =>
+          tx
+            .update(jobs)
+            .set({
+              status: 'FAILED',
+              errorMessage: 'Operation failed during server execution.',
+              completedAt: new Date(),
+            })
+            .where(and(eq(jobs.id, jobId!), eq(jobs.status, 'RUNNING')))
+        );
       } catch (updateErr) {
         console.error('Failed to mark job row as FAILED:', updateErr instanceof Error ? updateErr.message : 'Unknown');
       }
@@ -1552,14 +1719,20 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
 workspaceRouter.post('/jobs/:id/cancel', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [job] = await db.select().from(jobs).where(eq(jobs.id, req.params.id)).limit(1);
-    if (!job) return res.status(404).json({ error: 'Job not found.' });
+    const lookup = await withTenantTransaction(user.uid, async (tx) => {
+      const [job] = await tx.select().from(jobs).where(eq(jobs.id, req.params.id)).limit(1);
+      if (!job) return { kind: 'NOT_FOUND' as const };
+      const role = await getUserWorkspaceRoleInTx(tx, job.workspaceId, user.uid);
+      if (!role || !hasMinimumRole(role, 'Analyst')) return { kind: 'FORBIDDEN' as const };
+      return { kind: 'OK' as const, job };
+    });
 
-    const role = await getUserWorkspaceRole(job.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Analyst')) {
+    if (lookup.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Job not found.' });
+    if (lookup.kind === 'FORBIDDEN') {
       return res.status(403).json({ error: 'Forbidden: cannot cancel job outside your workspace.' });
     }
 
+    const { job } = lookup;
     if (job.status === 'COMPLETED' || job.status === 'FAILED' || job.status === 'CANCELLED') {
       return res.status(409).json({
         code: 'JOB_ALREADY_TERMINAL',
@@ -1907,14 +2080,20 @@ workspaceRouter.post('/connectors', async (req: AuthRequest, res) => {
 workspaceRouter.post('/connectors/:id/test', limitConnectorProbeTraffic, async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [conn] = await db.select().from(connectors).where(eq(connectors.id, req.params.id)).limit(1);
-    if (!conn) return res.status(404).json({ error: 'Connector not found.' });
+    const lookup = await withTenantTransaction(user.uid, async (tx) => {
+      const [conn] = await tx.select().from(connectors).where(eq(connectors.id, req.params.id)).limit(1);
+      if (!conn) return { kind: 'NOT_FOUND' as const };
+      const role = await getUserWorkspaceRoleInTx(tx, conn.workspaceId, user.uid);
+      if (!role || !hasMinimumRole(role, 'Admin')) return { kind: 'FORBIDDEN' as const };
+      return { kind: 'OK' as const, conn, role };
+    });
 
-    const role = await getUserWorkspaceRole(conn.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Admin')) {
+    if (lookup.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Connector not found.' });
+    if (lookup.kind === 'FORBIDDEN') {
       return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to test connectors.' });
     }
 
+    const { conn, role } = lookup;
     const probe = await probeConnector({
       type: conn.type,
       host: conn.host,
@@ -2016,7 +2195,7 @@ export async function upsertWorkspaceDashboardAtomic(params: {
   const status = params.status || 'SAVED';
   const now = new Date();
 
-  return db.transaction(async (tx) => {
+  return withTenantTransaction(params.ownerUid, async (tx) => {
     if (suppliedId) {
       const [existing] = await tx
         .select()
@@ -2185,7 +2364,7 @@ export async function patchWorkspaceDashboardAtomic(params: {
   definitionJson?: Record<string, unknown>;
 }) {
   const now = new Date();
-  return db.transaction(async (tx) => {
+  return withTenantTransaction(params.actorUid, async (tx) => {
     const [existing] = await tx
       .select()
       .from(dashboards)
@@ -2345,25 +2524,29 @@ workspaceRouter.patch('/dashboards/:id', async (req: AuthRequest, res) => {
   const user = req.authUser!;
 
   try {
-    const [record] = await db
-      .select()
-      .from(dashboards)
-      .where(eq(dashboards.id, req.params.id))
-      .limit(1);
+    const lookup = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select()
+        .from(dashboards)
+        .where(eq(dashboards.id, req.params.id))
+        .limit(1);
+      if (!record) return { kind: 'NOT_FOUND' as const };
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      if (!role || !hasMinimumRole(role, 'Analyst')) return { kind: 'FORBIDDEN' as const };
+      return { kind: 'OK' as const, record, role };
+    });
 
-    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
-
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Analyst')) {
+    if (lookup.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Dashboard not found.' });
+    if (lookup.kind === 'FORBIDDEN') {
       return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to update dashboards.' });
     }
 
     const updated = await patchWorkspaceDashboardAtomic({
-      id: record.id,
-      workspaceId: record.workspaceId,
+      id: lookup.record.id,
+      workspaceId: lookup.record.workspaceId,
       actorUid: user.uid,
       actorEmail: user.email,
-      actorRole: role,
+      actorRole: lookup.role,
       name: parsed.data.name,
       status: parsed.data.status,
       expectedVersion: parsed.data.expectedVersion,
@@ -2390,23 +2573,19 @@ workspaceRouter.patch('/dashboards/:id', async (req: AuthRequest, res) => {
 workspaceRouter.delete('/dashboards/:id', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [record] = await db
-      .select()
-      .from(dashboards)
-      .where(eq(dashboards.id, req.params.id))
-      .limit(1);
+    const result = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select()
+        .from(dashboards)
+        .where(eq(dashboards.id, req.params.id))
+        .limit(1);
 
-    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
+      if (!record) return { kind: 'NOT_FOUND' as const };
 
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    const canDelete = role && (record.ownerUid === user.uid || hasMinimumRole(role, 'Admin'));
-    if (!canDelete) {
-      return res.status(403).json({
-        error: 'Forbidden: only the dashboard owner or a workspace Admin can delete this dashboard.',
-      });
-    }
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      const canDelete = role && (record.ownerUid === user.uid || hasMinimumRole(role, 'Admin'));
+      if (!canDelete) return { kind: 'FORBIDDEN' as const };
 
-    await withTenantTransaction(user.uid, async (tx) => {
       await tx
         .delete(dashboards)
         .where(and(eq(dashboards.id, record.id), eq(dashboards.workspaceId, record.workspaceId)));
@@ -2424,9 +2603,18 @@ workspaceRouter.delete('/dashboards/:id', async (req: AuthRequest, res) => {
         },
         { tx, required: true }
       );
+
+      return { kind: 'OK' as const, id: record.id };
     });
 
-    res.json({ success: true, id: record.id });
+    if (result.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Dashboard not found.' });
+    if (result.kind === 'FORBIDDEN') {
+      return res.status(403).json({
+        error: 'Forbidden: only the dashboard owner or a workspace Admin can delete this dashboard.',
+      });
+    }
+
+    res.json({ success: true, id: result.id });
   } catch (error) {
     console.error('Failed to delete dashboard:', error);
     res.status(500).json({ error: 'Failed to delete dashboard.' });
@@ -2436,21 +2624,19 @@ workspaceRouter.delete('/dashboards/:id', async (req: AuthRequest, res) => {
 workspaceRouter.get('/dashboards/:id/versions', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [record] = await db
-      .select()
-      .from(dashboards)
-      .where(eq(dashboards.id, req.params.id))
-      .limit(1);
+    const result = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select()
+        .from(dashboards)
+        .where(eq(dashboards.id, req.params.id))
+        .limit(1);
 
-    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
+      if (!record) return { kind: 'NOT_FOUND' as const };
 
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role) {
-      return res.status(403).json({ error: 'Forbidden: cross-tenant dashboard version access denied.' });
-    }
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      if (!role) return { kind: 'FORBIDDEN' as const };
 
-    const versions = await withTenantTransaction(user.uid, async (tx) =>
-      tx
+      const versions = await tx
         .select()
         .from(dashboardVersions)
         .where(
@@ -2460,10 +2646,17 @@ workspaceRouter.get('/dashboards/:id/versions', async (req: AuthRequest, res) =>
           )
         )
         .orderBy(desc(dashboardVersions.versionNumber))
-        .limit(50)
-    );
+        .limit(50);
 
-    res.json({ versions });
+      return { kind: 'OK' as const, versions };
+    });
+
+    if (result.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Dashboard not found.' });
+    if (result.kind === 'FORBIDDEN') {
+      return res.status(403).json({ error: 'Forbidden: cross-tenant dashboard version access denied.' });
+    }
+
+    res.json({ versions: result.versions });
   } catch (error) {
     console.error('Failed to load dashboard versions:', error);
     res.status(500).json({ error: 'Failed to load dashboard versions.' });
@@ -2478,25 +2671,31 @@ workspaceRouter.post('/dashboards/:id/versions', async (req: AuthRequest, res) =
   const user = req.authUser!;
 
   try {
-    const [record] = await db
-      .select()
-      .from(dashboards)
-      .where(eq(dashboards.id, req.params.id))
-      .limit(1);
+    const lookup = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select()
+        .from(dashboards)
+        .where(eq(dashboards.id, req.params.id))
+        .limit(1);
 
-    if (!record) return res.status(404).json({ error: 'Dashboard not found.' });
+      if (!record) return { kind: 'NOT_FOUND' as const };
 
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    if (!role || !hasMinimumRole(role, 'Analyst')) {
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      if (!role || !hasMinimumRole(role, 'Analyst')) return { kind: 'FORBIDDEN' as const };
+      return { kind: 'OK' as const, record, role };
+    });
+
+    if (lookup.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Dashboard not found.' });
+    if (lookup.kind === 'FORBIDDEN') {
       return res.status(403).json({ error: 'Forbidden: Analyst role or higher required to snapshot versions.' });
     }
 
     const updated = await patchWorkspaceDashboardAtomic({
-      id: record.id,
-      workspaceId: record.workspaceId,
+      id: lookup.record.id,
+      workspaceId: lookup.record.workspaceId,
       actorUid: user.uid,
       actorEmail: user.email,
-      actorRole: role,
+      actorRole: lookup.role,
       versionComment: parsed.data.comment,
       definitionJson: parsed.data.definitionJson,
     });
@@ -2509,7 +2708,7 @@ workspaceRouter.post('/dashboards/:id/versions', async (req: AuthRequest, res) =
         .from(dashboardVersions)
         .where(
           and(
-            eq(dashboardVersions.dashboardId, record.id),
+            eq(dashboardVersions.dashboardId, lookup.record.id),
             eq(dashboardVersions.versionNumber, updated.version)
           )
         )
@@ -2639,21 +2838,19 @@ workspaceRouter.post('/saved-insights', async (req: AuthRequest, res) => {
 workspaceRouter.delete('/saved-insights/:id', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const [record] = await db
-      .select()
-      .from(savedInsights)
-      .where(eq(savedInsights.id, req.params.id))
-      .limit(1);
+    const result = await withTenantTransaction(user.uid, async (tx) => {
+      const [record] = await tx
+        .select()
+        .from(savedInsights)
+        .where(eq(savedInsights.id, req.params.id))
+        .limit(1);
 
-    if (!record) return res.status(404).json({ error: 'Saved insight not found.' });
+      if (!record) return { kind: 'NOT_FOUND' as const };
 
-    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
-    const canDelete = role && (record.userUid === user.uid || hasMinimumRole(role, 'Admin'));
-    if (!canDelete) {
-      return res.status(403).json({ error: 'Forbidden: cannot delete another user or workspace saved insight.' });
-    }
+      const role = await getUserWorkspaceRoleInTx(tx, record.workspaceId, user.uid);
+      const canDelete = role && (record.userUid === user.uid || hasMinimumRole(role, 'Admin'));
+      if (!canDelete) return { kind: 'FORBIDDEN' as const };
 
-    await withTenantTransaction(user.uid, async (tx) => {
       await tx
         .delete(savedInsights)
         .where(and(eq(savedInsights.id, record.id), eq(savedInsights.workspaceId, record.workspaceId)));
@@ -2671,7 +2868,13 @@ workspaceRouter.delete('/saved-insights/:id', async (req: AuthRequest, res) => {
         },
         { tx, required: true }
       );
+      return { kind: 'OK' as const };
     });
+
+    if (result.kind === 'NOT_FOUND') return res.status(404).json({ error: 'Saved insight not found.' });
+    if (result.kind === 'FORBIDDEN') {
+      return res.status(403).json({ error: 'Forbidden: cannot delete another user or workspace saved insight.' });
+    }
 
     res.json({ success: true });
   } catch (error) {

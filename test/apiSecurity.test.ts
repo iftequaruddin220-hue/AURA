@@ -9,13 +9,17 @@ import { eq } from 'drizzle-orm';
 import { createApp } from '../server.ts';
 import { extractRequestedWorkspaceId, hasMinimumRole, type AuthRequest } from '../server/middleware/auth.ts';
 import {
+  AiUsageLedgerError,
   checkWorkspaceAiBudget,
   limitAiTraffic,
   limitConnectorProbeTraffic,
   limitPreAuthIpTraffic,
   getAiTrafficStats,
   getAiWindowCountForKey,
+  reconcileWorkspaceAiUsage,
   recordWorkspaceAiUsage,
+  releaseWorkspaceAiReservation,
+  reserveWorkspaceAiBudget,
   resetAiTrafficForTests,
 } from '../server/middleware/rateLimit.ts';
 import { MANDATORY_AUDIT_ACTIONS, recordServerAuditLog } from '../server/services/auditService.ts';
@@ -41,6 +45,8 @@ import {
   OptimisticLockConflictError,
   parsePagination,
   patchWorkspaceDashboardAtomic,
+  resolveMaxInMemoryDatasetBytes,
+  resolveMaxWorkspaceStorageBytes,
   saveDatasetChunkLocked,
   upsertWorkspaceDashboardAtomic,
   upsertWorkspaceDatasetAtomic,
@@ -71,6 +77,8 @@ import {
   parseSqlPort,
   parseSqlSsl,
   pool,
+  TENANT_RLS_TABLES,
+  verifyDatabaseRlsEnforcement,
   withTenantTransaction,
 } from '../src/db/index.ts';
 import {
@@ -339,10 +347,49 @@ async function runTests() {
       if (prevPass === undefined) delete process.env.SQL_PASSWORD; else process.env.SQL_PASSWORD = prevPass;
       if (prevDb === undefined) delete process.env.SQL_DB_NAME; else process.env.SQL_DB_NAME = prevDb;
     }
+    let prodNoDbVarsGuardThrew = false;
+    try {
+      assertProductionDatabaseSecurity({
+        NODE_ENV: 'production',
+        SQL_SSL: 'disable',
+      });
+    } catch {
+      prodNoDbVarsGuardThrew = true;
+    }
+    const prodCaSsl = parseSqlSsl('true', 'true', {
+      production: true,
+      rawCa: '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----',
+    });
     assert(
-      prodDisableThrew && prodNoVerifyThrew && prodStartupGuardThrew,
-      'Production PostgreSQL TLS validation fails closed when SSL or certificate verification is disabled'
+      prodDisableThrew &&
+        prodNoVerifyThrew &&
+        prodStartupGuardThrew &&
+        prodNoDbVarsGuardThrew &&
+        typeof prodCaSsl === 'object' &&
+        prodCaSsl !== null &&
+        prodCaSsl.rejectUnauthorized === true &&
+        typeof prodCaSsl.ca === 'string' &&
+        prodCaSsl.ca.includes('BEGIN CERTIFICATE'),
+      'Production PostgreSQL TLS validation fails closed (even without SQL_HOST/SQL_USER) and supports SQL_SSL_CA'
     );
+
+    // Server workspace storage & in-memory dataset caps cannot be raised above hard ceilings via env vars
+    const prevWsCap = process.env.MAX_WORKSPACE_STORAGE_BYTES;
+    const prevMemCap = process.env.MAX_IN_MEMORY_DATASET_BYTES;
+    process.env.MAX_WORKSPACE_STORAGE_BYTES = '999999999999';
+    process.env.MAX_IN_MEMORY_DATASET_BYTES = '999999999';
+    try {
+      assert(
+        resolveMaxWorkspaceStorageBytes() === 500_000_000 &&
+          resolveMaxInMemoryDatasetBytes() === 25_000_000,
+        'resolveMaxWorkspaceStorageBytes and resolveMaxInMemoryDatasetBytes clamp env overrides to 500 MB and 25 MB ceilings'
+      );
+    } finally {
+      if (prevWsCap === undefined) delete process.env.MAX_WORKSPACE_STORAGE_BYTES;
+      else process.env.MAX_WORKSPACE_STORAGE_BYTES = prevWsCap;
+      if (prevMemCap === undefined) delete process.env.MAX_IN_MEMORY_DATASET_BYTES;
+      else process.env.MAX_IN_MEMORY_DATASET_BYTES = prevMemCap;
+    }
 
     assert(
       resolveOpenAiTimeoutMs() >= 30_000,
@@ -651,6 +698,17 @@ async function runTests() {
       port: 5432,
     });
     assert(localhostPgProbe.status === 'FAILED', 'POSTGRESQL probe blocks localhost SSRF host');
+
+    const trailingDotChecks = await Promise.all([
+      validateSafeExternalHost('metadata.google.internal.'),
+      validateSafeExternalHost('sub.localhost.'),
+      validateSafeExternalHost('db.local.'),
+      validateSafeExternalHost('service.internal.'),
+    ]);
+    assert(
+      trailingDotChecks.every((res) => !res.ok),
+      'validateSafeExternalHost blocks trailing-dot internal, local, and localhost hostnames'
+    );
 
     // -----------------------------------------------------------------------
     // SUITE 8: Dialect-Aware SQL & DAX Validation
@@ -1257,13 +1315,17 @@ async function runTests() {
           winnerDs.workspaceId === ownerRecord.defaultWorkspaceId
             ? inviteeRecord.defaultWorkspaceId
             : ownerRecord.defaultWorkspaceId;
+        const loserActorUid =
+          winnerDs.workspaceId === ownerRecord.defaultWorkspaceId ? inviteeUid : ownerUid;
+        const loserActorEmail =
+          winnerDs.workspaceId === ownerRecord.defaultWorkspaceId ? inviteeEmail : ownerEmail;
         let followUpBlocked = false;
         try {
           await upsertWorkspaceDatasetAtomic({
             parsed: wsBPayload,
             workspaceId: loserWorkspaceId,
-            actorUid: inviteeUid,
-            actorEmail: inviteeEmail,
+            actorUid: loserActorUid,
+            actorEmail: loserActorEmail,
             actorRole: 'Owner',
           });
         } catch (err) {
@@ -1540,21 +1602,88 @@ async function runTests() {
           'recordServerAuditLog propagates error for MANDATORY_AUDIT_ACTIONS so transactions roll back cleanly'
         );
 
-        // 5) Persistent per-workspace monthly AI request & token budget ledger
+        // 5) Persistent per-workspace monthly AI request & token budget ledger (atomic reservation + loud reconciliation)
         const prevAiReqQuota = process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE;
         const prevAiTokQuota = process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE;
-        process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE = '2';
-        process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE = '500';
+        process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE = '3';
+        process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE = '1000';
         try {
-          await recordWorkspaceAiUsage(ownerRecord.defaultWorkspaceId, 350);
-          const budgetBeforeCap = await checkWorkspaceAiBudget(ownerRecord.defaultWorkspaceId);
-          await recordWorkspaceAiUsage(ownerRecord.defaultWorkspaceId, 250);
-          const budgetAfterCap = await checkWorkspaceAiBudget(ownerRecord.defaultWorkspaceId);
+          await recordWorkspaceAiUsage(ownerRecord.defaultWorkspaceId, 350, ownerUid);
+          const budgetBeforeCap = await checkWorkspaceAiBudget(ownerRecord.defaultWorkspaceId, ownerUid);
+          const reservedOne = await reserveWorkspaceAiBudget({
+            workspaceId: ownerRecord.defaultWorkspaceId,
+            userUid: ownerUid,
+            reservedTokens: 100,
+          });
           assert(
             budgetBeforeCap.allowed === true &&
               budgetBeforeCap.requestsCount >= 1 &&
-              budgetAfterCap.allowed === false,
-            'checkWorkspaceAiBudget + recordWorkspaceAiUsage enforce persistent monthly AI request & token quotas'
+              reservedOne.allowed === true &&
+              reservedOne.reservation !== null,
+            'checkWorkspaceAiBudget and reserveWorkspaceAiBudget reserve quota inside tenant RLS transaction'
+          );
+
+          // Concurrent reservation race when only 1 request remains (quota=3, used=2 -> 1 winner, 4 denied)
+          const concurrentReservations = await Promise.all(
+            Array.from({ length: 5 }, () =>
+              reserveWorkspaceAiBudget({
+                workspaceId: ownerRecord.defaultWorkspaceId,
+                userUid: ownerUid,
+                reservedTokens: 50,
+              })
+            )
+          );
+          const allowedReservations = concurrentReservations.filter((r) => r.allowed);
+          const deniedReservations = concurrentReservations.filter((r) => !r.allowed);
+          assert(
+            allowedReservations.length === 1 && deniedReservations.length === 4,
+            'Concurrent reserveWorkspaceAiBudget serializes on SELECT ... FOR UPDATE with zero budget overrun',
+            `allowed=${allowedReservations.length}, denied=${deniedReservations.length}`
+          );
+
+          if (reservedOne.reservation) {
+            const reconciled = await reconcileWorkspaceAiUsage(reservedOne.reservation, 220);
+            assert(
+              reconciled.estimatedTokens >= 470,
+              'reconcileWorkspaceAiUsage adjusts reserved tokens to actual usage cleanly'
+            );
+          }
+
+          if (allowedReservations[0]?.reservation) {
+            await releaseWorkspaceAiReservation(allowedReservations[0].reservation);
+          }
+
+          const budgetAfterRelease = await checkWorkspaceAiBudget(ownerRecord.defaultWorkspaceId, ownerUid);
+          assert(
+            budgetAfterRelease.allowed === true,
+            'releaseWorkspaceAiReservation restores unused request quota after failed/rejected AI calls'
+          );
+
+          let ledgerErrorPropagated = false;
+          try {
+            await reconcileWorkspaceAiUsage(
+              {
+                workspaceId: `ws-nonexistent-${runSuffix}`,
+                userUid: ownerUid,
+                monthKey: '2026-01',
+                reservedTokens: 10,
+                settled: false,
+              },
+              50
+            );
+          } catch (err) {
+            ledgerErrorPropagated = err instanceof AiUsageLedgerError;
+          }
+          assert(
+            ledgerErrorPropagated,
+            'reconcileWorkspaceAiUsage throws AiUsageLedgerError loudly instead of swallowing failures'
+          );
+
+          await recordWorkspaceAiUsage(ownerRecord.defaultWorkspaceId, 600, ownerUid);
+          const budgetAfterCap = await checkWorkspaceAiBudget(ownerRecord.defaultWorkspaceId, ownerUid);
+          assert(
+            budgetAfterCap.allowed === false,
+            'recordWorkspaceAiUsage + checkWorkspaceAiBudget enforce persistent monthly AI request & token caps'
           );
         } finally {
           if (prevAiReqQuota === undefined) delete process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE;
@@ -1563,7 +1692,17 @@ async function runTests() {
           else process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE = prevAiTokQuota;
         }
 
-        // 6) SQL-layer PostgreSQL Row-Level Security (RLS) blocks cross-tenant reads even without WHERE clauses
+        // 6) SQL-layer PostgreSQL FORCE ROW LEVEL SECURITY enforcement & cross-tenant read/insert blocking
+        const rlsVerification = await verifyDatabaseRlsEnforcement();
+        assert(
+          rlsVerification.roleValid &&
+            rlsVerification.canAssumeRole &&
+            rlsVerification.forcedTablesCount === TENANT_RLS_TABLES.length &&
+            rlsVerification.missingForcedTables.length === 0,
+          'verifyDatabaseRlsEnforcement confirms non-bypass aura_tenant_rls role is assumable and FORCE ROW LEVEL SECURITY is active on all 13 tenant tables',
+          JSON.stringify(rlsVerification)
+        );
+
         const outsiderUid = `test-outsider-${runSuffix}`;
         const outsiderEmail = `outsider.${runSuffix}@aura.test`;
         await getOrCreateUser(outsiderUid, outsiderEmail, 'Outsider', false);
@@ -1578,6 +1717,29 @@ async function runTests() {
             ownerSeenDatasets.some((d) => d.workspaceId === ownerRecord.defaultWorkspaceId) &&
               !outsiderSeenDatasets.some((d) => d.workspaceId === ownerRecord.defaultWorkspaceId),
             'PostgreSQL RLS restricts unrestricted SELECT * FROM datasets strictly to workspaces accessible by app.current_user_uid'
+          );
+
+          let rlsInsertBlocked = false;
+          try {
+            await withTenantTransaction(outsiderUid, (tx) =>
+              tx.insert(savedInsights).values({
+                id: `ins-rls-hijack-${runSuffix}`,
+                workspaceId: ownerRecord.defaultWorkspaceId,
+                userUid: outsiderUid,
+                datasetId: inlineResult.id,
+                title: 'Unauthorized Cross-Tenant Insert',
+                insightType: 'INSIGHT',
+                preview: 'Should be blocked by RLS WITH CHECK policy',
+                targetTab: 'autonomous',
+                payloadJson: {},
+              })
+            );
+          } catch {
+            rlsInsertBlocked = true;
+          }
+          assert(
+            rlsInsertBlocked,
+            'PostgreSQL RLS WITH CHECK policy blocks cross-tenant INSERT even if application-layer workspace check is bypassed'
           );
         } finally {
           await db.delete(users).where(eq(users.uid, outsiderUid));

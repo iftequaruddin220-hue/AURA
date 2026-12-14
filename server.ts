@@ -6,6 +6,7 @@ import 'dotenv/config';
 import { healthRouter } from './server/routes/healthRoutes.ts';
 import { aiRouter } from './server/routes/aiRoutes.ts';
 import { cleanupAbandonedUploads, workspaceRouter } from './server/routes/workspaceRoutes.ts';
+import { expressStaticLimiter } from './server/middleware/rateLimit.ts';
 import { assertProductionDatabaseSecurity, isDatabaseConfigured, pool } from './src/db/index.ts';
 
 function resolveRequestId(rawHeader: string | string[] | undefined): string {
@@ -33,8 +34,7 @@ export function createApp(): express.Express {
 
   app.use(
     helmet({
-      // Allow AI Studio preview iframe during dev preview; deny framing in production/CI/tests.
-      frameguard: isPreviewIframe ? false : { action: 'deny' },
+      frameguard: { action: 'deny' },
       hsts: {
         maxAge: 31_536_000,
         includeSubDomains: true,
@@ -74,6 +74,14 @@ export function createApp(): express.Express {
       },
     })
   );
+
+  if (isPreviewIframe) {
+    // Allow AI Studio preview iframe during local dev preview while keeping Helmet frameguard enabled by default.
+    app.use((_req, res, next) => {
+      res.removeHeader('X-Frame-Options');
+      next();
+    });
+  }
 
   app.use((req, res, next) => {
     const requestId = resolveRequestId(req.headers['x-request-id']);
@@ -154,7 +162,7 @@ async function startServer() {
     // Only content-hashed Vite bundles under /assets get immutable 1-year caching.
     app.use('/assets', express.static(path.join(distPath, 'assets'), { maxAge: '1y', immutable: true }));
     app.use(express.static(distPath, { index: false, maxAge: '1h' }));
-    app.get('*', (_req, res) => {
+    app.get('*', expressStaticLimiter, (_req, res) => {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });

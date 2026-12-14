@@ -1,6 +1,6 @@
 import crypto from 'crypto';
-import { and, eq } from 'drizzle-orm';
-import { db } from '../../src/db/index.ts';
+import { and, eq, sql } from 'drizzle-orm';
+import { withTenantTransaction } from '../../src/db/index.ts';
 import { invitations, workspaceMembers, workspaces } from '../../src/db/schema.ts';
 import type { UserRole } from '../../src/types.ts';
 import { ROLE_RANK } from '../middleware/auth.ts';
@@ -41,7 +41,7 @@ export async function createWorkspaceInvitation(params: {
   const normalizedEmail = params.email.trim().toLowerCase();
 
   try {
-    const created = await db.transaction(async (tx) => {
+    const created = await withTenantTransaction(params.invitedByUid, async (tx) => {
       const [row] = await tx
         .insert(invitations)
         .values({
@@ -106,7 +106,9 @@ export async function redeemWorkspaceInvitation(params: {
   const normalizedUserEmail = params.userEmail.trim().toLowerCase();
 
   try {
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await withTenantTransaction(params.userUid, async (tx) => {
+      await tx.execute(sql`SELECT set_config('app.invite_token_hash', ${tokenHash}, true)`);
+
       const [inv] = await tx
         .select()
         .from(invitations)

@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { and, eq, sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { withTenantTransaction } from './index.ts';
 import { users, workspaces, workspaceMembers } from './schema.ts';
 
 export interface AuthenticatedUserRecord {
@@ -25,10 +25,7 @@ export function computePersonalWorkspaceId(uid: string): string {
 
 /**
  * Resolves an authenticated Firebase user in PostgreSQL and provisions their personal workspace
- * inside a single database transaction.
- * Initial Owner elevation is strictly environment-driven (BOOTSTRAP_OWNER_EMAIL), requires a
- * verified email claim (decoded.email_verified === true), uses a PostgreSQL transaction advisory
- * lock to prevent races, and only triggers if no Owner exists yet.
+ * inside a single tenant-scoped RLS database transaction.
  */
 export async function getOrCreateUser(
   uid: string,
@@ -43,7 +40,7 @@ export async function getOrCreateUser(
   const legacyWsId = `ws-${uid.slice(0, 12)}`;
 
   try {
-    return await db.transaction(async (tx) => {
+    return await withTenantTransaction(uid, async (tx) => {
       const existing = await tx
         .select()
         .from(users)
@@ -55,7 +52,6 @@ export async function getOrCreateUser(
         let initialRole: 'Owner' | 'Analyst' = 'Analyst';
 
         if (bootstrapOwnerEmail && emailVerified && normalizedEmail === bootstrapOwnerEmail) {
-          // Serialize first-Owner bootstrap checks across concurrent logins.
           await tx.execute(sql`SELECT pg_advisory_xact_lock(${BOOTSTRAP_OWNER_LOCK_KEY})`);
           const existingOwners = await tx
             .select({ id: users.id })
@@ -86,8 +82,6 @@ export async function getOrCreateUser(
         userRow = inserted[0];
       }
 
-      // Preserve any existing personal workspace owned by this exact UID (backward compatibility),
-      // otherwise provision a collision-resistant SHA-256-hashed personal workspace ID.
       const existingLegacy = await tx
         .select({ id: workspaces.id })
         .from(workspaces)
@@ -137,25 +131,27 @@ export async function getUserWorkspaceRole(
   userUid: string
 ): Promise<string | null> {
   try {
-    const ws = await db
-      .select()
-      .from(workspaces)
-      .where(eq(workspaces.id, workspaceId))
-      .limit(1);
-    if (!ws[0]) return null;
-    if (ws[0].ownerUid === userUid) return 'Owner';
+    return await withTenantTransaction(userUid, async (tx) => {
+      const ws = await tx
+        .select()
+        .from(workspaces)
+        .where(eq(workspaces.id, workspaceId))
+        .limit(1);
+      if (!ws[0]) return null;
+      if (ws[0].ownerUid === userUid) return 'Owner';
 
-    const membership = await db
-      .select()
-      .from(workspaceMembers)
-      .where(
-        and(
-          eq(workspaceMembers.workspaceId, workspaceId),
-          eq(workspaceMembers.userUid, userUid)
+      const membership = await tx
+        .select()
+        .from(workspaceMembers)
+        .where(
+          and(
+            eq(workspaceMembers.workspaceId, workspaceId),
+            eq(workspaceMembers.userUid, userUid)
+          )
         )
-      )
-      .limit(1);
-    return membership[0]?.role ?? null;
+        .limit(1);
+      return membership[0]?.role ?? null;
+    });
   } catch (error) {
     console.error('Database query failed in getUserWorkspaceRole:', error);
     throw new Error('Failed to verify workspace authorization.', { cause: error });

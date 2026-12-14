@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { defineConfig } from 'drizzle-kit';
 import * as dotenv from 'dotenv';
 
@@ -45,13 +46,23 @@ if (
   throw new Error('Production Drizzle migrations require encrypted PostgreSQL TLS with rejectUnauthorized=true.');
 }
 
+const rawCa = process.env.SQL_SSL_CA?.trim();
+let ca: string | undefined;
+if (rawCa) {
+  ca = rawCa.includes('-----BEGIN') ? rawCa.replace(/\\n/g, '\n') : fs.readFileSync(rawCa, 'utf8');
+}
+
 const ssl = isProd
-  ? { rejectUnauthorized: true }
+  ? ca
+    ? { rejectUnauthorized: true, ca }
+    : { rejectUnauthorized: true }
   : !rawSsl || rawSsl === 'false' || rawSsl === '0' || rawSsl === 'disable' || rawSsl === 'off'
     ? false
     : rawSsl === 'no-verify' || rawSsl === 'allow-self-signed'
       ? { rejectUnauthorized: false }
-      : { rejectUnauthorized: !rejectUnauthorizedFalse };
+      : ca
+        ? { rejectUnauthorized: !rejectUnauthorizedFalse, ca }
+        : { rejectUnauthorized: !rejectUnauthorizedFalse };
 
 export default defineConfig({
   schema: './src/db/schema.ts',

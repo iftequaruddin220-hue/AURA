@@ -164,13 +164,15 @@ export async function validateSafeExternalHost(
   hostname: string,
   lookupFn: DnsLookupFn = defaultDnsLookup
 ): Promise<HostValidationResult> {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const hostLabels = host.split('.').filter(Boolean);
+  const topLabel = hostLabels.length > 0 ? hostLabels[hostLabels.length - 1] : '';
   if (
     !host ||
     host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
+    topLabel === 'localhost' ||
+    topLabel === 'local' ||
+    topLabel === 'internal' ||
     host === 'metadata.google.internal'
   ) {
     return { ok: false, reason: 'Loopback and internal hostnames are blocked by SSRF policy.' };
