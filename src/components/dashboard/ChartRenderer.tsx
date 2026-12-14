@@ -23,6 +23,11 @@ import { VisualConfig, CrossFilterState } from './types';
 import { computeVisualData, formatSmartNumber } from '../../lib/dashboardVisualEngine';
 import { MatrixTableVisual } from './MatrixTableVisual';
 import { RawRow } from '../../types';
+import {
+  AURA_CHART_COLORS,
+  AURA_CHART_LEGEND_STYLE,
+  AURA_CHART_PALETTE,
+} from '../charts/chartTheme';
 
 interface ChartRendererProps {
   config: VisualConfig;
@@ -33,26 +38,17 @@ interface ChartRendererProps {
   theme?: string;
 }
 
-const LIGHT_PALETTE = [
-  '#7c3aed',
-  '#2563eb',
-  '#0ea5e9',
-  '#10b981',
-  '#f59e0b',
-  '#6366f1',
-  '#ec4899',
-  '#64748b',
-];
+const LIGHT_PALETTE = [...AURA_CHART_PALETTE];
 
 const DARK_PALETTE = [
-  '#a78bfa',
-  '#38bdf8',
-  '#34d399',
-  '#fbbf24',
-  '#fb7185',
-  '#2dd4bf',
-  '#60a5fa',
-  '#cbd5e1',
+  '#A99AF5',
+  '#59C6D2',
+  '#61A1E8',
+  '#58C7AD',
+  '#E7B65B',
+  '#9786E8',
+  '#E58AA0',
+  '#AAB4C2',
 ];
 
 function getChartThemeTokens(theme?: string) {
@@ -60,13 +56,13 @@ function getChartThemeTokens(theme?: string) {
   return {
     isDark,
     palette: isDark ? DARK_PALETTE : LIGHT_PALETTE,
-    primaryStroke: isDark ? '#a78bfa' : '#7c3aed',
-    primaryBar: isDark ? '#a78bfa' : '#7c3aed',
-    secondaryBar: isDark ? '#60a5fa' : '#2563eb',
-    accentSelected: '#10b981',
-    gridStroke: isDark ? '#334155' : '#e2e8f0',
-    tickFill: isDark ? '#cbd5e1' : '#334155',
-    labelFill: isDark ? '#e2e8f0' : '#0f172a',
+    primaryStroke: isDark ? '#A99AF5' : AURA_CHART_COLORS.primary,
+    primaryBar: isDark ? '#A99AF5' : AURA_CHART_COLORS.primary,
+    secondaryBar: isDark ? '#61A1E8' : AURA_CHART_COLORS.blue,
+    accentSelected: isDark ? '#58C7AD' : AURA_CHART_COLORS.teal,
+    gridStroke: isDark ? '#334155' : AURA_CHART_COLORS.grid,
+    tickFill: isDark ? '#CBD5E1' : AURA_CHART_COLORS.axis,
+    labelFill: isDark ? '#E2E8F0' : '#344054',
     emptyBox: isDark
       ? 'border-[#334155] bg-[#0f172a] text-slate-400'
       : 'border-slate-200 bg-slate-50/70 text-slate-500',
@@ -110,8 +106,8 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
     const item = payload[0].payload;
     const isScatter = config.type === 'scatter';
     return (
-      <div className="bg-[#1a1a1a] text-white p-3 border border-white/20 shadow-xl text-xs font-mono-space min-w-[180px] z-50">
-        <div className="font-bold text-amber-300 pb-1 mb-1.5 border-b border-white/10 flex justify-between gap-3">
+      <div className={`min-w-[180px] rounded-xl border p-3 text-xs shadow-xl ${tokens.isDark ? 'border-slate-700 bg-slate-950 text-white' : 'border-slate-200 bg-white text-slate-900'}`}>
+        <div className={`mb-1.5 flex justify-between gap-3 border-b pb-1 font-semibold ${tokens.isDark ? 'border-white/10 text-violet-200' : 'border-slate-100 text-slate-900'}`}>
           <span>{item.name || label}</span>
           {item.sharePct !== undefined && <span>{item.sharePct}%</span>}
         </div>
@@ -119,34 +115,34 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
           {isScatter ? (
             <>
               <div className="flex justify-between gap-3">
-                <span className="text-white/60">{config.dimensionCol} (X):</span>
+                <span className={tokens.isDark ? "text-slate-400" : "text-slate-500"}>{config.dimensionCol} (X):</span>
                 <span className="font-bold">{item.formattedSecondaryValue ?? formatSmartNumber(item.x)}</span>
               </div>
               <div className="flex justify-between gap-3">
-                <span className="text-white/60">{activeMetric} (Y):</span>
+                <span className={tokens.isDark ? "text-slate-400" : "text-slate-500"}>{activeMetric} (Y):</span>
                 <span className="font-bold">{item.formattedValue ?? formatSmartNumber(item.y)}</span>
               </div>
             </>
           ) : (
             <>
               <div className="flex justify-between gap-3">
-                <span className="text-white/60">{activeMetric}:</span>
+                <span className={tokens.isDark ? "text-slate-400" : "text-slate-500"}>{activeMetric}:</span>
                 <span className="font-bold">{item.formattedValue || formatSmartNumber(item.value)}</span>
               </div>
               {item.secondaryValue !== undefined && (
                 <div className="flex justify-between gap-3">
-                  <span className="text-white/60">{config.secondaryMetricCol || 'Secondary'}:</span>
+                  <span className={tokens.isDark ? "text-slate-400" : "text-slate-500"}>{config.secondaryMetricCol || 'Secondary'}:</span>
                   <span>{item.formattedSecondaryValue || formatSmartNumber(item.secondaryValue)}</span>
                 </div>
               )}
             </>
           )}
-          <div className="flex justify-between text-[10px] text-white/50 pt-1 border-t border-white/10">
+          <div className={`flex justify-between border-t pt-1 text-[10px] ${tokens.isDark ? "border-white/10 text-slate-400" : "border-slate-100 text-slate-500"}`}>
             <span>Records:</span>
             <span>{item.count}</span>
           </div>
         </div>
-        <div className="mt-2 text-[9px] text-[#34d399] font-bold">
+        <div className="mt-2 text-[10px] font-semibold text-emerald-600">
           {isScatter
             ? item.categoryCol && item.categoryValue
               ? `Click to filter by ${item.categoryCol} = "${item.categoryValue}"`
@@ -268,11 +264,11 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Donut / Pie View
   if (config.type === 'donut') {
     return (
-      <div className="h-64 w-full">
+      <div className="aura-recharts h-64 w-full min-w-0">
         <ResponsiveContainer width="100%" height="100%">
           <PieChart>
             <Tooltip content={<CustomTooltip />} />
-            {config.showLegend && <Legend wrapperStyle={{ fontSize: '11px', fontFamily: 'monospace' }} />}
+            {config.showLegend && <Legend wrapperStyle={AURA_CHART_LEGEND_STYLE} />}
             <Pie
               data={data}
               dataKey="value"
@@ -322,7 +318,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Stacked Bar Chart
   if (config.type === 'stacked-bar' && seriesKeys && seriesKeys.length > 0) {
     return (
-      <div className="h-64 w-full">
+      <div className="aura-recharts h-64 w-full min-w-0">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart
             data={data}
@@ -347,7 +343,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
               tick={{ fontSize: 10, fill: tokens.tickFill }}
             />
             <Tooltip content={<CustomTooltip />} />
-            {config.showLegend && <Legend wrapperStyle={{ fontSize: '10px', fontFamily: 'monospace' }} />}
+            {config.showLegend && <Legend wrapperStyle={AURA_CHART_LEGEND_STYLE} />}
             {seriesKeys.map((sKey, idx) => (
               <Bar
                 key={sKey}
@@ -366,7 +362,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Histogram
   if (config.type === 'histogram') {
     return (
-      <div className="h-64 w-full">
+      <div className="aura-recharts h-64 w-full min-w-0">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={data} margin={{ top: 15, right: 20, left: 0, bottom: 25 }} barCategoryGap={2}>
             <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
@@ -397,7 +393,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Horizontal Bar Chart
   if (config.type === 'horizontal-bar') {
     return (
-      <div className="h-64 w-full">
+      <div className="aura-recharts h-64 w-full min-w-0">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart
             layout="vertical"
@@ -452,7 +448,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Area / Line Chart
   if (config.type === 'area' || config.type === 'line') {
     return (
-      <div className="h-64 w-full">
+      <div className="aura-recharts h-64 w-full min-w-0">
         <ResponsiveContainer width="100%" height="100%">
           {config.type === 'area' ? (
             <AreaChart
@@ -542,7 +538,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
   // Scatter Plot (never cross-filters by synthetic "Point N" labels)
   if (config.type === 'scatter') {
     return (
-      <div className="h-64 w-full">
+      <div className="aura-recharts h-64 w-full min-w-0">
         <ResponsiveContainer width="100%" height="100%">
           <ScatterChart margin={{ top: 20, right: 20, bottom: 20, left: 20 }}>
             <CartesianGrid strokeDasharray="2 2" stroke={tokens.gridStroke} />
@@ -584,7 +580,7 @@ export const ChartRenderer: React.FC<ChartRendererProps> = ({
 
   // Default: Column / Vertical Bar Chart
   return (
-    <div className="h-64 w-full">
+    <div className="aura-recharts h-64 w-full min-w-0">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart
           data={data}
