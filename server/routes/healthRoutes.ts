@@ -1,6 +1,7 @@
 import { Router } from 'express';
-import { isDatabaseConfigured, pool } from '../../src/db/index.ts';
+import { isDatabaseConfigured, pool, verifyDatabaseRlsEnforcement } from '../../src/db/index.ts';
 import { adminAuth, firebaseProjectId } from '../../src/lib/firebase-admin.ts';
+import { expressHealthLimiter } from '../middleware/rateLimit.ts';
 import { isOpenAiConfigured } from '../services/openaiService.ts';
 
 export const healthRouter = Router();
@@ -21,6 +22,7 @@ interface ReadinessState {
   aiProviderConfigured: boolean;
   databaseConfigured: boolean;
   databaseReachable: boolean;
+  rlsEnforced: boolean;
   authConfigured: boolean;
   coreReady: boolean;
   productionReady: boolean;
@@ -77,17 +79,40 @@ async function computeFreshReadinessState(): Promise<ReadinessState> {
   );
   const aiConfigured = isOpenAiConfigured();
 
+  let rlsEnforced = false;
+  if (dbProbe.reachable) {
+    try {
+      const rls = await verifyDatabaseRlsEnforcement();
+      rlsEnforced = rls.roleValid && rls.canAssumeRole && rls.missingForcedTables.length === 0;
+      if (!rlsEnforced) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'database_rls_verification_failed',
+            roleValid: rls.roleValid,
+            canAssumeRole: rls.canAssumeRole,
+            missingForcedTablesCount: rls.missingForcedTables.length,
+          })
+        );
+      }
+    } catch {
+      rlsEnforced = false;
+    }
+  }
+
   const blockerCodes: string[] = [];
   if (!dbConfigured) {
     blockerCodes.push('DB_UNCONFIGURED');
   } else if (!dbProbe.reachable) {
     blockerCodes.push(dbProbe.errorCode || 'DB_UNREACHABLE');
+  } else if (!rlsEnforced) {
+    blockerCodes.push('DB_RLS_MISCONFIGURED');
   }
   if (!authConfigured) {
     blockerCodes.push('AUTH_UNCONFIGURED');
   }
 
-  const coreReady = dbConfigured && dbProbe.reachable && authConfigured;
+  const coreReady = dbConfigured && dbProbe.reachable && rlsEnforced && authConfigured;
   const aiCapability: 'AVAILABLE' | 'NOT_CONFIGURED' = aiConfigured ? 'AVAILABLE' : 'NOT_CONFIGURED';
   const status: ReadinessState['status'] = !coreReady
     ? 'NOT_READY'
@@ -104,9 +129,10 @@ async function computeFreshReadinessState(): Promise<ReadinessState> {
     aiProviderConfigured: aiConfigured,
     databaseConfigured: dbConfigured,
     databaseReachable: dbProbe.reachable,
+    rlsEnforced,
     authConfigured,
     coreReady,
-    // Readiness reflects core platform dependencies (PostgreSQL + Auth); AI is optional.
+    // Readiness reflects core platform dependencies (PostgreSQL + RLS + Auth); AI is optional.
     productionReady: coreReady,
     blockerCodes,
     timestamp: new Date().toISOString(),
@@ -138,19 +164,20 @@ healthRouter.get('/live', (_req, res) => {
   res.status(200).send('LIVE');
 });
 
-healthRouter.get('/health', async (_req, res) => {
+healthRouter.get('/health', expressHealthLimiter, async (_req, res) => {
   const state = await computeReadinessState();
   res.json({
     status: state.status,
     healthStatus: state.coreReady ? 'ok' : 'degraded',
     coreReady: state.coreReady,
     productionReady: state.productionReady,
+    rlsEnforced: state.rlsEnforced,
     aiCapability: state.aiCapability,
     timestamp: state.timestamp,
   });
 });
 
-healthRouter.get('/ready', async (_req, res) => {
+healthRouter.get('/ready', expressHealthLimiter, async (_req, res) => {
   const state = await computeReadinessState();
   const httpStatus = state.coreReady ? 200 : 503;
   res.status(httpStatus).json(state);

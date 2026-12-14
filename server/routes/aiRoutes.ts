@@ -30,7 +30,6 @@ export const aiRouter = Router();
 // Applied explicitly to each AI endpoint so /api/v1/* and unknown /api/* routes are never intercepted.
 // Pre-auth IP throttling runs before Firebase token verification to block unauthenticated token floods.
 const aiGuard = [
-  expressAiLimiter,
   limitPreAuthIpTraffic,
   requireAuth,
   requireWorkspaceRole('Viewer'),
@@ -113,7 +112,7 @@ export function validateGeneratedCode(params: {
 }
 
 // Autonomous Executive Analysis Endpoint (with DLP payload redaction)
-aiRouter.post('/analyze', ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
+aiRouter.post('/analyze', expressAiLimiter, ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
   try {
     const body = asObject(req.body);
     if (!body) {
@@ -249,7 +248,7 @@ aiRouter.post('/analyze', ...aiGuard, async (req: AiBudgetAwareRequest, res) => 
 });
 
 // Natural Language Analytics ("Ask Data") Endpoint (with DLP payload redaction)
-aiRouter.post('/ask', ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
+aiRouter.post('/ask', expressAiLimiter, ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
   try {
     const body = asObject(req.body);
     if (!body) {
@@ -404,7 +403,7 @@ aiRouter.post('/ask', ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
 });
 
 // Model-Aware, Dialect-Validated DAX & SQL Draft Generation Endpoint
-aiRouter.post('/dax-sql', ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
+aiRouter.post('/dax-sql', expressAiLimiter, ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
   try {
     const parsedBody = daxSqlBodySchema.safeParse(req.body);
     if (!parsedBody.success) {
@@ -967,7 +966,7 @@ async function planDashboardSpecWithAi(params: {
   }
 }
 
-aiRouter.post('/ai/dashboards/generate', ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
+aiRouter.post('/ai/dashboards/generate', expressAiLimiter, ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
   try {
     const parsed = generateDashboardBodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1010,7 +1009,7 @@ aiRouter.post('/ai/dashboards/generate', ...aiGuard, async (req: AiBudgetAwareRe
   }
 });
 
-aiRouter.post('/ai/dashboards/refine', ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
+aiRouter.post('/ai/dashboards/refine', expressAiLimiter, ...aiGuard, async (req: AiBudgetAwareRequest, res) => {
   try {
     const parsed = refineDashboardBodySchema.safeParse(req.body);
     if (!parsed.success) {

@@ -13,7 +13,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit",
     "db:generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
-    "db:migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts",
+    "db:migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts && tsx scripts/ensureRlsRoleGrant.ts",
     "check:secrets": "node scripts/checkSecrets.mjs",
     "test": "node scripts/checkSecrets.mjs && tsx test/edgeCases.test.ts && tsx test/dashboardEngine.test.ts && tsx test/apiSecurity.test.ts && tsx test/mathIntegrity.test.ts"
   },

@@ -6,11 +6,14 @@ import http from 'http';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import { eq } from 'drizzle-orm';
+import { Pool } from 'pg';
 import { createApp } from '../server.ts';
 import { extractRequestedWorkspaceId, hasMinimumRole, type AuthRequest } from '../server/middleware/auth.ts';
 import {
   AiUsageLedgerError,
   checkWorkspaceAiBudget,
+  enforceAiUsageBudget,
+  estimateAiRequestReservedTokens,
   limitAiTraffic,
   limitConnectorProbeTraffic,
   limitPreAuthIpTraffic,
@@ -21,6 +24,7 @@ import {
   releaseWorkspaceAiReservation,
   reserveWorkspaceAiBudget,
   resetAiTrafficForTests,
+  type AiBudgetAwareRequest,
 } from '../server/middleware/rateLimit.ts';
 import { MANDATORY_AUDIT_ACTIONS, recordServerAuditLog } from '../server/services/auditService.ts';
 import { inspectAndRedactAiPayload } from '../server/services/dlpService.ts';
@@ -73,12 +77,14 @@ import { evaluateProductionQualityGate } from '../src/lib/productionQualityGate.
 import {
   assertProductionDatabaseSecurity,
   db,
+  ensureRlsRoleMembershipForUser,
   isDatabaseConfigured,
   parseSqlPort,
   parseSqlSsl,
   pool,
   TENANT_RLS_TABLES,
   verifyDatabaseRlsEnforcement,
+  verifyStartupDatabaseRls,
   withTenantTransaction,
 } from '../src/db/index.ts';
 import {
@@ -257,9 +263,33 @@ async function runTests() {
       `status=${readyRes.status}, coreReady=${readyBody.coreReady}`
     );
     assert(
-      typeof readyBody.databaseReachable === 'boolean' && typeof readyBody.coreReady === 'boolean',
-      '/api/ready reports live databaseReachable and coreReady booleans'
+      typeof readyBody.databaseReachable === 'boolean' &&
+        typeof readyBody.coreReady === 'boolean' &&
+        typeof readyBody.rlsEnforced === 'boolean',
+      '/api/ready reports live databaseReachable, rlsEnforced, and coreReady booleans'
     );
+    const analyzeReserve = estimateAiRequestReservedTokens({
+      path: '/analyze',
+      originalUrl: '/api/analyze',
+      body: { filename: 'small.csv' },
+    });
+    const dashboardLargeReserve = estimateAiRequestReservedTokens({
+      path: '/ai/dashboards/generate',
+      originalUrl: '/api/ai/dashboards/generate',
+      body: { prompt: 'x'.repeat(3000) },
+    });
+    assert(
+      analyzeReserve >= 1_500 && dashboardLargeReserve > analyzeReserve + 1_000,
+      'estimateAiRequestReservedTokens computes conservative non-zero token reservations scaled by route and payload size',
+      `analyze=${analyzeReserve}, dashboardLarge=${dashboardLargeReserve}`
+    );
+    if (!isDatabaseConfigured()) {
+      const startupNoDb = await verifyStartupDatabaseRls();
+      assert(
+        startupNoDb.checked === false && startupNoDb.reachable === false && startupNoDb.enforced === false,
+        'verifyStartupDatabaseRls returns cleanly when PostgreSQL is unconfigured'
+      );
+    }
     assert(
       !('aiModel' in healthBody) && !('aiModel' in readyBody) && !('productionBlockers' in readyBody),
       '/api/health and /api/ready omit internal model names and verbose diagnostic blocker prose'
@@ -1685,6 +1715,68 @@ async function runTests() {
             budgetAfterCap.allowed === false,
             'recordWorkspaceAiUsage + checkWorkspaceAiBudget enforce persistent monthly AI request & token caps'
           );
+
+          // Concurrent enforceAiUsageBudget token ceiling test (plenty of requests=100, tight token ceiling=4000)
+          const tokenCeilUserUid = `test-aitok-${runSuffix}`;
+          const tokenCeilRecord = await getOrCreateUser(
+            tokenCeilUserUid,
+            `aitok.${runSuffix}@aura.test`,
+            'AI Token Ceil User',
+            false
+          );
+          try {
+            process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE = '100';
+            process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE = '4000';
+            const middlewareResults = await Promise.all(
+              Array.from({ length: 5 }, () => {
+                return new Promise<{ allowed: boolean; status: number; code?: string; reservation?: any }>((resolve) => {
+                  const req = {
+                    path: '/ask',
+                    originalUrl: '/api/ask',
+                    body: { question: 'Total revenue by region?' },
+                    workspaceId: tokenCeilRecord.defaultWorkspaceId,
+                    authUser: { uid: tokenCeilUserUid },
+                  } as unknown as AiBudgetAwareRequest;
+                  let statusSent = 200;
+                  const res = {
+                    status(code: number) {
+                      statusSent = code;
+                      return this;
+                    },
+                    json(payload: any) {
+                      resolve({
+                        allowed: false,
+                        status: statusSent,
+                        code: payload?.code,
+                      });
+                      return this;
+                    },
+                  } as any;
+                  void enforceAiUsageBudget(req, res, () => {
+                    resolve({
+                      allowed: true,
+                      status: 200,
+                      reservation: req.aiBudgetReservation,
+                    });
+                  });
+                });
+              })
+            );
+            const passedMiddleware = middlewareResults.filter((r) => r.allowed);
+            const blockedMiddleware = middlewareResults.filter((r) => !r.allowed && r.status === 429 && r.code === 'AI_USAGE_BUDGET_EXCEEDED');
+            assert(
+              passedMiddleware.length === 2 && blockedMiddleware.length === 3,
+              'enforceAiUsageBudget enforces monthly token ceiling concurrently via pre-call token reservation (429 AI_USAGE_BUDGET_EXCEEDED)',
+              `passed=${passedMiddleware.length}, blocked=${blockedMiddleware.length}`
+            );
+            for (const item of passedMiddleware) {
+              if (item.reservation) {
+                await releaseWorkspaceAiReservation(item.reservation);
+              }
+            }
+          } finally {
+            await db.delete(users).where(eq(users.uid, tokenCeilUserUid));
+          }
         } finally {
           if (prevAiReqQuota === undefined) delete process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE;
           else process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE = prevAiReqQuota;
@@ -1692,7 +1784,13 @@ async function runTests() {
           else process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE = prevAiTokQuota;
         }
 
-        // 6) SQL-layer PostgreSQL FORCE ROW LEVEL SECURITY enforcement & cross-tenant read/insert blocking
+        // 6) SQL-layer PostgreSQL FORCE ROW LEVEL SECURITY enforcement, startup validation & non-superuser SQL_USER check
+        const startupRlsCheck = await verifyStartupDatabaseRls({ failOnUnreachable: true });
+        assert(
+          startupRlsCheck.checked && startupRlsCheck.reachable && startupRlsCheck.enforced,
+          'verifyStartupDatabaseRls verifies FORCE ROW LEVEL SECURITY and active SQL_USER membership at startup'
+        );
+
         const rlsVerification = await verifyDatabaseRlsEnforcement();
         assert(
           rlsVerification.roleValid &&
@@ -1706,6 +1804,9 @@ async function runTests() {
         const outsiderUid = `test-outsider-${runSuffix}`;
         const outsiderEmail = `outsider.${runSuffix}@aura.test`;
         await getOrCreateUser(outsiderUid, outsiderEmail, 'Outsider', false);
+        const runtimeProbeRole = `aura_ci_probe_${runSuffix}`;
+        const runtimeProbePassword = crypto.randomBytes(16).toString('hex');
+        let runtimeProbePool: Pool | null = null;
         try {
           const ownerSeenDatasets = await withTenantTransaction(ownerUid, (tx) =>
             tx.select({ id: datasets.id, workspaceId: datasets.workspaceId }).from(datasets)
@@ -1741,7 +1842,79 @@ async function runTests() {
             rlsInsertBlocked,
             'PostgreSQL RLS WITH CHECK policy blocks cross-tenant INSERT even if application-layer workspace check is bypassed'
           );
+
+          // Simulate separate production SQL_USER (non-superuser, non-owner) granted via ensureRlsRoleMembershipForUser
+          await pool.query(
+            `CREATE ROLE "${runtimeProbeRole}" LOGIN PASSWORD '${runtimeProbePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`
+          );
+          runtimeProbePool = new Pool({
+            host: process.env.SQL_HOST,
+            port: parseSqlPort(process.env.SQL_PORT),
+            user: runtimeProbeRole,
+            password: runtimeProbePassword,
+            database: process.env.SQL_DB_NAME,
+            ssl: parseSqlSsl(process.env.SQL_SSL, process.env.SQL_SSL_REJECT_UNAUTHORIZED),
+            max: 2,
+          });
+
+          let probeFailedBeforeGrant = false;
+          const clientBefore = await runtimeProbePool.connect();
+          try {
+            await clientBefore.query('BEGIN');
+            await clientBefore.query(`SET LOCAL ROLE aura_tenant_rls`);
+            await clientBefore.query('ROLLBACK');
+          } catch {
+            probeFailedBeforeGrant = true;
+            await clientBefore.query('ROLLBACK').catch(() => {});
+          } finally {
+            clientBefore.release();
+          }
+
+          await ensureRlsRoleMembershipForUser(pool, runtimeProbeRole);
+
+          let probeActiveRoleAfterGrant = '';
+          let probeCrossTenantRows = -1;
+          let probeCrossTenantInsertBlocked = false;
+          const clientAfter = await runtimeProbePool.connect();
+          try {
+            await clientAfter.query('BEGIN');
+            await clientAfter.query(`SELECT set_config('app.current_user_uid', $1, true)`, [outsiderUid]);
+            await clientAfter.query(`SET LOCAL ROLE aura_tenant_rls`);
+            const roleRes = await clientAfter.query(`SELECT current_user AS active_role`);
+            probeActiveRoleAfterGrant = roleRes.rows[0]?.active_role || '';
+            const dsRes = await clientAfter.query(
+              `SELECT id FROM public.datasets WHERE workspace_id = $1`,
+              [ownerRecord.defaultWorkspaceId]
+            );
+            probeCrossTenantRows = dsRes.rows.length;
+            try {
+              await clientAfter.query(`SAVEPOINT rls_probe_sp`);
+              await clientAfter.query(
+                `INSERT INTO public.saved_insights (id, workspace_id, user_uid, title, insight_type, preview, target_tab, payload_json) VALUES ($1, $2, $3, 'Hijack', 'INSIGHT', 'Blocked', 'overview', '{}'::jsonb)`,
+                [`ins-probe-${runSuffix}`, ownerRecord.defaultWorkspaceId, outsiderUid]
+              );
+            } catch {
+              probeCrossTenantInsertBlocked = true;
+              await clientAfter.query(`ROLLBACK TO SAVEPOINT rls_probe_sp`);
+            }
+            await clientAfter.query('COMMIT');
+          } finally {
+            clientAfter.release();
+          }
+
+          assert(
+            probeFailedBeforeGrant &&
+              probeActiveRoleAfterGrant === 'aura_tenant_rls' &&
+              probeCrossTenantRows === 0 &&
+              probeCrossTenantInsertBlocked,
+            'Non-superuser runtime SQL_USER fails closed before grant, assumes aura_tenant_rls after ensureRlsRoleMembershipForUser, and stays isolated by RLS'
+          );
         } finally {
+          if (runtimeProbePool) {
+            await runtimeProbePool.end().catch(() => {});
+          }
+          await pool.query(`DROP OWNED BY "${runtimeProbeRole}"`).catch(() => {});
+          await pool.query(`DROP ROLE IF EXISTS "${runtimeProbeRole}"`).catch(() => {});
           await db.delete(users).where(eq(users.uid, outsiderUid));
         }
       } finally {

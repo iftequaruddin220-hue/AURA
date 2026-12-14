@@ -7,7 +7,12 @@ import { healthRouter } from './server/routes/healthRoutes.ts';
 import { aiRouter } from './server/routes/aiRoutes.ts';
 import { cleanupAbandonedUploads, workspaceRouter } from './server/routes/workspaceRoutes.ts';
 import { expressStaticLimiter } from './server/middleware/rateLimit.ts';
-import { assertProductionDatabaseSecurity, isDatabaseConfigured, pool } from './src/db/index.ts';
+import {
+  assertProductionDatabaseSecurity,
+  isDatabaseConfigured,
+  pool,
+  verifyStartupDatabaseRls,
+} from './src/db/index.ts';
 
 function resolveRequestId(rawHeader: string | string[] | undefined): string {
   const candidate = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
@@ -139,6 +144,9 @@ export function createApp(): express.Express {
 
 async function startServer() {
   assertProductionDatabaseSecurity();
+  await verifyStartupDatabaseRls({
+    failOnUnreachable: process.env.REQUIRE_DB_AT_STARTUP === 'true',
+  });
 
   const rawPort = process.env.PORT || '3000';
   const portValue = Number(rawPort);

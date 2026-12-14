@@ -13,6 +13,7 @@ const CONNECTOR_PROBES_PER_MINUTE = 10;
 const DEFAULT_PRE_AUTH_IP_PER_MINUTE = 180;
 const DEFAULT_AI_MONTHLY_REQUEST_BUDGET = 1_000;
 const DEFAULT_AI_MONTHLY_TOKEN_BUDGET = 2_000_000;
+const DEFAULT_RESERVED_TOKENS_PER_REQUEST = 2_000;
 
 let activeAiRequests = 0;
 const preAuthIpWindows = new Map<string, { count: number; resetAt: number }>();
@@ -54,6 +55,17 @@ export const expressStaticLimiter = rateLimit({
   message: {
     code: 'STATIC_RATE_LIMIT_EXCEEDED',
     error: 'Too many page requests. Please retry shortly.',
+  },
+});
+
+export const expressHealthLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 300,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    code: 'HEALTH_RATE_LIMIT_EXCEEDED',
+    error: 'Too many readiness probe requests. Please retry shortly.',
   },
 });
 
@@ -376,10 +388,44 @@ export async function checkWorkspaceAiBudget(
   };
 }
 
+export function estimateAiRequestReservedTokens(req: Pick<Request, 'path' | 'originalUrl' | 'body'>): number {
+  const targetPath = (req.path || req.originalUrl || '').toLowerCase();
+  let completionBudget = 2_000;
+  let promptOverhead = 400;
+
+  if (targetPath.includes('/ai/dashboards/')) {
+    completionBudget = 2_000;
+    promptOverhead = 800;
+  } else if (targetPath.includes('/dax-sql')) {
+    completionBudget = 1_800;
+    promptOverhead = 400;
+  } else if (targetPath.includes('/ask')) {
+    completionBudget = 1_400;
+    promptOverhead = 400;
+  } else if (targetPath.includes('/analyze')) {
+    completionBudget = 1_200;
+    promptOverhead = 350;
+  }
+
+  let inputBytes = 0;
+  if (req.body !== undefined && req.body !== null) {
+    try {
+      inputBytes = Buffer.byteLength(
+        typeof req.body === 'string' ? req.body : JSON.stringify(req.body),
+        'utf8'
+      );
+    } catch {
+      inputBytes = 4_096;
+    }
+  }
+  const inputTokens = Math.ceil(inputBytes / 3);
+  return Math.max(1_000, promptOverhead + inputTokens + completionBudget);
+}
+
 /**
- * Atomically checks and reserves 1 AI request (and optional estimated tokens) using a row-locked
+ * Atomically checks and reserves 1 AI request and conservative estimated tokens using a row-locked
  * `SELECT ... FOR UPDATE` on `(workspace_id, month_key)` inside the tenant RLS transaction.
- * Concurrent requests serialize cleanly on the ledger row so spending limits cannot be overrun.
+ * Concurrent requests serialize cleanly on the ledger row so request and token ceilings cannot be overrun.
  */
 export async function reserveWorkspaceAiBudget(params: {
   workspaceId: string;
@@ -394,7 +440,8 @@ export async function reserveWorkspaceAiBudget(params: {
   reservation: AiBudgetReservation | null;
 }> {
   const quotas = getAiMonthlyQuotas();
-  const safeReservedTokens = Math.max(0, Math.round(params.reservedTokens ?? 0));
+  const requestedTokens = params.reservedTokens ?? DEFAULT_RESERVED_TOKENS_PER_REQUEST;
+  const safeReservedTokens = Math.max(1, Math.round(requestedTokens));
   const monthKey = currentUsageMonthKey();
 
   if (!isDatabaseConfigured()) {
@@ -628,7 +675,12 @@ export async function enforceAiUsageBudget(
     return;
   }
   try {
-    const budget = await reserveWorkspaceAiBudget({ workspaceId, userUid });
+    const reservedTokens = estimateAiRequestReservedTokens(req);
+    const budget = await reserveWorkspaceAiBudget({
+      workspaceId,
+      userUid,
+      reservedTokens,
+    });
     if (!budget.allowed) {
       res.status(429).json({
         code: 'AI_USAGE_BUDGET_EXCEEDED',

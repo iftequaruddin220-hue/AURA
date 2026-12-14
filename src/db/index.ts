@@ -231,4 +231,82 @@ export async function verifyDatabaseRlsEnforcement(): Promise<{
   };
 }
 
+function quotePgIdentifier(identifier: string): string {
+  return `"${identifier.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Ensures the target runtime PostgreSQL role has membership in `aura_tenant_rls` plus
+ * required schema, table, sequence, and helper-function privileges when `SQL_USER` differs from `SQL_ADMIN_USER`.
+ */
+export async function ensureRlsRoleMembershipForUser(
+  executor: Pick<Pool, 'query'>,
+  targetRole: string
+): Promise<void> {
+  const roleName = targetRole.trim();
+  if (!roleName) {
+    throw new Error('Target PostgreSQL role name is required.');
+  }
+  const roleExists = await executor.query(
+    `SELECT 1 FROM pg_roles WHERE rolname = $1 LIMIT 1`,
+    [roleName]
+  );
+  if (roleExists.rows.length === 0) {
+    throw new Error(`Configured runtime database role "${roleName}" does not exist in PostgreSQL.`);
+  }
+
+  const rlsRoleExists = await executor.query(
+    `SELECT 1 FROM pg_roles WHERE rolname = 'aura_tenant_rls' LIMIT 1`
+  );
+  if (rlsRoleExists.rows.length === 0) {
+    throw new Error('PostgreSQL role aura_tenant_rls does not exist. Apply migrations first.');
+  }
+
+  const quotedRole = quotePgIdentifier(roleName);
+  await executor.query(`GRANT aura_tenant_rls TO ${quotedRole}`);
+  await executor.query(`GRANT USAGE ON SCHEMA public TO ${quotedRole}`);
+  await executor.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${quotedRole}`);
+  await executor.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${quotedRole}`);
+  await executor.query(`GRANT EXECUTE ON FUNCTION public.aura_current_uid() TO ${quotedRole}`);
+  await executor.query(`GRANT EXECUTE ON FUNCTION public.aura_has_workspace_access(text) TO ${quotedRole}`);
+  await executor.query(`GRANT EXECUTE ON FUNCTION public.aura_current_invite_token_hash() TO ${quotedRole}`);
+  await executor.query(`GRANT EXECUTE ON FUNCTION public.aura_cleanup_abandoned_uploads(timestamp) TO ${quotedRole}`);
+}
+
+/**
+ * Validates at server startup that a configured & reachable PostgreSQL database enforces
+ * `FORCE ROW LEVEL SECURITY` on all tenant tables and allows the active `SQL_USER` to assume `aura_tenant_rls`.
+ */
+export async function verifyStartupDatabaseRls(options?: {
+  failOnUnreachable?: boolean;
+}): Promise<{ checked: boolean; reachable: boolean; enforced: boolean }> {
+  if (!isDatabaseConfigured()) {
+    return { checked: false, reachable: false, enforced: false };
+  }
+  try {
+    await pool.query('SELECT 1');
+  } catch (error) {
+    if (options?.failOnUnreachable) {
+      throw new Error('PostgreSQL is configured as required at startup but is unreachable.', {
+        cause: error,
+      });
+    }
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'startup_db_unreachable_relying_on_readiness_gate',
+      })
+    );
+    return { checked: false, reachable: false, enforced: false };
+  }
+
+  const rls = await verifyDatabaseRlsEnforcement();
+  if (!rls.roleValid || !rls.canAssumeRole || rls.missingForcedTables.length > 0) {
+    throw new Error(
+      `PostgreSQL RLS startup verification failed: roleValid=${rls.roleValid}, canAssumeRole=${rls.canAssumeRole}, missingForcedTables=[${rls.missingForcedTables.join(', ')}]. Ensure migrations are applied and GRANT aura_tenant_rls TO the configured SQL_USER.`
+    );
+  }
+  return { checked: true, reachable: true, enforced: true };
+}
+
 export { pool };
