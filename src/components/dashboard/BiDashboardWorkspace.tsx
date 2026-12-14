@@ -293,6 +293,52 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
     });
   }, [plannedSpec, dataset, activePreset, semanticProfile, activeFactBundle]);
 
+  // Convert the preset currently previewed in Overview into the editable dashboard
+  // before entering Editor, Presentation, or saving from Overview.
+  const materializeActivePreset = (): DashboardDefinition | null => {
+    if (!currentDashboard) return null;
+
+    const generatedDashboard = dashboardSpecToDefinition(activeSpec, dataset, semanticProfile);
+    const existingFilters = currentDashboard.filters || [];
+    const filters = generatedDashboard.filters.map((filter) => {
+      const existing = existingFilters.find((candidate) => candidate.column === filter.column);
+      if (!existing) return filter;
+      return {
+        ...filter,
+        selectedValues: existing.selectedValues || [],
+        datePreset: existing.datePreset || filter.datePreset || 'ALL',
+        dateRange: existing.dateRange,
+        numericRange: existing.numericRange,
+      };
+    });
+
+    const nextDashboard: DashboardDefinition = {
+      ...currentDashboard,
+      ...generatedDashboard,
+      id: currentDashboard.id,
+      owner: currentDashboard.owner,
+      status: 'Draft',
+      version: currentDashboard.version || 1,
+      theme,
+      filters,
+      isFavorite: currentDashboard.isFavorite,
+      versions: currentDashboard.versions || [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    setDashboards((previous) =>
+      previous.map((dashboard) => (dashboard.id === currentDashboard.id ? nextDashboard : dashboard))
+    );
+    return nextDashboard;
+  };
+
+  const handleSetWorkspaceView = (view: DashboardWorkspaceView) => {
+    if (view !== 'WORKSPACE_HOME' && workspaceView === 'WORKSPACE_HOME') {
+      materializeActivePreset();
+    }
+    setWorkspaceView(view);
+  };
+
   const handleSelectPreset = (preset: DashboardPresetId) => {
     setActivePreset(preset);
     if (plannedSpec && plannedSpec.preset !== preset) {
@@ -539,26 +585,30 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
 
   const handleSaveDashboard = async (targetStatus: 'SAVED' | 'PUBLISHED' = 'SAVED') => {
     if (!currentDashboard || isSaving) return;
+    const dashboardToSave =
+      workspaceView === 'WORKSPACE_HOME'
+        ? materializeActivePreset() || currentDashboard
+        : currentDashboard;
     setIsSaving(true);
     setPersistenceError(null);
 
     const versionSnapshot: DashboardVersion = {
       id: `version-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      versionNumber: (currentDashboard.version || 1) + 1,
+      versionNumber: (dashboardToSave.version || 1) + 1,
       versionName:
         targetStatus === 'PUBLISHED'
           ? `Published ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
           : `Saved ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
       timestamp: new Date().toISOString(),
-      definition: JSON.parse(JSON.stringify(currentDashboard)),
-      description: `${targetStatus === 'PUBLISHED' ? 'Published' : 'Saved'} ${currentDashboard.visuals.length} visuals`,
+      definition: JSON.parse(JSON.stringify(dashboardToSave)),
+      description: `${targetStatus === 'PUBLISHED' ? 'Published' : 'Saved'} ${dashboardToSave.visuals.length} visuals`,
     };
 
     const draftPayload: DashboardDefinition = {
-      ...currentDashboard,
+      ...dashboardToSave,
       theme,
       preset: activePreset,
-      versions: [versionSnapshot, ...(currentDashboard.versions || [])].slice(0, 20),
+      versions: [versionSnapshot, ...(dashboardToSave.versions || [])].slice(0, 20),
       updatedAt: new Date().toISOString(),
     };
 
@@ -569,14 +619,14 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
           throw new Error('Authentication token unavailable.');
         }
 
-        const alreadyOnServer = persistedServerIds.has(currentDashboard.id);
+        const alreadyOnServer = persistedServerIds.has(dashboardToSave.id);
         const resp = alreadyOnServer
           ? await patchJson<{ dashboard: { id: string; status: string; version: number } }>(
-              `/api/v1/dashboards/${encodeURIComponent(currentDashboard.id)}`,
+              `/api/v1/dashboards/${encodeURIComponent(dashboardToSave.id)}`,
               {
                 name: draftPayload.name,
                 status: targetStatus,
-                expectedVersion: currentDashboard.version || 1,
+                expectedVersion: dashboardToSave.version || 1,
                 versionComment: versionSnapshot.description,
                 definitionJson: draftPayload,
               },
@@ -602,7 +652,7 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
         setPersistedServerIds((prev) => new Set(prev).add(resp.dashboard.id));
         setDashboards((previous) =>
           previous.map((dashboard) =>
-            dashboard.id === currentDashboard.id
+            dashboard.id === dashboardToSave.id
               ? {
                   ...draftPayload,
                   id: resp.dashboard.id,
@@ -627,7 +677,7 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
     // Signed out: keep honest local Draft status in browser IndexedDB
     setDashboards((previous) =>
       previous.map((dashboard) =>
-        dashboard.id === currentDashboard.id
+        dashboard.id === dashboardToSave.id
           ? {
               ...draftPayload,
               status: 'Draft',
@@ -717,7 +767,11 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
     const safeBaseName = currentDashboard.name.replace(/\s+/g, '_');
 
     if (format === 'json') {
-      const content = JSON.stringify({ spec: activeSpec, definition: currentDashboard }, null, 2);
+      const definition =
+        workspaceView === 'WORKSPACE_HOME'
+          ? materializeActivePreset() || currentDashboard
+          : currentDashboard;
+      const content = JSON.stringify({ spec: activeSpec, definition }, null, 2);
       triggerBlobDownload(content, `${safeBaseName}_DashboardSpec.json`, 'application/json;charset=utf-8;');
       return;
     }
@@ -759,11 +813,20 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
   const handleCreateDashboard = (dashboard: DashboardDefinition, spec?: DashboardSpec) => {
     setDashboards((previous) => [dashboard, ...previous]);
     setActiveDashboardId(dashboard.id);
+    setActivePreset(
+      spec?.preset ||
+        dashboard.preset ||
+        (dashboard.type === 'Operations'
+          ? 'OPERATIONS_MONITOR'
+          : dashboard.type === 'Finance'
+          ? 'FINANCE_REVIEW'
+          : 'EXECUTIVE_BENTO')
+    );
     if (spec) {
-      setActivePreset(spec.preset);
       setPlannedSpec(spec);
       setWorkspaceView('WORKSPACE_HOME');
     } else {
+      setPlannedSpec(null);
       setWorkspaceView('CANVAS');
     }
   };
@@ -814,9 +877,23 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
         isSaving={isSaving}
         theme={theme}
         hasActiveCrossFilter={Boolean(activeCrossFilter)}
-        onSelectDashboard={(id) => setActiveDashboardId(id)}
+        onSelectDashboard={(id) => {
+          const selected = dashboards.find((dashboard) => dashboard.id === id);
+          if (!selected) return;
+          setActiveDashboardId(id);
+          setActivePreset(
+            selected.preset ||
+              (selected.type === 'Operations'
+                ? 'OPERATIONS_MONITOR'
+                : selected.type === 'Finance'
+                ? 'FINANCE_REVIEW'
+                : 'EXECUTIVE_BENTO')
+          );
+          setPlannedSpec(null);
+          setActiveCrossFilter(null);
+        }}
         onSelectDataset={onSelectDataset}
-        onSetWorkspaceView={setWorkspaceView}
+        onSetWorkspaceView={handleSetWorkspaceView}
         onToggleDesignMode={() => setIsDesignMode((previous) => !previous)}
         onChangeTheme={setTheme}
         onOpenCreateModal={() => setIsCreateModalOpen(true)}
@@ -860,7 +937,7 @@ export const BiDashboardWorkspace: React.FC<BiDashboardWorkspaceProps> = ({
             onOpenExplain={(visual) => setExplainingVisual(visual)}
             onOpenEditor={() => {
               setIsDesignMode(true);
-              setWorkspaceView('CANVAS');
+              handleSetWorkspaceView('CANVAS');
             }}
             onOpenAiPlanner={() => setIsAiBuilderModalOpen(true)}
           />
