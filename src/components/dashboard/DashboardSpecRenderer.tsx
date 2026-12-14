@@ -9,6 +9,12 @@ import {
   SlidersHorizontal,
   Edit3,
   Printer,
+  LayoutDashboard,
+  BookOpen,
+  Microscope,
+  Activity,
+  Landmark,
+  Check,
 } from 'lucide-react';
 import type { DatasetState, RawRow } from '../../types';
 import type { CrossFilterState, VisualConfig } from './types';
@@ -21,6 +27,14 @@ import {
 } from '../../lib/dashboard/spec';
 import { ChartRenderer } from './ChartRenderer';
 import { InfographicDashboardView } from './InfographicDashboardView';
+
+const PRESET_ICONS: Record<DashboardPresetId, React.ComponentType<{ className?: string }>> = {
+  EXECUTIVE_BENTO: LayoutDashboard,
+  STORY_INFOGRAPHIC: BookOpen,
+  ANALYST_EXPLORER: Microscope,
+  OPERATIONS_MONITOR: Activity,
+  FINANCE_REVIEW: Landmark,
+};
 
 interface DashboardSpecRendererProps {
   dataset: DatasetState;
@@ -58,6 +72,33 @@ export const DashboardSpecRenderer: React.FC<DashboardSpecRendererProps> = ({
 
   const colMap = new Map(profile.columns.map((c) => [c.name, c]));
 
+  const visualGridClass =
+    activePreset === 'ANALYST_EXPLORER'
+      ? 'grid-cols-1 xl:grid-cols-2'
+      : activePreset === 'OPERATIONS_MONITOR'
+      ? 'grid-cols-1 lg:grid-cols-3'
+      : activePreset === 'FINANCE_REVIEW'
+      ? 'grid-cols-1 lg:grid-cols-2'
+      : 'grid-cols-1 lg:grid-cols-4';
+
+  const getVisualSpanClass = (visual: DashboardSpec['visuals'][number]) => {
+    if (activePreset === 'ANALYST_EXPLORER') {
+      return visual.type === 'scatter' || visual.type === 'table' ? 'xl:col-span-2' : 'xl:col-span-1';
+    }
+    if (activePreset === 'OPERATIONS_MONITOR') {
+      return visual.type === 'table' ? 'lg:col-span-3' : visual.type === 'area' ? 'lg:col-span-2' : 'lg:col-span-1';
+    }
+    if (activePreset === 'FINANCE_REVIEW') {
+      return visual.type === 'area' || visual.type === 'table' ? 'lg:col-span-2' : 'lg:col-span-1';
+    }
+    return {
+      1: 'lg:col-span-1',
+      2: 'lg:col-span-2',
+      3: 'lg:col-span-3',
+      4: 'lg:col-span-4',
+    }[visual.width || 2];
+  };
+
   const renderedKpis = spec.kpis
     .map((kpi) => ({
       kpi,
@@ -72,57 +113,103 @@ export const DashboardSpecRenderer: React.FC<DashboardSpecRendererProps> = ({
       className="space-y-5"
       style={{ fontFamily: "'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif" }}
     >
-      {/* Preset Switcher Strip */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-[0_1px_4px_rgba(15,23,42,0.03)]">
-        <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Dashboard presentation presets">
-          {DASHBOARD_PRESETS.map((preset) => {
+      {/* Decision-oriented dashboard preset selector */}
+      <section className="overflow-hidden rounded-[26px] border border-slate-200 bg-gradient-to-br from-white via-white to-slate-50 p-4 shadow-[0_8px_30px_rgba(15,23,42,0.04)] sm:p-5">
+        <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
+          <div className="max-w-2xl">
+            <div className="mb-1 flex items-center gap-2">
+              <span className="h-1.5 w-1.5 rounded-full bg-violet-600" />
+              <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-violet-700">
+                AURA · Dashboard lenses
+              </p>
+            </div>
+            <h2 className="text-xl font-bold tracking-tight text-slate-950 sm:text-2xl">
+              Choose your decision view
+            </h2>
+            <p className="mt-1 max-w-xl text-xs leading-relaxed text-slate-500">
+              One dataset, five focused ways to read it. Select the lens that matches the decision you need to make.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenAiPlanner}
+              className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-3.5 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-600"
+            >
+              <Sparkles className="h-4 w-4 text-violet-300" />
+              Re-plan with AI
+            </button>
+            <button
+              type="button"
+              onClick={onOpenEditor}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50"
+            >
+              <Edit3 className="h-4 w-4" />
+              Customize
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50"
+            >
+              <Printer className="h-4 w-4" />
+              Export PDF
+            </button>
+          </div>
+        </div>
+
+        <div
+          className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-5"
+          role="tablist"
+          aria-label="Dashboard presentation presets"
+        >
+          {DASHBOARD_PRESETS.map((preset, index) => {
             const isActive = activePreset === preset.id;
+            const PresetIcon = PRESET_ICONS[preset.id];
             return (
               <button
                 key={preset.id}
                 type="button"
                 role="tab"
                 aria-selected={isActive}
+                aria-label={`${preset.label}: ${preset.description}`}
                 onClick={() => onSelectPreset(preset.id)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                className={`group relative flex min-h-[142px] flex-col rounded-2xl border p-3.5 text-left transition-all duration-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-600 ${
                   isActive
-                    ? 'bg-violet-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                    ? 'border-slate-950 bg-slate-950 text-white shadow-[0_12px_28px_rgba(15,23,42,0.16)]'
+                    : 'border-slate-200 bg-white text-slate-800 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-[0_8px_20px_rgba(15,23,42,0.06)]'
                 }`}
               >
-                {preset.label}
+                <div className="flex items-start justify-between gap-2">
+                  <span className={`inline-flex h-9 w-9 items-center justify-center rounded-xl ${
+                    isActive ? 'bg-white/10 text-violet-200' : 'bg-slate-100 text-slate-600 group-hover:bg-violet-50 group-hover:text-violet-700'
+                  }`}>
+                    <PresetIcon className="h-[18px] w-[18px]" />
+                  </span>
+                  <span className={`font-mono text-[10px] font-semibold tracking-widest ${
+                    isActive ? 'text-white/45' : 'text-slate-300'
+                  }`}>
+                    0{index + 1}
+                  </span>
+                </div>
+                <span className="mt-3 text-[13px] font-bold tracking-tight">{preset.label}</span>
+                <span className={`mt-1 line-clamp-2 text-[10px] leading-relaxed ${
+                  isActive ? 'text-slate-300' : 'text-slate-500'
+                }`}>
+                  {preset.description}
+                </span>
+                {isActive && (
+                  <span className="mt-auto inline-flex items-center gap-1.5 pt-3 text-[9px] font-bold uppercase tracking-[0.16em] text-violet-200">
+                    <Check className="h-3 w-3" />
+                    Selected view
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onOpenAiPlanner}
-            className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-black flex items-center gap-1.5 cursor-pointer"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-violet-300" />
-            <span>Re-plan with AI</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenEditor}
-            className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Edit3 className="w-3.5 h-3.5" />
-            <span>Customize in Editor</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print / PDF</span>
-          </button>
-        </div>
-      </div>
+      </section>
 
       {/* Story Infographic Preset renders the unified editorial canvas over the SAME filteredRows */}
       {activePreset === 'STORY_INFOGRAPHIC' ? (
@@ -231,7 +318,7 @@ export const DashboardSpecRenderer: React.FC<DashboardSpecRendererProps> = ({
           </div>
 
           {/* Primary Bento Visual Grid */}
-          <div className="grid grid-cols-1 lg:grid-cols-4 gap-5">
+          <div className={`grid gap-5 ${visualGridClass}`}>
             {spec.visuals.map((visual) => {
               const metricMeta = colMap.get(visual.metricCol);
               const visualConfig: VisualConfig = {
@@ -256,12 +343,7 @@ export const DashboardSpecRenderer: React.FC<DashboardSpecRendererProps> = ({
                 factId: visual.factId,
               };
 
-              const spanClass = {
-                1: 'lg:col-span-1',
-                2: 'lg:col-span-2',
-                3: 'lg:col-span-3',
-                4: 'lg:col-span-4',
-              }[visual.width || 2];
+              const spanClass = getVisualSpanClass(visual);
 
               const showRationale = openRationaleId === visual.id;
 
