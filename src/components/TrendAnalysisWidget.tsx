@@ -25,6 +25,7 @@ import {
   ReferenceLine
 } from 'recharts';
 import { DatasetState } from '../types';
+import { AURA_CHART_COLORS, AURA_CHART_GRID, AURA_CHART_TOOLTIP } from './charts/chartTheme';
 import { formatNumber } from '../lib/metricEngine';
 
 interface TrendAnalysisWidgetProps {
@@ -387,13 +388,13 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
     {
       period: periodAnalysis.previousPeriodName,
       value: activeMetric.previousValue,
-      fill: '#a3a29e',
+      fill: '#CBD5E1',
       label: 'Previous Period',
     },
     {
       period: periodAnalysis.currentPeriodName,
       value: activeMetric.currentValue,
-      fill: activeMetric.direction === 'down' ? '#be123c' : '#1a1a1a',
+      fill: activeMetric.direction === 'down' ? '#D66B83' : AURA_CHART_COLORS.primary,
       label: 'Most Recent Period',
     },
   ];
@@ -613,48 +614,42 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
         </div>
 
         {/* Right Column: Visual Chart (Comparison Bar or Timeline) */}
-        <div className="lg:col-span-7 bg-[#fcfbf9] border border-[#e2e1de] p-5">
+        <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="flex items-center justify-between mb-4">
             <span className="meta text-[#1a1a1a]/60">
               {visualMode === 'comparison' ? 'Direct Period Comparison' : 'Multi-Period Trajectory'}
             </span>
             <div className="flex items-center space-x-3 text-[0.68rem] font-mono-space">
               <span className="flex items-center space-x-1">
-                <span className="w-2.5 h-2.5 bg-[#a3a29e] inline-block" />
+                <span className="w-2.5 h-2.5 bg-[#CBD5E1] inline-block" />
                 <span>Previous</span>
               </span>
               <span className="flex items-center space-x-1">
-                <span className="w-2.5 h-2.5 bg-[#1a1a1a] inline-block" />
+                <span className="w-2.5 h-2.5 bg-[#5B5BD6] inline-block" />
                 <span>Recent (Target)</span>
               </span>
             </div>
           </div>
 
-          <div className="h-64 w-full">
+          <div className="aura-recharts h-64 w-full min-w-0">
             <ResponsiveContainer width="100%" height="100%">
               {visualMode === 'comparison' ? (
                 <BarChart data={comparisonChartData} margin={{ top: 10, right: 10, left: 10, bottom: 20 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e1de" vertical={false} />
+                  <CartesianGrid {...AURA_CHART_GRID} />
                   <XAxis
                     dataKey="period"
-                    tick={{ fill: '#1a1a1a', fontSize: 11, fontFamily: 'Space Mono' }}
-                    axisLine={{ stroke: '#1a1a1a' }}
-                    tickLine={{ stroke: '#1a1a1a' }}
+                    tick={{ fill: AURA_CHART_COLORS.axis, fontSize: 11, fontWeight: 500 }}
+                    axisLine={false}
+                    tickLine={false}
                   />
                   <YAxis
-                    tick={{ fill: '#1a1a1a', fontSize: 10, fontFamily: 'Space Mono' }}
-                    axisLine={{ stroke: '#e2e1de' }}
-                    tickLine={{ stroke: '#e2e1de' }}
+                    tick={{ fill: AURA_CHART_COLORS.axis, fontSize: 10, fontWeight: 500 }}
+                    axisLine={false}
+                    tickLine={false}
                     tickFormatter={(val) => formatNumber(val, activeMetric.isCurrency, activeMetric.isPercent)}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#ffffff',
-                      border: '1px solid #1a1a1a',
-                      borderRadius: 0,
-                      fontFamily: 'Space Mono',
-                      fontSize: '11px',
-                    }}
+                    {...AURA_CHART_TOOLTIP}
                     formatter={(val: any) => [
                       formatNumber(Number(val), activeMetric.isCurrency, activeMetric.isPercent),
                       activeMetric.name,
@@ -669,27 +664,21 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                 </BarChart>
               ) : (
                 <BarChart data={timelineChartData} margin={{ top: 10, right: 10, left: 10, bottom: 20 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e1de" vertical={false} />
+                  <CartesianGrid {...AURA_CHART_GRID} />
                   <XAxis
                     dataKey="period"
-                    tick={{ fill: '#1a1a1a', fontSize: 10, fontFamily: 'Space Mono' }}
-                    axisLine={{ stroke: '#1a1a1a' }}
-                    tickLine={{ stroke: '#1a1a1a' }}
+                    tick={{ fill: AURA_CHART_COLORS.axis, fontSize: 10, fontWeight: 500 }}
+                    axisLine={false}
+                    tickLine={false}
                   />
                   <YAxis
-                    tick={{ fill: '#1a1a1a', fontSize: 10, fontFamily: 'Space Mono' }}
-                    axisLine={{ stroke: '#e2e1de' }}
-                    tickLine={{ stroke: '#e2e1de' }}
+                    tick={{ fill: AURA_CHART_COLORS.axis, fontSize: 10, fontWeight: 500 }}
+                    axisLine={false}
+                    tickLine={false}
                     tickFormatter={(val) => formatNumber(val, activeMetric.isCurrency, activeMetric.isPercent)}
                   />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#ffffff',
-                      border: '1px solid #1a1a1a',
-                      borderRadius: 0,
-                      fontFamily: 'Space Mono',
-                      fontSize: '11px',
-                    }}
+                    {...AURA_CHART_TOOLTIP}
                     formatter={(val: any) => [
                       formatNumber(Number(val), activeMetric.isCurrency, activeMetric.isPercent),
                       activeMetric.name,
@@ -699,8 +688,8 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                     {timelineChartData.map((entry, index) => (
                       <Cell
                         key={`cell-timeline-${index}`}
-                        fill={entry.isCurrent ? '#1a1a1a' : '#c9c7c3'}
-                        stroke={entry.isCurrent ? '#248a3d' : 'none'}
+                        fill={entry.isCurrent ? AURA_CHART_COLORS.primary : '#CBD5E1'}
+                        stroke={entry.isCurrent ? AURA_CHART_COLORS.teal : 'none'}
                         strokeWidth={entry.isCurrent ? 2 : 0}
                       />
                     ))}
