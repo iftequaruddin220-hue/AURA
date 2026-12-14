@@ -80,6 +80,29 @@ export function limitAiTraffic(req: Request, res: Response, next: NextFunction):
 }
 
 /**
+ * IP-only rate limiter for unauthenticated requests to workspace APIs.
+ * This runs before requireAuth so invalid-token traffic is bounded too.
+ */
+const unauthenticatedApiWindows = new Map<string, { count: number; resetAt: number }>();
+const UNAUTHENTICATED_API_REQUESTS_PER_MINUTE = 60;
+
+export function limitUnauthenticatedTraffic(req: Request, res: Response, next: NextFunction): void {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const verdict = consumeWindow(
+    unauthenticatedApiWindows,
+    `ip:${ip}`,
+    UNAUTHENTICATED_API_REQUESTS_PER_MINUTE,
+    60_000
+  );
+  if (!verdict.allowed) {
+    res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+    res.status(429).json({ error: 'Request limit reached. Try again shortly.' });
+    return;
+  }
+  next();
+}
+
+/**
  * General per-identity rate limiter for /api/v1/* endpoints.
  */
 export function limitWorkspaceApiTraffic(req: Request, res: Response, next: NextFunction): void {
