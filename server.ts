@@ -35,7 +35,8 @@ export function createApp(): express.Express {
   app.use(
     helmet({
       // Allow AI Studio preview iframe during dev preview; deny framing in production/CI/tests.
-      frameguard: isPreviewIframe ? false : { action: 'deny' },
+      // Keep framing protections enabled in every environment, including preview builds.
+      frameguard: { action: 'deny' },
       hsts: {
         maxAge: 31_536_000,
         includeSubDomains: true,
