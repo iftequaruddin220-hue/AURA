@@ -196,7 +196,12 @@ export default function App() {
         retrieveItem<string>('active_dataset_v1'),
       ]);
       if (cancelled || !Array.isArray(savedDatasets)) return;
-      const validDatasets = savedDatasets.filter(isRestorableDataset);
+      const validDatasets = savedDatasets
+        .filter(isRestorableDataset)
+        .map((item) => ({
+          ...item,
+          isSyntheticDemo: Boolean(item.isSyntheticDemo || /synthetic_demo/i.test(item.filename)),
+        }));
       setDatasets(validDatasets);
       const activeIdExists = validDatasets.some((item) => item.filename === savedActiveId);
       setActiveDatasetId(activeIdExists ? savedActiveId : validDatasets[0]?.filename || null);
@@ -253,6 +258,7 @@ export default function App() {
       extraMeta?: {
         isMerged?: boolean;
         sourceFiles?: string[];
+        isSyntheticDemo?: boolean;
       }
     ) => {
       setIsProcessing(true);
@@ -334,11 +340,15 @@ export default function App() {
         ];
 
         // Disclosed Analytical Assumptions
+        const isSyntheticDemo = Boolean(extraMeta?.isSyntheticDemo || /synthetic_demo/i.test(filename));
         const assumptions = [
-          'Some additive calculations treat missing or invalid numeric cells as zero; inspect the source before relying on totals.',
+          'Missing, non-finite, and invalid numeric cells are excluded from aggregations and reported in population accounting rather than coerced to zero.',
           'Whitespace, casing, and numeric formatting may be normalized in the local working dataset; explicit deduplication removes rows from the active copy.',
           `Domain classified as "${domain.inferredDomain}" with ${Math.round(domain.confidence * 100)}% pattern confidence.`,
           'Temporal analyses aligned with standard calendar years unless fiscal calendars are explicitly configured.',
+          ...(isSyntheticDemo
+            ? ['Synthetic Demo Data: Generated deterministic demonstration dataset for exploration; figures do not represent actual operational results.']
+            : []),
         ];
 
         // Initial State Assembly
@@ -354,6 +364,7 @@ export default function App() {
             : /\.xlsx?(?:$|\s)/i.test(filename)
             ? 'EXCEL'
             : 'UNKNOWN',
+          isSyntheticDemo,
           isMerged: extraMeta?.isMerged || false,
           sourceFiles: extraMeta?.sourceFiles,
           sheetNames: ['Sheet1'],
@@ -706,8 +717,8 @@ export default function App() {
 
   // 1-click Aviation Infographic Showcase loader
   const handleLoadAviationShowcase = useCallback(async () => {
-    const { filename, rows } = createIndianAirlinesShowcaseRows();
-    await processRawData(filename, rows);
+    const { filename, rows, isSyntheticDemo } = createIndianAirlinesShowcaseRows();
+    await processRawData(filename, rows, undefined, { isSyntheticDemo });
     setActiveTab('dashboard');
   }, [processRawData]);
 

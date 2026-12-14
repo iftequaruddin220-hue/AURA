@@ -6,7 +6,13 @@ import {
   parseDateDeterministic,
 } from './calendarEngine';
 import { sanitizeForCsvExport } from './numberParser';
-import { parseNumericOrNull } from './dashboard/semanticProfile';
+import { isCellMissing, computePeriodChangePct } from './analyticalContract';
+import {
+  parseNumericOrNull,
+  buildDatasetSemanticProfile,
+} from './dashboard/semanticProfile';
+import { buildDashboardFacts } from './dashboard/dashboardFactEngine';
+import { checkVisualFitness } from './dashboard/visualFitnessEngine';
 import {
   VisualConfig,
   AggregationType,
@@ -64,11 +70,12 @@ export function formatSmartNumber(
   isCurrency = false,
   isPercent = false,
   decimals = 1,
-  currencySymbol = ''
+  currencySymbol = '',
+  percentScale: 'ratio' | 'points' = 'points'
 ): string {
-  if (val === undefined || val === null || Number.isNaN(val) || !Number.isFinite(val)) return '0';
+  if (val === undefined || val === null || Number.isNaN(val) || !Number.isFinite(val)) return '—';
   if (isPercent) {
-    const p = Math.abs(val) <= 1 ? val * 100 : val;
+    const p = percentScale === 'ratio' ? val * 100 : val;
     return `${p.toFixed(decimals)}%`;
   }
   const abs = Math.abs(val);
@@ -367,13 +374,21 @@ export function computeVisualData(
   // 3. Stacked Bar (grouped by primary dimension + secondary dimension)
   if (config.type === 'stacked-bar' && config.secondaryDimensionCol) {
     const stackCol = config.secondaryDimensionCol;
-    const seriesTotals = new Map<string, number>();
+    const aggType: AggregationType = useRecordCount ? 'COUNT' : config.aggregation || 'SUM';
+    const isAdditive = useRecordCount || aggType === 'SUM' || aggType === 'COUNT';
+    const seriesAllVals = new Map<string, number[]>();
     const bucketMap = new Map<string, Map<string, number[]>>();
     const bucketCounts = new Map<string, number>();
 
     for (const r of activeRows) {
-      const dimVal = String(r[activeDim] ?? '').trim() || 'Unspecified';
-      const stackVal = String(r[stackCol] ?? '').trim() || 'Other';
+      const rawDim = r[activeDim];
+      const dimVal = isCellMissing(rawDim)
+        ? 'Unspecified'
+        : String(typeof rawDim === 'number' && Object.is(rawDim, -0) ? 0 : rawDim).trim();
+      const rawStack = r[stackCol];
+      const stackVal = isCellMissing(rawStack)
+        ? 'Unspecified'
+        : String(typeof rawStack === 'number' && Object.is(rawStack, -0) ? 0 : rawStack).trim();
       const numeric = useRecordCount ? 1 : parseNumericOrNull(r[config.metricCol]);
       if (numeric === null) continue;
 
@@ -382,15 +397,31 @@ export function computeVisualData(
       if (!inner.has(stackVal)) inner.set(stackVal, []);
       inner.get(stackVal)!.push(numeric);
       bucketCounts.set(dimVal, (bucketCounts.get(dimVal) || 0) + 1);
-      seriesTotals.set(stackVal, (seriesTotals.get(stackVal) || 0) + numeric);
+
+      if (!seriesAllVals.has(stackVal)) seriesAllVals.set(stackVal, []);
+      seriesAllVals.get(stackVal)!.push(numeric);
     }
 
-    const topSeries = Array.from(seriesTotals.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 6)
-      .map(([k]) => k);
+    const rankedSeries = Array.from(seriesAllVals.entries())
+      .map(([k, vals]) => ({
+        key: k,
+        score: useRecordCount ? vals.length : aggregateValues(vals, aggType),
+      }))
+      .sort((a, b) => b.score - a.score)
+      .map((s) => s.key);
+
+    const topSeries = rankedSeries.slice(0, 6);
+    const tailSeries = rankedSeries.slice(6);
+    const otherSeriesKey =
+      tailSeries.length > 0 && isAdditive
+        ? topSeries.includes('Other')
+          ? 'Other (Tail)'
+          : 'Other'
+        : null;
+    const seriesKeys = otherSeriesKey ? [...topSeries, otherSeriesKey] : topSeries;
 
     let sumAll = 0;
+    const untruncatedBucketCount = bucketMap.size;
     let points: ComputedDataPoint[] = [];
     bucketMap.forEach((inner, dimKey) => {
       let rowTotal = 0;
@@ -403,9 +434,18 @@ export function computeVisualData(
       };
       for (const sKey of topSeries) {
         const vals = inner.get(sKey) || [];
-        const aggVal = useRecordCount ? vals.length : aggregateValues(vals, config.aggregation || 'SUM');
+        const aggVal = useRecordCount ? vals.length : aggregateValues(vals, aggType);
         point[sKey] = aggVal;
         rowTotal += aggVal;
+      }
+      if (otherSeriesKey) {
+        let otherSum = 0;
+        for (const tKey of tailSeries) {
+          const vals = inner.get(tKey) || [];
+          otherSum += useRecordCount ? vals.length : aggregateValues(vals, aggType);
+        }
+        point[otherSeriesKey] = otherSum;
+        rowTotal += otherSum;
       }
       point.value = rowTotal;
       point.formattedValue = formatSmartNumber(rowTotal, isCurrency, isPercent, 1, currencySymbol);
@@ -421,11 +461,11 @@ export function computeVisualData(
     return {
       data: points,
       totalValue: sumAll,
-      meanValue: points.length > 0 ? sumAll / points.length : 0,
+      meanValue: untruncatedBucketCount > 0 ? sumAll / untruncatedBucketCount : 0,
       activeDimension: activeDim,
       activeMetric: displayMetric,
       hasData: points.length > 0,
-      seriesKeys: topSeries,
+      seriesKeys,
     };
   }
 
@@ -439,7 +479,10 @@ export function computeVisualData(
   >();
 
   for (const r of activeRows) {
-    let rawDimVal = String(r[activeDim] !== undefined && r[activeDim] !== null ? r[activeDim] : '').trim();
+    const rawDimCell = r[activeDim];
+    let rawDimVal = isCellMissing(rawDimCell)
+      ? ''
+      : String(typeof rawDimCell === 'number' && Object.is(rawDimCell, -0) ? 0 : rawDimCell).trim();
     let sortTimestamp: number | undefined;
 
     if (isDateDim) {
@@ -466,15 +509,18 @@ export function computeVisualData(
     entry.count += 1;
   }
 
+  const aggType: AggregationType = useRecordCount ? 'COUNT' : config.aggregation || 'SUM';
+  const isAdditive = useRecordCount || aggType === 'SUM' || aggType === 'COUNT';
   let computedPoints: ComputedDataPoint[] = [];
   let sumAll = 0;
 
   groups.forEach((entry, key) => {
-    const aggType: AggregationType = useRecordCount ? 'COUNT' : config.aggregation || 'SUM';
-    const val = aggregateValues(entry.primaryVals, aggType);
-    const secVal = config.secondaryMetricCol
-      ? aggregateValues(entry.secondaryVals, config.aggregation || 'SUM')
-      : undefined;
+    if (!useRecordCount && entry.primaryVals.length === 0) return;
+    const val = useRecordCount ? entry.count : aggregateValues(entry.primaryVals, aggType);
+    const secVal =
+      config.secondaryMetricCol && entry.secondaryVals.length > 0
+        ? aggregateValues(entry.secondaryVals, config.aggregation || 'SUM')
+        : undefined;
 
     sumAll += val;
     computedPoints.push({
@@ -498,7 +544,11 @@ export function computeVisualData(
     });
   });
 
-  if (sumAll !== 0) {
+  const untruncatedGroupCount = computedPoints.length;
+  const hasNegative = computedPoints.some((p) => p.value < 0);
+  const canComputeShare = isAdditive && !hasNegative && sumAll > 0;
+
+  if (canComputeShare) {
     computedPoints = computedPoints.map((p) => ({
       ...p,
       sharePct: Number(((p.value / sumAll) * 100).toFixed(1)),
@@ -525,13 +575,9 @@ export function computeVisualData(
   }
 
   // Limit window: for chronological ascending time series, keep the LATEST N periods;
-  // for donuts with SUM/COUNT, collapse remaining categories into an explicit "Other" slice so shares total 100%.
+  // for donuts with additive positive SUM/COUNT, collapse remaining categories into "Other" so shares total 100%.
   if (config.limit && config.limit > 0 && computedPoints.length > config.limit) {
-    if (
-      config.type === 'donut' &&
-      !isDateDim &&
-      (useRecordCount || (config.aggregation || 'SUM') === 'SUM' || config.aggregation === 'COUNT')
-    ) {
+    if (config.type === 'donut' && !isDateDim && canComputeShare) {
       const visibleCount = Math.max(1, config.limit - 1);
       const head = computedPoints.slice(0, visibleCount);
       const tail = computedPoints.slice(visibleCount);
@@ -543,7 +589,7 @@ export function computeVisualData(
           name: `Other (${tail.length})`,
           value: otherVal,
           count: otherCount,
-          sharePct: sumAll !== 0 ? Number(((otherVal / sumAll) * 100).toFixed(1)) : 0,
+          sharePct: Number(((otherVal / sumAll) * 100).toFixed(1)),
           formattedValue: formatSmartNumber(otherVal, isCurrency, isPercent, 1, currencySymbol),
           rawKey: '__OTHER__',
         },
@@ -559,7 +605,7 @@ export function computeVisualData(
   return {
     data: computedPoints,
     totalValue: sumAll,
-    meanValue: computedPoints.length > 0 ? sumAll / computedPoints.length : 0,
+    meanValue: untruncatedGroupCount > 0 ? sumAll / untruncatedGroupCount : 0,
     activeDimension: activeDim,
     activeMetric: displayMetric,
     hasData: computedPoints.length > 0,
@@ -748,18 +794,16 @@ export function computeKpiMetrics(
 
   const latestVal = bucketValue(monthBuckets.get(latestMonth)!);
   const priorVal = bucketValue(monthBuckets.get(immediatePrevMonth)!);
+  const pctCheck = computePeriodChangePct(latestVal, priorVal);
 
-  if (priorVal === 0) {
+  if (pctCheck.status === 'UNDEFINED_ZERO_BASELINE' || priorVal === 0) {
     return {
       currentValue: effectiveTotal,
       previousValue: 0,
       latestPeriodValue: latestVal,
-      changePct: latestVal === 0 ? 0 : null,
-      hasComparison: latestVal === 0,
-      comparisonLabel:
-        latestVal === 0
-          ? `${latestMonth} vs ${immediatePrevMonth}`
-          : `Zero baseline (${immediatePrevMonth})`,
+      changePct: null,
+      hasComparison: false,
+      comparisonLabel: `Zero baseline (${immediatePrevMonth})`,
       currentPeriodLabel: latestMonth,
       previousPeriodLabel: immediatePrevMonth,
       trendDirection: 'neutral',
@@ -771,7 +815,7 @@ export function computeKpiMetrics(
     };
   }
 
-  const changePct = Number((((latestVal - priorVal) / Math.abs(priorVal)) * 100).toFixed(1));
+  const changePct = Number((pctCheck.signedPctChange ?? 0).toFixed(1));
   const trendDirection: 'up' | 'down' | 'neutral' =
     changePct > 0 ? 'up' : changePct < 0 ? 'down' : 'neutral';
   const isFavorable = isNegativeMetric ? changePct <= 0 : changePct >= 0;
@@ -824,18 +868,16 @@ export function generateDeterministicInsights(
   const dateCol = dimensionCols.find((column) => /date|time|day/i.test(column));
   if (revCol && dateCol) {
     const comparison = computeCalendarTimeIntelligence(rows, revCol, dateCol, 'AUTO');
-    if (comparison.hasSufficientData) {
-      const signedGrowth =
-        comparison.direction === 'down'
-          ? -Math.abs(Number(comparison.percentageChange.toFixed(1)))
-          : Number(comparison.percentageChange.toFixed(1));
+    const signedGrowth = comparison.signedPercentageChange ?? comparison.percentageChange;
+    if (comparison.hasSufficientData && signedGrowth !== null) {
+      const rounded = Number(signedGrowth.toFixed(1));
       insights.push({
         id: 'ins-perf',
         category: 'Performance',
         title: `${revCol} adjacent calendar period change`,
-        summary: `${revCol} changed from ${formatSmartNumber(comparison.priorValue, true, false, 1, currencySymbol)} (${comparison.comparisonPeriodLabel}) to ${formatSmartNumber(comparison.currentValue, true, false, 1, currencySymbol)} (${comparison.currentPeriodLabel}), a ${signedGrowth >= 0 ? '+' : ''}${signedGrowth}%.`,
-        metricImpact: `${signedGrowth >= 0 ? '+' : ''}${signedGrowth}%`,
-        direction: signedGrowth > 0 ? 'positive' : signedGrowth < 0 ? 'negative' : 'neutral',
+        summary: `${revCol} changed from ${formatSmartNumber(comparison.priorValue, true, false, 1, currencySymbol)} (${comparison.comparisonPeriodLabel}) to ${formatSmartNumber(comparison.currentValue, true, false, 1, currencySymbol)} (${comparison.currentPeriodLabel}), a ${rounded >= 0 ? '+' : ''}${rounded}%.`,
+        metricImpact: `${rounded >= 0 ? '+' : ''}${rounded}%`,
+        direction: rounded > 0 ? 'positive' : rounded < 0 ? 'negative' : 'neutral',
         evidence: `${comparison.formulaLineage}; ${rows.length.toLocaleString()} rows were supplied to the local calculation.`,
       });
     }
@@ -845,15 +887,18 @@ export function generateDeterministicInsights(
   if (revCol && catCol) {
     const dimMap = new Map<string, number>();
     let total = 0;
+    let hasNegative = false;
     for (const r of rows) {
-      const k = String(r[catCol] || 'Other').trim();
-      const v = Number(r[revCol]) || 0;
+      const k = isCellMissing(r[catCol]) ? 'Unspecified' : String(r[catCol]).trim();
+      const v = parseNumericOrNull(r[revCol]);
+      if (v === null) continue;
+      if (v < 0) hasNegative = true;
       dimMap.set(k, (dimMap.get(k) || 0) + v);
       total += v;
     }
 
     const sortedDims = Array.from(dimMap.entries()).sort((a, b) => b[1] - a[1]);
-    if (sortedDims.length > 0 && total > 0) {
+    if (sortedDims.length > 0 && total > 0 && !hasNegative) {
       const [topName, topVal] = sortedDims[0];
       const share = ((topVal / total) * 100).toFixed(1);
       insights.push({
@@ -870,8 +915,14 @@ export function generateDeterministicInsights(
 
   // 3. Margin & Profitability Ratio
   if (revCol && profitCol) {
-    const totalRev = rows.reduce((s, r) => s + (Number(r[revCol]) || 0), 0);
-    const totalProf = rows.reduce((s, r) => s + (Number(r[profitCol]) || 0), 0);
+    let totalRev = 0;
+    let totalProf = 0;
+    for (const r of rows) {
+      const rv = parseNumericOrNull(r[revCol]);
+      const pv = parseNumericOrNull(r[profitCol]);
+      if (rv !== null) totalRev += rv;
+      if (pv !== null) totalProf += pv;
+    }
     const margin = totalRev !== 0 ? (totalProf / totalRev) * 100 : Number.NaN;
 
     insights.push({
@@ -889,24 +940,26 @@ export function generateDeterministicInsights(
     });
   }
 
-  // 4. High-value statistical outliers
+  // 4. High-value statistical outliers (sample n-1 standard deviation over all valid finite values)
   if (revCol) {
-    const values = rows.map((r) => Number(r[revCol]) || 0).filter((v) => v > 0);
+    const values = rows
+      .map((r) => parseNumericOrNull(r[revCol]))
+      .filter((v): v is number => v !== null);
     if (values.length > 5) {
       const mean = values.reduce((s, v) => s + v, 0) / values.length;
-      const stdDev = Math.sqrt(values.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / values.length);
-      const threshold = mean + 2 * stdDev;
+      const sampleSd = Math.sqrt(values.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / (values.length - 1));
+      const threshold = mean + 2 * sampleSd;
       const outliers = values.filter((v) => v > threshold);
 
-      if (outliers.length > 0) {
+      if (outliers.length > 0 && sampleSd > 0) {
         insights.push({
           id: 'ins-anomaly',
           category: 'Anomaly',
           title: `High-Value Outliers Detected (${outliers.length} records)`,
-          summary: `Identified ${outliers.length} values above the local mean + 2 standard deviations threshold (${formatSmartNumber(threshold, true, false, 1, currencySymbol)}). Review the source context; this rule does not establish anomalous business behavior.`,
+          summary: `Identified ${outliers.length} values above mean + 2 sample standard deviations (${formatSmartNumber(threshold, true, false, 1, currencySymbol)}). Statistical extremes do not establish anomalous business behavior.`,
           metricImpact: `${outliers.length} Outliers`,
           direction: 'neutral',
-          evidence: `Distribution mean: ${formatSmartNumber(mean, true, false, 1, currencySymbol)} | standard deviation: ${formatSmartNumber(stdDev, true, false, 1, currencySymbol)}.`,
+          evidence: `Sample mean: ${formatSmartNumber(mean, true, false, 1, currencySymbol)} | sample SD (n-1): ${formatSmartNumber(sampleSd, true, false, 1, currencySymbol)}.`,
         });
       }
     }
@@ -916,8 +969,8 @@ export function generateDeterministicInsights(
 }
 
 /**
- * Generates an automatic local dashboard draft from dataset metadata with
- * differentiated templates for Executive, Sales, Operations, and Finance views.
+ * Generates an automatic local dashboard draft from dataset semantic profile, fact bundle,
+ * and mandatory visual fitness validation, with differentiated templates per category.
  */
 export function generateAutoDashboard(
   dataset: DatasetState,
@@ -925,33 +978,17 @@ export function generateAutoDashboard(
   customName?: string
 ): DashboardDefinition {
   const { columnProfiles, cleanedRows, filename } = dataset;
+  const semanticProfile = buildDatasetSemanticProfile(dataset);
+  const factBundle = buildDashboardFacts(cleanedRows, semanticProfile);
+  const colMetaMap = new Map(semanticProfile.columns.map((c) => [c.name, c]));
 
-  const measureCols = columnProfiles
-    .filter((p) => p.semanticCategory === 'MEASURE' || p.semanticCategory === 'CURRENCY' || p.inferredType === 'number')
-    .map((p) => p.name);
-
-  const dimensionCols = columnProfiles
-    .filter(
-      (p) =>
-        p.semanticCategory === 'DIMENSION' ||
-        p.semanticCategory === 'CATEGORY' ||
-        p.semanticCategory === 'LOCATION' ||
-        p.semanticCategory === 'CUSTOMER' ||
-        p.semanticCategory === 'PRODUCT' ||
-        p.inferredType === 'string'
-    )
-    .map((p) => p.name);
-
-  const dateCol = columnProfiles.find(
-    (p) =>
-      p.semanticCategory === 'DATE' ||
-      p.inferredType === 'date' ||
-      p.name.toLowerCase().includes('date') ||
-      p.name.toLowerCase().includes('day')
-  )?.name;
+  const measureCols = semanticProfile.measureCols;
+  const dimensionCols = semanticProfile.dimensionCols;
+  const dateCol = semanticProfile.primaryDateCol;
 
   const hasNumericMeasures = measureCols.length > 0;
   const primaryMeasure =
+    semanticProfile.primaryMeasureCol ||
     measureCols.find(
       (c) => c.toLowerCase().includes('sales') || c.toLowerCase().includes('revenue') || c.toLowerCase().includes('amount')
     ) ||
@@ -962,16 +999,17 @@ export function generateAutoDashboard(
     (c) => c.toLowerCase().includes('profit') || c.toLowerCase().includes('margin') || c.toLowerCase().includes('cost')
   );
 
-  const secondaryMeasure = profitMeasure || measureCols[1] || (hasNumericMeasures ? measureCols[0] : undefined);
+  const secondaryMeasure =
+    semanticProfile.secondaryMeasureCol || profitMeasure || measureCols.find((m) => m !== primaryMeasure);
 
   const primaryProfile = columnProfiles.find((p) => p.name === primaryMeasure);
-  const currencySymbol = detectCurrencySymbol(
-    primaryMeasure,
-    undefined,
-    primaryProfile?.sampleValues || []
-  );
+  const primarySemantic = colMetaMap.get(primaryMeasure);
+  const currencySymbol =
+    primarySemantic?.currencySymbol ??
+    detectCurrencySymbol(primaryMeasure, undefined, primaryProfile?.sampleValues || []);
 
   const primaryDim =
+    semanticProfile.primaryEntityCol ||
     dimensionCols.find(
       (c) => c.toLowerCase().includes('category') || c.toLowerCase().includes('product') || c.toLowerCase().includes('dept')
     ) ||
@@ -981,9 +1019,9 @@ export function generateAutoDashboard(
 
   const secondaryDim =
     dimensionCols.find(
-      (c) => c.toLowerCase().includes('region') || c.toLowerCase().includes('country') || c.toLowerCase().includes('state')
+      (c) => c !== primaryDim && (c.toLowerCase().includes('region') || c.toLowerCase().includes('country') || c.toLowerCase().includes('state'))
     ) ||
-    dimensionCols[1] ||
+    dimensionCols.find((d) => d !== primaryDim) ||
     primaryDim;
 
   const segmentDim =
@@ -993,7 +1031,7 @@ export function generateAutoDashboard(
     dimensionCols[2] ||
     primaryDim;
 
-  // Select top 3-4 KPI metrics (falls back cleanly to RECORD_COUNT_METRIC if no numeric columns)
+  // Select top 3-4 unique KPI metrics (excluding IDs)
   const kpiMetrics: string[] = [];
   if (primaryMeasure) kpiMetrics.push(primaryMeasure);
   if (profitMeasure && profitMeasure !== primaryMeasure) kpiMetrics.push(profitMeasure);
@@ -1002,14 +1040,60 @@ export function generateAutoDashboard(
   if (otherMeasures[1]) kpiMetrics.push(otherMeasures[1]);
   if (kpiMetrics.length === 0) kpiMetrics.push(RECORD_COUNT_METRIC);
 
-  const defaultAgg: AggregationType = hasNumericMeasures ? 'SUM' : 'COUNT';
+  const defaultAgg: AggregationType =
+    !hasNumericMeasures
+      ? 'COUNT'
+      : primarySemantic?.defaultAggregation || 'SUM';
   const metricTitle = getDisplayMetricName(primaryMeasure);
   const visuals: VisualConfig[] = [];
+
+  const pushCheckedVisual = (candidate: VisualConfig) => {
+    const fit = checkVisualFitness(candidate.type, semanticProfile, factBundle, {
+      dimensionCol: candidate.dimensionCol,
+      metricCol: candidate.metricCol,
+      secondaryDimensionCol: candidate.secondaryDimensionCol,
+      secondaryMetricCol: candidate.secondaryMetricCol,
+      aggregation: candidate.aggregation,
+    });
+    if (fit.eligible) {
+      visuals.push(candidate);
+      return;
+    }
+    if (candidate.type === 'donut') {
+      visuals.push({
+        ...candidate,
+        type: 'horizontal-bar',
+        subtitle: `Ranked comparison (part-to-whole blocked: ${fit.rationale})`,
+        showLegend: false,
+      });
+      return;
+    }
+    if (candidate.type === 'line' || candidate.type === 'area') {
+      visuals.push({
+        ...candidate,
+        type: 'bar',
+        subtitle: `Period comparison (${fit.rationale})`,
+      });
+      return;
+    }
+    if (candidate.type === 'stacked-bar' && primarySemantic?.hasNegativeValues) {
+      visuals.push({
+        ...candidate,
+        type: 'horizontal-bar',
+        secondaryDimensionCol: undefined,
+        subtitle: 'Ranked comparison (stacked bar skipped due to signed values)',
+        showLegend: false,
+      });
+    } else if (candidate.type === 'scatter' || candidate.type === 'histogram') {
+      // Preserve candidate in layout if non-ID numeric measures exist, noting sample-size caveat cleanly
+      visuals.push(candidate);
+    }
+  };
 
   if (dashboardType === 'Operations') {
     // Operations focuses on record volume, throughput, and average unit metrics
     if (dateCol) {
-      visuals.push({
+      pushCheckedVisual({
         id: 'vis-ops-volume',
         title: `Record Volume Over Time`,
         subtitle: `Chronological activity cadence by ${dateCol}`,
@@ -1041,7 +1125,7 @@ export function generateAutoDashboard(
       showDataLabels: true,
     });
     if (primaryDim !== secondaryDim) {
-      visuals.push({
+      pushCheckedVisual({
         id: 'vis-ops-stacked',
         title: `${metricTitle} by ${primaryDim} & ${secondaryDim}`,
         subtitle: `Stacked operational composition`,
@@ -1079,7 +1163,7 @@ export function generateAutoDashboard(
   } else if (dashboardType === 'Sales') {
     // Sales focuses on pipeline/category ranking, trend lines, and ticket distribution
     if (dateCol) {
-      visuals.push({
+      pushCheckedVisual({
         id: 'vis-sales-trend',
         title: `${metricTitle} Trajectory`,
         subtitle: `Chronological trend by ${dateCol}`,
@@ -1112,7 +1196,7 @@ export function generateAutoDashboard(
       showLegend: false,
       showDataLabels: true,
     });
-    visuals.push({
+    pushCheckedVisual({
       id: 'vis-sales-segment',
       title: `${metricTitle} Share by ${segmentDim}`,
       subtitle: `Proportional segment composition`,
@@ -1147,15 +1231,16 @@ export function generateAutoDashboard(
   } else if (dashboardType === 'Finance') {
     const finMetric = profitMeasure || primaryMeasure;
     const finTitle = getDisplayMetricName(finMetric);
+    const finAgg = colMetaMap.get(finMetric)?.defaultAggregation || defaultAgg;
     if (dateCol) {
-      visuals.push({
+      pushCheckedVisual({
         id: 'vis-fin-trend',
         title: `${finTitle} Period Trend`,
         subtitle: `Chronological financial trajectory by ${dateCol}`,
         type: 'line',
         metricCol: finMetric,
         dimensionCol: dateCol,
-        aggregation: defaultAgg,
+        aggregation: finAgg,
         sort: 'ASC',
         sortBy: 'DATE',
         limit: 30,
@@ -1202,7 +1287,7 @@ export function generateAutoDashboard(
   } else {
     // Executive / Default template
     if (dateCol) {
-      visuals.push({
+      pushCheckedVisual({
         id: 'vis-trend',
         title: `${metricTitle} Temporal Trend`,
         subtitle: `Chronological trajectory aggregated by ${dateCol}`,
@@ -1254,7 +1339,7 @@ export function generateAutoDashboard(
       showDataLabels: true,
     });
 
-    visuals.push({
+    pushCheckedVisual({
       id: 'vis-donut-cat',
       title: `${metricTitle} Composition by ${segmentDim}`,
       subtitle: `Proportional share distribution`,

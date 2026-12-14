@@ -32,20 +32,24 @@ export const ExplainVisualModal: React.FC<ExplainVisualModalProps> = ({
     );
   }
 
-  // Statistical calculations
+  // Statistical calculations over grouped visual slice
+  const isAdditive = config.aggregation === 'SUM' || config.aggregation === 'COUNT';
+  const hasNegative = data.some((d) => d.value < 0);
   const totalSum = data.reduce((s, d) => s + d.value, 0);
+  const canComputeShare = isAdditive && !hasNegative && totalSum > 0;
   const avgVal = totalSum / (data.length || 1);
   const top1 = data[0];
   const top2 = data[1];
   const top3 = data[2];
 
   const top3Sum = (top1?.value || 0) + (top2?.value || 0) + (top3?.value || 0);
-  const top3Share = totalSum > 0 ? ((top3Sum / totalSum) * 100).toFixed(1) : '0';
+  const top3Share = canComputeShare ? ((top3Sum / totalSum) * 100).toFixed(1) : null;
 
-  // Standard deviation for anomaly check
-  const variance = data.reduce((s, d) => s + Math.pow(d.value - avgVal, 2), 0) / (data.length || 1);
-  const stdDev = Math.sqrt(variance);
-  const outliers = data.filter((d) => d.value > avgVal + 1.8 * stdDev);
+  // Sample standard deviation (n - 1) across groups
+  const sampleVariance =
+    data.length > 1 ? data.reduce((s, d) => s + Math.pow(d.value - avgVal, 2), 0) / (data.length - 1) : 0;
+  const stdDev = Math.sqrt(sampleVariance);
+  const outliers = data.length > 2 && stdDev > 0 ? data.filter((d) => d.value > avgVal + 1.8 * stdDev) : [];
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 backdrop-blur-xs animate-in fade-in">
@@ -84,22 +88,32 @@ export const ExplainVisualModal: React.FC<ExplainVisualModalProps> = ({
               Deterministic Synthesis
             </h4>
             <p className="text-[#1a1a1a]/80 leading-relaxed">
-              Evaluating {activeMetric} across {data.length} distinct {activeDimension} segments reveals total volume of{' '}
+              Evaluating {activeMetric} across {data.length} distinct {activeDimension} segments reveals{' '}
+              {isAdditive ? 'a total of ' : 'a group aggregate of '}
               <strong className="text-[#1a1a1a]">{formatSmartNumber(totalSum, true)}</strong>, averaging{' '}
-              <strong>{formatSmartNumber(avgVal, true)}</strong> per segment. The distribution exhibits{' '}
-              {Number(top3Share) > 65 ? 'high concentration' : 'balanced diversification'}{' '}
-              with the top 3 contributors generating <strong>{top3Share}%</strong> of total volume.
+              <strong>{formatSmartNumber(avgVal, true)}</strong> per segment.
+              {top3Share !== null && (
+                <>
+                  {' '}
+                  The distribution exhibits {Number(top3Share) > 65 ? 'high concentration' : 'balanced diversification'} with
+                  the top 3 segments accounting for <strong>{top3Share}%</strong> of total volume.
+                </>
+              )}
             </p>
           </div>
 
           {/* Key Drivers */}
           <div>
             <h4 className="font-bold uppercase tracking-wider text-[#1a1a1a]/60 text-[10px] mb-3">
-              Primary Dimensional Drivers
+              Leading Segments
             </h4>
             <div className="space-y-2">
               {data.slice(0, 4).map((d, i) => {
-                const pct = totalSum > 0 ? ((d.value / totalSum) * 100).toFixed(1) : '0';
+                const pct = d.sharePct !== undefined
+                  ? String(d.sharePct)
+                  : canComputeShare
+                  ? ((d.value / totalSum) * 100).toFixed(1)
+                  : null;
                 return (
                   <div
                     key={d.name}
@@ -114,9 +128,11 @@ export const ExplainVisualModal: React.FC<ExplainVisualModalProps> = ({
 
                     <div className="flex items-center space-x-4">
                       <span className="font-bold">{d.formattedValue || formatSmartNumber(d.value)}</span>
-                      <span className="text-[10px] px-1.5 py-0.5 bg-[#f8f7f4] border border-[#e2e1de] font-mono-space">
-                        {pct}% of total
-                      </span>
+                      {pct !== null && (
+                        <span className="text-[10px] px-1.5 py-0.5 bg-[#f8f7f4] border border-[#e2e1de] font-mono-space">
+                          {pct}% of total
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -132,7 +148,7 @@ export const ExplainVisualModal: React.FC<ExplainVisualModalProps> = ({
                 <span>Statistical Outlier Alert</span>
               </div>
               <p className="text-amber-800 leading-relaxed">
-                Segment <strong className="font-bold">{outliers[0].name}</strong> ({formatSmartNumber(outliers[0].value, true)}) deviates by more than 1.8 standard deviations from cohort median ({formatSmartNumber(avgVal, true)}), driving disproportionate variance.
+                Segment <strong className="font-bold">{outliers[0].name}</strong> ({formatSmartNumber(outliers[0].value, true)}) deviates by more than 1.8 sample standard deviations from the cohort mean ({formatSmartNumber(avgVal, true)}). Statistical dispersion is descriptive and does not establish causation.
               </p>
             </div>
           )}

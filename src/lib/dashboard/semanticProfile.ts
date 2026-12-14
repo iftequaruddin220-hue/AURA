@@ -1,6 +1,6 @@
 import type { DatasetState, RawRow } from '../../types';
 import type { AggregationType } from '../../components/dashboard/types';
-import { parseInternationalNumber } from '../numberParser';
+import { parseInternationalNumber, detectColumnCurrencies } from '../numberParser';
 import { parseDateDeterministic } from '../calendarEngine';
 
 export type SemanticRole =
@@ -33,7 +33,10 @@ export interface SemanticColumn {
   defaultAggregation: AggregationType;
   currencyCode?: string;
   currencySymbol?: string;
+  hasMixedCurrencies?: boolean;
+  currencies?: string[];
   unit?: string;
+  percentScale?: 'ratio' | 'points';
   financialNameWithoutCurrency: boolean;
   reason: string;
 }
@@ -74,7 +77,7 @@ export function parseNumericOrNull(value: unknown): number | null {
   if (value === null || value === undefined) return null;
   if (typeof value === 'boolean') return null;
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : null;
+    return Number.isFinite(value) ? (Object.is(value, -0) ? 0 : value) : null;
   }
   const str = String(value).trim();
   if (!str) return null;
@@ -282,6 +285,7 @@ export function buildDatasetSemanticProfile(
       inferredType = existingProfile.inferredType;
     }
 
+    const currencyAudit = detectColumnCurrencies(rows, name);
     const currencyMeta = detectExplicitCurrency(
       name,
       [...(existingProfile?.sampleValues || []), ...rawSamples],
@@ -294,6 +298,7 @@ export function buildDatasetSemanticProfile(
     let confidence = 0.65;
     let isAdditive = false;
     let defaultAggregation: AggregationType = 'COUNT';
+    let percentScale: 'ratio' | 'points' | undefined;
     let reason = 'Categorical grouping field';
 
     const looksLikeIdByName = ID_NAME_REGEX.test(name) || existingProfile?.semanticCategory === 'ID';
@@ -336,6 +341,25 @@ export function buildDatasetSemanticProfile(
         isAdditive = false;
         defaultAggregation = 'AVG';
         reason = 'Rate/ratio/score measure — averaged rather than summed';
+        if (pctStringCount >= nonEmptyCount * 0.5 && nonEmptyCount > 0) {
+          percentScale = 'ratio';
+        } else if (
+          /(?:^|[^a-z])(rate|ratio|yield|ctr|cvr|conversion|retention|churn|bounce|load_factor)(?:$|[^a-z])/i.test(name) &&
+          maxNumeric !== undefined &&
+          maxNumeric <= 1 &&
+          (minNumeric ?? 0) >= -1
+        ) {
+          percentScale = 'ratio';
+        } else {
+          percentScale = 'points';
+        }
+      } else if (currencyAudit.hasMixedCurrencies) {
+        role = 'currency';
+        confidence = 0.9;
+        isAdditive = false;
+        defaultAggregation = 'COUNT';
+        reason = `Mixed currency markers detected (${currencyAudit.currencies.join(', ')}) — FX conversion required before summing`;
+        warnings.push(`Column "${name}" mixes currencies (${currencyAudit.currencies.join(', ')}); financial summation blocked.`);
       } else if (currencyMeta.currencyCode) {
         role = 'currency';
         confidence = 0.95;
@@ -394,9 +418,12 @@ export function buildDatasetSemanticProfile(
       maxNumeric,
       isAdditive,
       defaultAggregation,
-      currencyCode: currencyMeta.currencyCode,
-      currencySymbol: currencyMeta.currencySymbol,
+      currencyCode: currencyAudit.hasMixedCurrencies ? undefined : currencyMeta.currencyCode,
+      currencySymbol: currencyAudit.hasMixedCurrencies ? undefined : currencyMeta.currencySymbol,
+      hasMixedCurrencies: currencyAudit.hasMixedCurrencies,
+      currencies: currencyAudit.currencies,
       unit,
+      percentScale,
       financialNameWithoutCurrency: currencyMeta.financialNameWithoutCurrency,
       reason,
     });
@@ -451,11 +478,15 @@ export function buildDatasetSemanticProfile(
       : measureCols.find((m) => m !== primaryMeasureCol)) || undefined;
 
   const unspecifiedFinancialCols = columns
-    .filter((c) => c.financialNameWithoutCurrency && !c.currencyCode)
+    .filter((c) => c.financialNameWithoutCurrency && !c.currencyCode && !c.hasMixedCurrencies)
     .map((c) => c.label);
 
+  const mixedCurrencyCols = columns.filter((c) => c.hasMixedCurrencies).map((c) => c.label);
+
   const currencyNotice =
-    unspecifiedFinancialCols.length > 0
+    mixedCurrencyCols.length > 0
+      ? `Mixed currency symbols detected in ${mixedCurrencyCols.join(', ')}; currency summation requires FX normalization.`
+      : unspecifiedFinancialCols.length > 0
       ? `Currency not specified for ${unspecifiedFinancialCols.slice(0, 3).join(', ')}; showing unitless values.`
       : undefined;
 

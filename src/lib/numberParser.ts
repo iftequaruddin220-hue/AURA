@@ -4,6 +4,15 @@
  * and canonical row hashing for exact deduplication.
  */
 
+export type NumericLocalePolicy = 'AUTO' | 'US' | 'EU' | 'IN';
+
+export type NumericClassification = 'valid' | 'missing' | 'invalid' | 'ambiguous-locale';
+
+export interface NumericParseOptions {
+  localePolicy?: NumericLocalePolicy;
+  rejectAmbiguousLocale?: boolean;
+}
+
 export interface ParsedNumberResult {
   value: number;
   raw: any;
@@ -12,6 +21,19 @@ export interface ParsedNumberResult {
   isPercentage: boolean;
   detectedLocale: 'US' | 'EU' | 'STANDARD';
   isValid: boolean;
+  classification: NumericClassification;
+}
+
+const CURRENCY_REGEX = /[$€£₹¥]|\b(?:CHF|kr|USD|EUR|GBP|INR|JPY)\b|R\$/i;
+
+function normalizeExtractedCurrency(rawMatch: string): string {
+  const upper = rawMatch.toUpperCase();
+  if (upper === 'USD') return '$';
+  if (upper === 'EUR') return '€';
+  if (upper === 'GBP') return '£';
+  if (upper === 'INR') return '₹';
+  if (upper === 'JPY') return '¥';
+  return rawMatch;
 }
 
 /**
@@ -21,10 +43,14 @@ export interface ParsedNumberResult {
  * - EU standard: 1.250,50
  * - Space separated: 1 250,50 or 1 250.50
  * - Swiss format: 1'250.50
- * - Currency symbols: $, €, £, ₹, ¥, CHF, kr, R$
+ * - Currency symbols: $, €, £, ₹, ¥, CHF, kr, R$, USD, EUR, GBP, INR, JPY
  * - Percentage: 25.5% -> 0.255
+ * Strictly rejects NaN, Infinity, -Infinity, and malformed strings.
  */
-export function parseInternationalNumber(input: any): ParsedNumberResult {
+export function parseInternationalNumber(
+  input: any,
+  options?: NumericParseOptions
+): ParsedNumberResult {
   if (input === null || input === undefined || input === '') {
     return {
       value: 0,
@@ -33,17 +59,33 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
       isPercentage: false,
       detectedLocale: 'STANDARD',
       isValid: false,
+      classification: 'missing',
     };
   }
 
   if (typeof input === 'number') {
+    const finite = Number.isFinite(input);
+    const normalizedZero = finite && Object.is(input, -0) ? 0 : input;
     return {
-      value: isNaN(input) ? 0 : input,
+      value: finite ? normalizedZero : 0,
       raw: input,
       isCurrency: false,
       isPercentage: false,
       detectedLocale: 'STANDARD',
-      isValid: !isNaN(input),
+      isValid: finite,
+      classification: finite ? 'valid' : 'invalid',
+    };
+  }
+
+  if (typeof input === 'boolean' || input instanceof Date || typeof input === 'object') {
+    return {
+      value: 0,
+      raw: input,
+      isCurrency: false,
+      isPercentage: false,
+      detectedLocale: 'STANDARD',
+      isValid: false,
+      classification: 'invalid',
     };
   }
 
@@ -56,6 +98,7 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
       isPercentage: false,
       detectedLocale: 'STANDARD',
       isValid: false,
+      classification: 'missing',
     };
   }
 
@@ -63,31 +106,36 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
   let currencySymbol: string | undefined;
   let isPercentage = false;
 
-  // Currency symbols check
-  const currencyMatch = str.match(/[$€£₹¥]|CHF|kr|R\$/);
+  const currencyMatch = str.match(CURRENCY_REGEX);
   if (currencyMatch) {
     isCurrency = true;
-    currencySymbol = currencyMatch[0];
+    currencySymbol = normalizeExtractedCurrency(currencyMatch[0]);
   }
 
-  // Percentage check
   if (str.endsWith('%')) {
     isPercentage = true;
   }
 
-  // Strip currency symbols and whitespace
   let cleanStr = str
+    .replace(/R\$/g, '')
     .replace(/[$€£₹¥]/g, '')
     .replace(/\b(CHF|kr|USD|EUR|GBP|INR|JPY)\b/gi, '')
     .replace(/%/g, '')
     .trim();
 
-  // Check for repeated or invalid multiple signs (e.g. "--50", "++100", "+-10")
-  if (/^[+-]{2,}/.test(cleanStr) || /--|\+\+|\+-/i.test(cleanStr)) {
-    return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+  if (/^[+-]{2,}/.test(cleanStr) || /--|\+\+|\+-|-\+/i.test(cleanStr)) {
+    return {
+      value: 0,
+      raw: input,
+      isCurrency,
+      currencySymbol,
+      isPercentage,
+      detectedLocale: 'STANDARD',
+      isValid: false,
+      classification: 'invalid',
+    };
   }
 
-  // Handle accounting parentheses negative format: (1,250.50) -> -1250.50
   let isNegative = false;
   if (cleanStr.startsWith('(') && cleanStr.endsWith(')')) {
     isNegative = true;
@@ -98,38 +146,53 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
   } else if (cleanStr.endsWith('-')) {
     isNegative = true;
     cleanStr = cleanStr.slice(0, -1).trim();
+  } else if (cleanStr.startsWith('+')) {
+    cleanStr = cleanStr.slice(1).trim();
   }
 
-  // If after removing one leading sign another sign remains, reject
-  if (cleanStr.startsWith('-') || cleanStr.startsWith('+') || cleanStr.endsWith('-') || cleanStr.endsWith('+')) {
-    return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+  if (
+    cleanStr === '' ||
+    cleanStr.startsWith('-') ||
+    cleanStr.startsWith('+') ||
+    cleanStr.endsWith('-') ||
+    cleanStr.endsWith('+')
+  ) {
+    return {
+      value: 0,
+      raw: input,
+      isCurrency,
+      currencySymbol,
+      isPercentage,
+      detectedLocale: 'STANDARD',
+      isValid: false,
+      classification: 'invalid',
+    };
   }
 
-  // Detect locale format by analyzing separators:
-  // Examples:
-  // "1,250.50" -> comma at pos -6, period at pos -3 => US
-  // "1.250,50" -> period at pos -6, comma at pos -3 => EU
-  // "1250,50" -> single comma followed by 1 or 2 digits => EU
-  // "1,250" -> single comma followed by 3 digits => US thousands
   let detectedLocale: 'US' | 'EU' | 'STANDARD' = 'STANDARD';
   let numericValue = NaN;
+  const localePolicy: NumericLocalePolicy = options?.localePolicy || 'AUTO';
+  const rejectAmbiguous = options?.rejectAmbiguousLocale === true;
 
-  // Remove single quotes (Swiss format: 1'250.50) or spaces (1 250,50)
   const unifiedSeparators = cleanStr.replace(/['\s]/g, '');
 
-  // Reject partially numeric values instead of letting parseFloat accept "12abc"
-  // or malformed grouping such as "1,2,3" as a valid measurement.
-  if (!/^[+-]?(?:\d+(?:[.,]\d+)*|[.,]\d+)$/.test(unifiedSeparators)) {
-    return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+  if (!/^(?:\d+(?:[.,]\d+)*|[.,]\d+)$/.test(unifiedSeparators)) {
+    return {
+      value: 0,
+      raw: input,
+      isCurrency,
+      currencySymbol,
+      isPercentage,
+      detectedLocale: 'STANDARD',
+      isValid: false,
+      classification: 'invalid',
+    };
   }
 
-  // Helper to validate thousands grouping (standard Western 3-digit or Indian 2/3-digit system)
   const isValidGrouping = (parts: string[]): boolean => {
     if (parts.length <= 1) return true;
     if (parts[0].length === 0 || parts[0].length > 3) return false;
-    // Last thousands group before decimal must have exactly 3 digits
     if (parts[parts.length - 1].length !== 3) return false;
-    // Intermediate groups can be 3 (Western) or 2 (Indian Lakhs/Crores e.g. 1,00,000)
     for (let i = 1; i < parts.length - 1; i++) {
       if (parts[i].length !== 3 && parts[i].length !== 2) return false;
     }
@@ -144,65 +207,77 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
     const lastDot = unifiedSeparators.lastIndexOf('.');
 
     if (lastDot > lastComma) {
-      // e.g. 1,250,000.50 (US format)
       detectedLocale = 'US';
       const intPart = unifiedSeparators.slice(0, lastDot);
       const commaParts = intPart.split(',');
       if (!isValidGrouping(commaParts)) {
-        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'invalid' };
       }
-      const normalized = unifiedSeparators.replace(/,/g, '');
-      numericValue = parseFloat(normalized);
+      numericValue = parseFloat(unifiedSeparators.replace(/,/g, ''));
     } else {
-      // e.g. 1.250.000,50 (EU format)
       detectedLocale = 'EU';
       const intPart = unifiedSeparators.slice(0, lastComma);
       const dotParts = intPart.split('.');
       if (!isValidGrouping(dotParts)) {
-        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'invalid' };
       }
-      const normalized = unifiedSeparators.replace(/\./g, '').replace(',', '.');
-      numericValue = parseFloat(normalized);
+      numericValue = parseFloat(unifiedSeparators.replace(/\./g, '').replace(',', '.'));
     }
   } else if (hasComma) {
-    // Only commas present
     const commaParts = unifiedSeparators.split(',');
     if (commaParts.length > 2 && !isValidGrouping(commaParts)) {
-      return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+      return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'invalid' };
     }
-    if (commaParts.length === 2 && commaParts[1].length <= 2) {
-      // e.g. "1250,50" or "42,5" -> EU decimal
+    if (commaParts.length === 2 && commaParts[1].length === 3 && commaParts[0].length >= 1 && commaParts[0].length <= 3) {
+      if (localePolicy === 'EU') {
+        detectedLocale = 'EU';
+        numericValue = parseFloat(unifiedSeparators.replace(',', '.'));
+      } else if (localePolicy === 'AUTO' && rejectAmbiguous) {
+        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'ambiguous-locale' };
+      } else {
+        detectedLocale = 'US';
+        numericValue = parseFloat(unifiedSeparators.replace(/,/g, ''));
+      }
+    } else if (commaParts.length === 2 && commaParts[1].length <= 2) {
+      if (localePolicy === 'US' || localePolicy === 'IN') {
+        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'invalid' };
+      }
       detectedLocale = 'EU';
       numericValue = parseFloat(unifiedSeparators.replace(',', '.'));
     } else {
-      // e.g. "1,250" or "1,250,000" -> US thousands separator
       if (!isValidGrouping(commaParts)) {
-        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'invalid' };
       }
       detectedLocale = 'US';
       numericValue = parseFloat(unifiedSeparators.replace(/,/g, ''));
     }
   } else if (hasDot) {
-    // Only dots present: standard or EU thousands
     const dotParts = unifiedSeparators.split('.');
     if (dotParts.length > 2) {
       if (!isValidGrouping(dotParts)) {
-        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false };
+        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'invalid' };
       }
-      // e.g. 1.250.000 -> EU thousands separator
       detectedLocale = 'EU';
       numericValue = parseFloat(unifiedSeparators.replace(/\./g, ''));
+    } else if (dotParts.length === 2 && dotParts[1].length === 3 && dotParts[0].length >= 1 && dotParts[0].length <= 3) {
+      if (localePolicy === 'EU') {
+        detectedLocale = 'EU';
+        numericValue = parseFloat(unifiedSeparators.replace(/\./g, ''));
+      } else if (localePolicy === 'AUTO' && rejectAmbiguous) {
+        return { value: 0, raw: input, isCurrency, currencySymbol, isPercentage, detectedLocale: 'STANDARD', isValid: false, classification: 'ambiguous-locale' };
+      } else {
+        detectedLocale = 'STANDARD';
+        numericValue = parseFloat(unifiedSeparators);
+      }
     } else {
-      // Standard decimal e.g. 1250.50
       detectedLocale = 'STANDARD';
       numericValue = parseFloat(unifiedSeparators);
     }
   } else {
-    // Pure integer
     numericValue = parseFloat(unifiedSeparators);
   }
 
-  if (isNaN(numericValue)) {
+  if (!Number.isFinite(numericValue)) {
     return {
       value: 0,
       raw: input,
@@ -211,6 +286,7 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
       isPercentage,
       detectedLocale,
       isValid: false,
+      classification: 'invalid',
     };
   }
 
@@ -222,6 +298,10 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
     numericValue = numericValue / 100;
   }
 
+  if (Object.is(numericValue, -0)) {
+    numericValue = 0;
+  }
+
   return {
     value: numericValue,
     raw: input,
@@ -230,37 +310,95 @@ export function parseInternationalNumber(input: any): ParsedNumberResult {
     isPercentage,
     detectedLocale,
     isValid: true,
+    classification: 'valid',
   };
 }
 
 /**
- * Canonical row serialization and hashing.
- * Sorts all property keys and normalizes types (null, numbers, strings)
- * to ensure that identical rows with different object key ordering produce the exact same signature.
+ * Audit distinct currency symbols/codes present in a column.
  */
-export function canonicalRowHash(row: Record<string, any>): string {
+export function detectColumnCurrencies(
+  rows: Record<string, any>[],
+  colName: string
+): {
+  currencies: string[];
+  hasMixedCurrencies: boolean;
+  currencyCellCount: number;
+  nonCurrencyNumericCount: number;
+} {
+  const currencySet = new Set<string>();
+  let currencyCellCount = 0;
+  let nonCurrencyNumericCount = 0;
+
+  for (const r of rows) {
+    const raw = r[colName];
+    if (raw === null || raw === undefined || raw === '') continue;
+    const parsed = parseInternationalNumber(raw);
+    if (!parsed.isValid) continue;
+    if (parsed.isCurrency && parsed.currencySymbol) {
+      currencySet.add(parsed.currencySymbol);
+      currencyCellCount++;
+    } else {
+      nonCurrencyNumericCount++;
+    }
+  }
+
+  const currencies = Array.from(currencySet).sort();
+  return {
+    currencies,
+    hasMixedCurrencies: currencies.length > 1,
+    currencyCellCount,
+    nonCurrencyNumericCount,
+  };
+}
+
+function canonicalValueToken(val: unknown): unknown {
+  if (val === null) return ['null'];
+  if (val === undefined) return ['undefined'];
+  if (typeof val === 'number') {
+    if (Number.isNaN(val)) return ['number', 'NaN'];
+    if (val === Infinity) return ['number', 'Infinity'];
+    if (val === -Infinity) return ['number', '-Infinity'];
+    return ['number', Object.is(val, -0) ? 0 : val];
+  }
+  if (typeof val === 'boolean') return ['boolean', val];
+  if (typeof val === 'string') return ['string', val];
+  if (val instanceof Date) {
+    return ['date', Number.isNaN(val.getTime()) ? 'invalid' : val.toISOString()];
+  }
+  if (Array.isArray(val)) {
+    return ['array', val.map((item) => canonicalValueToken(item))];
+  }
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    const sorted = Object.keys(obj).sort();
+    return ['object', sorted.map((k) => [k, canonicalValueToken(obj[k])])];
+  }
+  return [typeof val, String(val)];
+}
+
+/**
+ * Canonical row serialization/signature.
+ * Recursively serializes typed JSON values with deterministic key ordering,
+ * -0 normalization, NaN/Infinity distinctions, and exact whitespace preservation.
+ */
+export function canonicalRowSignature(row: Record<string, any>): string {
   if (!row || typeof row !== 'object') return '';
   const sortedKeys = Object.keys(row).sort();
   const segments: unknown[][] = [];
 
   for (const k of sortedKeys) {
-    const val = row[k];
-    if (val === null || val === undefined) {
-      segments.push([k, 'null']);
-    } else if (typeof val === 'number') {
-      segments.push([k, 'number', Number.isFinite(val) ? (Object.is(val, -0) ? 0 : val) : String(val)]);
-    } else if (typeof val === 'boolean') {
-      segments.push([k, 'boolean', val]);
-    } else if (val instanceof Date) {
-      segments.push([k, 'date', Number.isNaN(val.getTime()) ? 'invalid' : val.toISOString()]);
-    } else {
-      // Normalize string: trim whitespace and collapse internal spaces
-      const str = String(val).trim().replace(/\s+/g, ' ');
-      segments.push([k, 'string', str]);
-    }
+    segments.push([k, canonicalValueToken(row[k])]);
   }
 
   return JSON.stringify(segments);
+}
+
+/**
+ * Backward-compatible alias for canonicalRowSignature.
+ */
+export function canonicalRowHash(row: Record<string, any>): string {
+  return canonicalRowSignature(row);
 }
 
 /**

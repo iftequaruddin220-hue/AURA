@@ -1,11 +1,22 @@
 import { ColumnProfile, SemanticCategory, AnomalyItem } from '../types';
+import { parseInternationalNumber } from './numberParser';
+import { parseDateDeterministic } from './calendarEngine';
+
+function interpolateQuantile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0];
+  const pos = (sorted.length - 1) * p;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo];
+  const frac = pos - lo;
+  return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+}
 
 export function inferDataType(values: any[]): 'number' | 'string' | 'date' | 'boolean' {
-  const nonNulls = values.filter((v) => v !== null && v !== undefined && v !== '');
+  const nonNulls = values.filter((v) => v !== null && v !== undefined && String(v).trim() !== '');
   if (nonNulls.length === 0) return 'string';
 
-  // Sample across the full dataset. Comparing counts from a 150-row sample with
-  // 70% of all rows caused large datasets to classify every column as STRING.
   const sampleSize = Math.min(nonNulls.length, 1000);
   const sample = sampleSize === nonNulls.length
     ? nonNulls
@@ -26,18 +37,14 @@ export function inferDataType(values: any[]): 'number' | 'string' | 'date' | 'bo
       continue;
     }
 
-    // Clean currency, percent, and comma characters for numeric check
-    const cleanNumStr = str.replace(/[$,€£¥%]/g, '').replace(/,/g, '').trim();
-    if (!isNaN(Number(cleanNumStr)) && cleanNumStr !== '') {
+    const parsedNum = parseInternationalNumber(val);
+    if (parsedNum.isValid) {
       numCount++;
+      continue;
     }
 
-    // Date check (only check if not a pure number with commas)
-    if (isNaN(Number(cleanNumStr)) && (str.includes('-') || str.includes('/') || (str.includes(',') && isNaN(Number(cleanNumStr))))) {
-      const parsedDate = Date.parse(str);
-      if (!isNaN(parsedDate) && parsedDate > 0) {
-        dateCount++;
-      }
+    if (parseDateDeterministic(val) !== null) {
+      dateCount++;
     }
   }
 
@@ -116,7 +123,6 @@ export function profileColumns(rows: Record<string, any>[]): { profiles: ColumnP
 
     const isPrimaryKeyCandidate = nullCount === 0 && uniqueCount === rowCount && (semanticCategory === 'ID' || col.toLowerCase().includes('id'));
 
-    // Compute stats
     const stats: ColumnProfile['stats'] = {};
     const qualityIssues: string[] = [];
 
@@ -126,47 +132,57 @@ export function profileColumns(rows: Record<string, any>[]): { profiles: ColumnP
 
     if (inferredType === 'number') {
       const numericValues: number[] = [];
+      let invalidNumericCount = 0;
       for (const val of nonNullValues) {
-        const cleanStr = String(val).replace(/[$,€£¥%]/g, '').replace(/,/g, '').trim();
-        const num = Number(cleanStr);
-        if (!isNaN(num)) {
-          numericValues.push(num);
+        const parsed = parseInternationalNumber(val);
+        if (parsed.isValid && Number.isFinite(parsed.value)) {
+          numericValues.push(parsed.value);
+        } else {
+          invalidNumericCount++;
         }
       }
 
-      if (numericValues.length > 0) {
-        numericValues.sort((a, b) => a - b);
-        const min = numericValues[0];
-        const max = numericValues[numericValues.length - 1];
-        const sum = numericValues.reduce((acc, v) => acc + v, 0);
-        const mean = sum / numericValues.length;
-        const mid = Math.floor(numericValues.length / 2);
-        const median = numericValues.length % 2 === 0 ? (numericValues[mid - 1] + numericValues[mid]) / 2 : numericValues[mid];
+      if (invalidNumericCount > 0) {
+        qualityIssues.push(`${invalidNumericCount} non-finite or malformed numeric value(s) excluded`);
+      }
 
-        // Standard deviation
-        const variance = numericValues.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / numericValues.length;
+      if (numericValues.length > 0) {
+        const sorted = [...numericValues].sort((a, b) => a - b);
+        const min = sorted[0];
+        const max = sorted[sorted.length - 1];
+        const sum = sorted.reduce((acc, v) => acc + v, 0);
+        const mean = sum / sorted.length;
+        const median = interpolateQuantile(sorted, 0.5);
+
+        // Unified unbiased sample variance/stdDev (denominator n - 1 when n >= 2) matching statisticalEngine
+        const varianceType: 'sample' | 'population' = sorted.length >= 2 ? 'sample' : 'population';
+        const denom = sorted.length >= 2 ? sorted.length - 1 : sorted.length;
+        const variance = sorted.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / denom;
         const stdDev = Math.sqrt(variance);
 
-        stats.min = Number(min.toFixed(2));
-        stats.max = Number(max.toFixed(2));
-        stats.sum = Number(sum.toFixed(2));
-        stats.mean = Number(mean.toFixed(2));
-        stats.median = Number(median.toFixed(2));
-        stats.stdDev = Number(stdDev.toFixed(2));
+        stats.min = Number(min.toFixed(4));
+        stats.max = Number(max.toFixed(4));
+        stats.sum = Number(sum.toFixed(4));
+        stats.mean = Number(mean.toFixed(4));
+        stats.median = Number(median.toFixed(4));
+        stats.stdDev = Number(stdDev.toFixed(4));
+        (stats as any).varianceType = varianceType;
+        (stats as any).percentileMethod = 'linear-interpolation';
+        (stats as any).validCount = sorted.length;
+        (stats as any).invalidCount = invalidNumericCount;
 
-        // Anomaly / Outlier detection using IQR (Q1, Q3)
-        const q1Idx = Math.floor(numericValues.length * 0.25);
-        const q3Idx = Math.floor(numericValues.length * 0.75);
-        const q1 = numericValues[q1Idx];
-        const q3 = numericValues[q3Idx];
+        // Tukey IQR outlier scan (linear interpolation Q1/Q3)
+        const q1 = interpolateQuantile(sorted, 0.25);
+        const q3 = interpolateQuantile(sorted, 0.75);
         const iqr = q3 - q1;
         const highThreshold = q3 + 2.8 * iqr;
         const lowThreshold = q1 - 2.8 * iqr;
 
         if (stdDev > 0 && iqr > 0) {
           rows.forEach((r, idx) => {
-            const val = Number(String(r[col]).replace(/[$,€£¥%]/g, '').replace(/,/g, '').trim());
-            if (!isNaN(val)) {
+            const parsed = parseInternationalNumber(r[col]);
+            if (parsed.isValid && Number.isFinite(parsed.value)) {
+              const val = parsed.value;
               if (val > highThreshold || val < lowThreshold) {
                 const zScore = (val - mean) / stdDev;
                 if (Math.abs(zScore) >= 2.8 && anomalies.length < 10) {
@@ -177,7 +193,7 @@ export function profileColumns(rows: Record<string, any>[]): { profiles: ColumnP
                     value: val,
                     expectedRange: `[${Number(lowThreshold.toFixed(1))}, ${Number(highThreshold.toFixed(1))}]`,
                     zScore: Number(zScore.toFixed(2)),
-                    reason: val > highThreshold ? 'Upper extreme spike (> 2.8x IQR)' : 'Lower extreme drop (< 2.8x IQR)',
+                    reason: val > highThreshold ? 'Upper extreme spike (> 2.8x IQR & |z| >= 2.8)' : 'Lower extreme drop (< 2.8x IQR & |z| >= 2.8)',
                     severity: Math.abs(zScore) > 3.5 ? 'HIGH' : 'MEDIUM',
                   });
                 }
@@ -186,13 +202,16 @@ export function profileColumns(rows: Record<string, any>[]): { profiles: ColumnP
           });
         }
 
-        // Negative check for non-margin quantities
         if (min < 0 && (col.toLowerCase().includes('quantity') || col.toLowerCase().includes('sales') || col.toLowerCase().includes('units'))) {
           qualityIssues.push('Contains negative values in positive-only domain measure');
         }
       }
     } else if (inferredType === 'date') {
-      const dates = nonNullValues.map((v) => new Date(String(v)).getTime()).filter((t) => !isNaN(t)).sort((a, b) => a - b);
+      const dates = nonNullValues
+        .map((v) => parseDateDeterministic(v))
+        .filter((d): d is Date => d !== null)
+        .map((d) => d.getTime())
+        .sort((a, b) => a - b);
       if (dates.length > 0) {
         stats.min = new Date(dates[0]).toISOString().split('T')[0];
         stats.max = new Date(dates[dates.length - 1]).toISOString().split('T')[0];

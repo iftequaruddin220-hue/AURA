@@ -4,6 +4,21 @@
  * Eliminates naive dataset-halving algorithms and row-position heuristics.
  */
 
+import { parseInternationalNumber, type NumericParseOptions } from './numberParser';
+import {
+  computePeriodChangePct,
+  isCellMissing,
+  type AnalyticalStatus,
+  type PopulationAccounting,
+} from './analyticalContract';
+
+export type DateLocalePolicy = 'AUTO' | 'US' | 'DMY';
+
+export interface DateParseOptions {
+  localePolicy?: DateLocalePolicy;
+  rejectAmbiguous?: boolean;
+}
+
 export interface CalendarDay {
   date: string; // YYYY-MM-DD
   year: number;
@@ -34,13 +49,18 @@ export interface TimeComparisonResult {
   currentValue: number;
   priorValue: number;
   absoluteChange: number;
-  percentageChange: number;
+  percentageChange: number | null;
+  signedPercentageChange: number | null;
+  comparisonStatus: AnalyticalStatus;
   direction: 'up' | 'down' | 'neutral';
   comparisonPeriodLabel: string;
   currentPeriodLabel: string;
   hasSufficientData: boolean;
   confidence: 'HIGH' | 'MEDIUM' | 'LOW';
   formulaLineage: string;
+  isPartialLatestPeriod?: boolean;
+  windowWarning?: string;
+  populationAccounting?: PopulationAccounting;
 }
 
 const MONTH_NAMES = [
@@ -57,37 +77,96 @@ const DAY_NAMES = [
   'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
 ];
 
+const MONTH_NAME_LOOKUP: Record<string, number> = {
+  jan: 0, january: 0,
+  feb: 1, february: 1,
+  mar: 2, march: 2,
+  apr: 3, april: 3,
+  may: 4,
+  jun: 5, june: 5,
+  jul: 6, july: 6,
+  aug: 7, august: 7,
+  sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9,
+  nov: 10, november: 10,
+  dec: 11, december: 11,
+};
+
+function buildValidatedUtcDate(
+  y: number,
+  m: number,
+  d: number,
+  hh = 0,
+  mm = 0,
+  ss = 0,
+  ms = 0,
+  tzOffsetMinutes = 0
+): Date | null {
+  if (m < 0 || m > 11 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+    return null;
+  }
+  const baseCheck = new Date(Date.UTC(y, m, d, hh, mm, ss, ms));
+  if (
+    Number.isNaN(baseCheck.getTime()) ||
+    baseCheck.getUTCFullYear() !== y ||
+    baseCheck.getUTCMonth() !== m ||
+    baseCheck.getUTCDate() !== d ||
+    baseCheck.getUTCHours() !== hh ||
+    baseCheck.getUTCMinutes() !== mm ||
+    baseCheck.getUTCSeconds() !== ss
+  ) {
+    return null;
+  }
+  if (tzOffsetMinutes === 0) return baseCheck;
+  const shifted = new Date(baseCheck.getTime() - tzOffsetMinutes * 60000);
+  return Number.isNaN(shifted.getTime()) ? null : shifted;
+}
+
+function parseTzOffsetMinutes(tz?: string): number | null {
+  if (!tz || tz === 'Z' || tz === 'z') return 0;
+  const match = tz.match(/^([+-])(\d{2}):?(\d{2})$/);
+  if (!match) return null;
+  const sign = match[1] === '-' ? -1 : 1;
+  const hrs = parseInt(match[2], 10);
+  const mins = parseInt(match[3], 10);
+  if (hrs > 23 || mins > 59) return null;
+  return sign * (hrs * 60 + mins);
+}
+
 /**
- * Deterministically parse any date string, timestamp, or Excel serial date into a standard JS Date.
+ * Deterministically parse a date string, timestamp, or Excel serial date into a UTC Date.
+ * Enforces full-string matching, explicit timezone offset handling, and explicit ambiguity rejection
+ * when no localePolicy ('US' | 'DMY') is configured.
  */
-export function parseDateDeterministic(raw: any): Date | null {
+export function parseDateDeterministic(raw: any, options?: DateParseOptions): Date | null {
   if (raw === null || raw === undefined || raw === '') return null;
 
   if (raw instanceof Date) {
-    return isNaN(raw.getTime()) ? null : raw;
+    return Number.isNaN(raw.getTime()) ? null : raw;
   }
 
   // Handle Excel Serial Date (e.g. 44927 = 2023-01-01)
-  if (typeof raw === 'number' && raw > 20000 && raw < 70000) {
-    // Excel epoch: Dec 30, 1899 (due to Lotus 1-2-3 leap year bug)
-    const excelEpoch = new Date(Date.UTC(1899, 11, 30));
-    const msPerDay = 86400000;
-    const date = new Date(excelEpoch.getTime() + raw * msPerDay);
-    return isNaN(date.getTime()) ? null : date;
-  }
-
-  // Handle Unix timestamp (milliseconds or seconds)
   if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    if (raw > 20000 && raw < 70000) {
+      const excelEpochMs = Date.UTC(1899, 11, 30);
+      const msPerDay = 86400000;
+      const date = new Date(Math.round(excelEpochMs + raw * msPerDay));
+      return Number.isNaN(date.getTime()) ? null : date;
+    }
     const isSeconds = raw < 10000000000;
     const date = new Date(isSeconds ? raw * 1000 : raw);
-    return isNaN(date.getTime()) ? null : date;
+    return Number.isNaN(date.getTime()) ? null : date;
   }
 
-  const str = String(raw).trim();
+  if (typeof raw !== 'string') return null;
+  const str = raw.trim();
   if (!str) return null;
 
-  // 1. ISO format: YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss
-  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  // 1. Strict full-string ISO format: YYYY-MM-DD or YYYY/MM/DD with optional time and Z/offset
+  const isoMatch = str.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/i
+  );
   if (isoMatch) {
     const y = parseInt(isoMatch[1], 10);
     const m = parseInt(isoMatch[2], 10) - 1;
@@ -95,44 +174,65 @@ export function parseDateDeterministic(raw: any): Date | null {
     const hh = isoMatch[4] ? parseInt(isoMatch[4], 10) : 0;
     const mm = isoMatch[5] ? parseInt(isoMatch[5], 10) : 0;
     const ss = isoMatch[6] ? parseInt(isoMatch[6], 10) : 0;
-    if (m < 0 || m > 11 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return null;
-    const date = new Date(Date.UTC(y, m, d, hh, mm, ss));
-    if (isNaN(date.getTime())
-      || date.getUTCFullYear() !== y
-      || date.getUTCMonth() !== m
-      || date.getUTCDate() !== d
-      || date.getUTCHours() !== hh
-      || date.getUTCMinutes() !== mm
-      || date.getUTCSeconds() !== ss) return null;
-    return date;
+    const ms = isoMatch[7] ? parseInt(isoMatch[7].padEnd(3, '0'), 10) : 0;
+    const tzMinutes = isoMatch[8] ? parseTzOffsetMinutes(isoMatch[8]) : 0;
+    if (tzMinutes === null) return null;
+    return buildValidatedUtcDate(y, m, d, hh, mm, ss, ms, tzMinutes);
   }
 
-  // 2. Common formats: DD/MM/YYYY vs MM/DD/YYYY or DD-MM-YYYY vs MM-DD-YYYY
-  const partsMatch = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:[T\s](\d{1,2}):(\d{1,2}))?/);
+  // 2. Numeric slash/dash/dot dates: DD/MM/YYYY vs MM/DD/YYYY (strict full-string match)
+  const partsMatch = str.match(
+    /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:[T\s](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/
+  );
   if (partsMatch) {
     const p1 = parseInt(partsMatch[1], 10);
     const p2 = parseInt(partsMatch[2], 10);
     let y = parseInt(partsMatch[3], 10);
     if (y < 100) y += y > 50 ? 1900 : 2000;
+    const hh = partsMatch[4] ? parseInt(partsMatch[4], 10) : 0;
+    const mm = partsMatch[5] ? parseInt(partsMatch[5], 10) : 0;
+    const ss = partsMatch[6] ? parseInt(partsMatch[6], 10) : 0;
 
-    // Disambiguation: if p1 > 12, p1 must be day, p2 must be month (DD/MM/YYYY)
     if (p1 > 12 && p2 <= 12) {
-      const date = new Date(Date.UTC(y, p2 - 1, p1));
-      return !isNaN(date.getTime()) && date.getUTCFullYear() === y && date.getUTCMonth() === p2 - 1 && date.getUTCDate() === p1 ? date : null;
+      return buildValidatedUtcDate(y, p2 - 1, p1, hh, mm, ss);
     }
-    // If p2 > 12, p2 must be day, p1 must be month (MM/DD/YYYY)
     if (p2 > 12 && p1 <= 12) {
-      const date = new Date(Date.UTC(y, p1 - 1, p2));
-      return !isNaN(date.getTime()) && date.getUTCFullYear() === y && date.getUTCMonth() === p1 - 1 && date.getUTCDate() === p2 ? date : null;
+      return buildValidatedUtcDate(y, p1 - 1, p2, hh, mm, ss);
     }
-    // Default standard fallback: MM/DD/YYYY (or check if standard JS parse matches)
-    const date = new Date(Date.UTC(y, p1 - 1, p2));
-    return !isNaN(date.getTime()) && date.getUTCFullYear() === y && date.getUTCMonth() === p1 - 1 && date.getUTCDate() === p2 ? date : null;
+    if (p1 === p2 && p1 >= 1 && p1 <= 12) {
+      return buildValidatedUtcDate(y, p1 - 1, p2, hh, mm, ss);
+    }
+
+    // Both <= 12 and p1 !== p2: ambiguous unless localePolicy is explicitly configured
+    if (options?.localePolicy === 'DMY') {
+      return buildValidatedUtcDate(y, p2 - 1, p1, hh, mm, ss);
+    }
+    if (options?.localePolicy === 'US') {
+      return buildValidatedUtcDate(y, p1 - 1, p2, hh, mm, ss);
+    }
+    return null;
   }
 
-  // 3. Fallback to native parsing
-  const parsed = new Date(str);
-  return isNaN(parsed.getTime()) ? null : parsed;
+  // 3. Deterministic named-month formats: "Jan 15, 2025" or "15 Jan 2025" or "15-Jan-2025"
+  const mdyTextMatch = str.match(/^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})$/);
+  if (mdyTextMatch) {
+    const monthIdx = MONTH_NAME_LOOKUP[mdyTextMatch[1].toLowerCase()];
+    if (monthIdx === undefined) return null;
+    const day = parseInt(mdyTextMatch[2], 10);
+    const year = parseInt(mdyTextMatch[3], 10);
+    return buildValidatedUtcDate(year, monthIdx, day);
+  }
+
+  const dmyTextMatch = str.match(/^(\d{1,2})[\s-]([A-Za-z]+)[\s-](\d{4})$/);
+  if (dmyTextMatch) {
+    const day = parseInt(dmyTextMatch[1], 10);
+    const monthIdx = MONTH_NAME_LOOKUP[dmyTextMatch[2].toLowerCase()];
+    if (monthIdx === undefined) return null;
+    const year = parseInt(dmyTextMatch[3], 10);
+    return buildValidatedUtcDate(year, monthIdx, day);
+  }
+
+  return null;
 }
 
 /**
@@ -322,41 +422,87 @@ export function extractDatasetDateBounds(
  * growth on a measure column by partitioning rows into strict calendar periods.
  * Completely replaces row-halving algorithms.
  */
+function daysInUtcMonth(year: number, month1Based: number): number {
+  return new Date(Date.UTC(year, month1Based, 0)).getUTCDate();
+}
+
 export function computeCalendarTimeIntelligence(
   rows: Record<string, any>[],
   measureCol: string,
   dateCol: string,
-  comparisonType: 'YoY' | 'MoM' | 'QoQ' | 'AUTO' = 'AUTO'
+  comparisonType: 'YoY' | 'MoM' | 'QoQ' | 'AUTO' = 'AUTO',
+  options?: DateParseOptions & NumericParseOptions & { imputeMissingAsZero?: boolean }
 ): TimeComparisonResult {
   if (!rows || rows.length === 0 || !measureCol || !dateCol) {
     return {
       currentValue: 0,
       priorValue: 0,
       absoluteChange: 0,
-      percentageChange: 0,
+      percentageChange: null,
+      signedPercentageChange: null,
+      comparisonStatus: 'INSUFFICIENT_DATA',
       direction: 'neutral',
       comparisonPeriodLabel: 'No Data',
       currentPeriodLabel: 'No Data',
       hasSufficientData: false,
       confidence: 'LOW',
       formulaLineage: 'Insufficient records or missing temporal column',
+      populationAccounting: {
+        totalRows: rows?.length || 0,
+        validRows: 0,
+        missingRows: 0,
+        invalidRows: 0,
+        excludedRows: rows?.length || 0,
+      },
     };
   }
 
-  // 1. Group records by calendar month (YYYY-MM) and calendar quarter (YYYY-Q)
+  // 1. Group valid records by calendar month (YYYY-MM), quarter (YYYY-Q), and year
   const monthSums = new Map<string, number>();
   const yearSums = new Map<number, number>();
   const quarterSums = new Map<string, number>();
 
-  let validDateRecords = 0;
+  const monthMinDay = new Map<string, number>();
+  const monthMaxDay = new Map<string, number>();
+  const quarterMonths = new Map<string, Set<number>>();
+  const yearMonths = new Map<number, Set<number>>();
+
+  let validRows = 0;
+  let missingRows = 0;
+  let invalidRows = 0;
+  let excludedRows = 0;
+  let validSumTotal = 0;
 
   for (const r of rows) {
-    const d = parseDateDeterministic(r[dateCol]);
-    if (!d) continue;
+    const d = parseDateDeterministic(r[dateCol], options);
+    if (!d) {
+      excludedRows++;
+      continue;
+    }
 
-    const val = Number(r[measureCol]) || 0;
+    const rawMetric = r[measureCol];
+    let val: number;
+    if (isCellMissing(rawMetric)) {
+      missingRows++;
+      if (options?.imputeMissingAsZero) {
+        val = 0;
+      } else {
+        excludedRows++;
+        continue;
+      }
+    } else {
+      const parsedNum = parseInternationalNumber(rawMetric, options);
+      if (!parsedNum.isValid || !Number.isFinite(parsedNum.value)) {
+        invalidRows++;
+        excludedRows++;
+        continue;
+      }
+      val = parsedNum.value;
+    }
+
     const y = d.getUTCFullYear();
     const m = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
     const q = Math.floor((m - 1) / 3) + 1;
 
     const mKey = `${y}-${String(m).padStart(2, '0')}`;
@@ -365,23 +511,41 @@ export function computeCalendarTimeIntelligence(
     monthSums.set(mKey, (monthSums.get(mKey) || 0) + val);
     yearSums.set(y, (yearSums.get(y) || 0) + val);
     quarterSums.set(qKey, (quarterSums.get(qKey) || 0) + val);
-    validDateRecords++;
+
+    monthMinDay.set(mKey, Math.min(monthMinDay.get(mKey) ?? 31, day));
+    monthMaxDay.set(mKey, Math.max(monthMaxDay.get(mKey) ?? 1, day));
+    if (!quarterMonths.has(qKey)) quarterMonths.set(qKey, new Set());
+    quarterMonths.get(qKey)!.add(m);
+    if (!yearMonths.has(y)) yearMonths.set(y, new Set());
+    yearMonths.get(y)!.add(m);
+
+    validSumTotal += val;
+    validRows++;
   }
 
-  if (validDateRecords < 2) {
-    // Single or no temporal records
-    const totalVal = rows.reduce((s, r) => s + (Number(r[measureCol]) || 0), 0);
+  const populationAccounting: PopulationAccounting = {
+    totalRows: rows.length,
+    validRows,
+    missingRows,
+    invalidRows,
+    excludedRows,
+  };
+
+  if (validRows < 2) {
     return {
-      currentValue: totalVal,
+      currentValue: Number(validSumTotal.toFixed(2)),
       priorValue: 0,
       absoluteChange: 0,
-      percentageChange: 0,
+      percentageChange: null,
+      signedPercentageChange: null,
+      comparisonStatus: 'INSUFFICIENT_DATA',
       direction: 'neutral',
       comparisonPeriodLabel: 'Baseline',
       currentPeriodLabel: 'Total',
       hasSufficientData: false,
       confidence: 'LOW',
-      formulaLineage: `SUM(${measureCol}) - single period baseline`,
+      formulaLineage: `SUM(${measureCol}) - fewer than 2 valid dated observations (${validRows} valid of ${rows.length} rows)`,
+      populationAccounting,
     };
   }
 
@@ -418,6 +582,8 @@ export function computeCalendarTimeIntelligence(
   let curLabel = '';
   let priLabel = '';
   let lineage = '';
+  let isPartialLatestPeriod = false;
+  let windowWarning: string | undefined;
 
   if (mode === 'YoY' && Number.isFinite(latestYear)) {
     const prevYear = latestYear - 1;
@@ -426,6 +592,12 @@ export function computeCalendarTimeIntelligence(
     curLabel = `FY ${latestYear}`;
     priLabel = `FY ${prevYear}`;
     lineage = `YoY: SUM(${measureCol} in ${latestYear}) vs SUM(${measureCol} in ${prevYear})`;
+    const curMonthSet = yearMonths.get(latestYear);
+    const prevMonthSet = yearMonths.get(prevYear);
+    if (curMonthSet && prevMonthSet && curMonthSet.size < prevMonthSet.size) {
+      isPartialLatestPeriod = true;
+      windowWarning = `Partial year window: FY ${latestYear} covers ${curMonthSet.size} month(s) vs ${prevMonthSet.size} month(s) in FY ${prevYear}.`;
+    }
   } else if (mode === 'QoQ' && latestQuarter) {
     const prevQuarter = previousQuarterKey(latestQuarter);
     curVal = quarterSums.get(latestQuarter);
@@ -433,6 +605,12 @@ export function computeCalendarTimeIntelligence(
     curLabel = latestQuarter;
     priLabel = prevQuarter;
     lineage = `QoQ: SUM(${measureCol} in ${latestQuarter}) vs SUM(${measureCol} in ${prevQuarter})`;
+    const curQMonths = quarterMonths.get(latestQuarter);
+    const prevQMonths = quarterMonths.get(prevQuarter);
+    if (curQMonths && prevQMonths && curQMonths.size < prevQMonths.size) {
+      isPartialLatestPeriod = true;
+      windowWarning = `Partial quarter window: ${latestQuarter} covers ${curQMonths.size} month(s) vs ${prevQMonths.size} month(s) in ${prevQuarter}.`;
+    }
   } else if (latestMonth) {
     const prevMonth = previousMonthKey(latestMonth);
     curVal = monthSums.get(latestMonth);
@@ -440,64 +618,83 @@ export function computeCalendarTimeIntelligence(
     curLabel = latestMonth;
     priLabel = prevMonth;
     lineage = `MoM: SUM(${measureCol} in ${latestMonth}) vs SUM(${measureCol} in ${prevMonth})`;
+    const [ly, lm] = latestMonth.split('-').map(Number);
+    const curMaxDay = monthMaxDay.get(latestMonth) ?? 31;
+    const prevMaxDay = monthMaxDay.get(prevMonth) ?? 31;
+    const curDaysInMonth = daysInUtcMonth(ly, lm);
+    if (curMaxDay < prevMaxDay && curMaxDay < curDaysInMonth - 3) {
+      isPartialLatestPeriod = true;
+      windowWarning = `Partial month window: ${latestMonth} stops at day ${curMaxDay} of ${curDaysInMonth}, whereas ${prevMonth} extends to day ${prevMaxDay}.`;
+    }
   }
 
   if (curVal === undefined || priVal === undefined) {
     const currentValue = curVal ?? (Number.isFinite(latestYear) ? yearSums.get(latestYear) || 0 : 0);
     return {
-      currentValue,
+      currentValue: Number(currentValue.toFixed(2)),
       priorValue: 0,
       absoluteChange: 0,
-      percentageChange: 0,
+      percentageChange: null,
+      signedPercentageChange: null,
+      comparisonStatus: 'INSUFFICIENT_DATA',
       direction: 'neutral',
       comparisonPeriodLabel: priLabel || 'Preceding period unavailable',
       currentPeriodLabel: curLabel || latestMonth || 'No Data',
       hasSufficientData: false,
       confidence: 'LOW',
       formulaLineage: `No adjacent ${mode} comparison period exists for the latest observation.`,
+      isPartialLatestPeriod,
+      windowWarning,
+      populationAccounting,
     };
   }
 
-  if (priVal === 0 && curVal !== 0) {
+  const pctResult = computePeriodChangePct(curVal, priVal);
+  const absDiff = pctResult.absDiff ?? curVal - priVal;
+  const roundedCur = Number(curVal.toFixed(2));
+  const roundedPri = Number(priVal.toFixed(2));
+  const roundedDiff = Number(absDiff.toFixed(2));
+
+  if (pctResult.status === 'UNDEFINED_ZERO_BASELINE') {
     return {
-      currentValue: curVal,
-      priorValue: priVal,
-      absoluteChange: curVal,
-      percentageChange: 0,
-      direction: 'neutral',
+      currentValue: roundedCur,
+      priorValue: roundedPri,
+      absoluteChange: roundedDiff,
+      percentageChange: null,
+      signedPercentageChange: null,
+      comparisonStatus: 'UNDEFINED_ZERO_BASELINE',
+      direction: absDiff > 0 ? 'up' : absDiff < 0 ? 'down' : 'neutral',
       comparisonPeriodLabel: priLabel,
       currentPeriodLabel: curLabel,
       hasSufficientData: false,
       confidence: 'LOW',
-      formulaLineage: `${lineage}; percentage change is undefined because the prior period is zero.`,
+      formulaLineage: `${lineage}; percentage change is undefined because the prior period (${priLabel}) is zero.`,
+      isPartialLatestPeriod,
+      windowWarning,
+      populationAccounting,
     };
   }
 
-  const absDiff = curVal - priVal;
-  let pctChange = 0;
-  let direction: 'up' | 'down' | 'neutral' = 'neutral';
-
-  if (priVal === 0 && curVal === 0) {
-    pctChange = 0;
-    direction = 'neutral';
-  } else if (priVal === 0) {
-    pctChange = 100;
-    direction = 'up';
-  } else {
-    pctChange = Number(((absDiff / Math.abs(priVal)) * 100).toFixed(1));
-    direction = pctChange > 0 ? 'up' : pctChange < 0 ? 'down' : 'neutral';
-  }
+  const signedPct = Number((pctResult.signedPctChange ?? 0).toFixed(1));
+  const magPct = Math.abs(signedPct);
+  const direction: 'up' | 'down' | 'neutral' =
+    absDiff > 0 ? 'up' : absDiff < 0 ? 'down' : 'neutral';
 
   return {
-    currentValue: Number(curVal.toFixed(2)),
-    priorValue: Number(priVal.toFixed(2)),
-    absoluteChange: Number(absDiff.toFixed(2)),
-    percentageChange: Math.abs(pctChange),
+    currentValue: roundedCur,
+    priorValue: roundedPri,
+    absoluteChange: roundedDiff,
+    percentageChange: magPct,
+    signedPercentageChange: signedPct,
+    comparisonStatus: 'AVAILABLE',
     direction,
     comparisonPeriodLabel: priLabel,
     currentPeriodLabel: curLabel,
     hasSufficientData: true,
-    confidence: 'HIGH',
-    formulaLineage: lineage,
+    confidence: isPartialLatestPeriod ? 'MEDIUM' : 'HIGH',
+    formulaLineage: windowWarning ? `${lineage} (${windowWarning})` : lineage,
+    isPartialLatestPeriod,
+    windowWarning,
+    populationAccounting,
   };
 }

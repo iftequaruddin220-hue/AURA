@@ -26,6 +26,9 @@ import {
 } from 'recharts';
 import { DatasetState } from '../types';
 import { formatNumber } from '../lib/metricEngine';
+import { parseDateDeterministic, formatMonthKey } from '../lib/calendarEngine';
+import { parseInternationalNumber } from '../lib/numberParser';
+import { aggregateMetricColumn, computePeriodChangePct, isCellMissing } from '../lib/analyticalContract';
 
 interface TrendAnalysisWidgetProps {
   dataset: DatasetState;
@@ -37,7 +40,7 @@ interface PeriodMetricStats {
   previousValue: number;
   currentValue: number;
   diff: number;
-  pctVariance: number;
+  pctVariance: number | null;
   direction: 'up' | 'down' | 'flat';
   isCurrency: boolean;
   isInteger: boolean;
@@ -127,130 +130,71 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
 
   const primaryMeasureCol = revenueCol || fallbackNumericCol;
 
-  // Process and partition into Periods
+  // Process and partition into chronological calendar periods (no arbitrary row-order halving)
   const periodAnalysis = useMemo(() => {
-    if (cleanedRows.length === 0) {
+    if (cleanedRows.length === 0 || !dateCol) {
       return null;
     }
 
-    let periodsMap = new Map<string, Record<string, any>[]>();
-    let sortedPeriodKeys: string[] = [];
-    let isDateDerived = false;
-
-    if (dateCol) {
-      // Group by date period (e.g. YYYY-MM, YYYY-Q#, or distinct clean date string)
-      for (const row of cleanedRows) {
-        const rawDate = String(row[dateCol] || '').trim();
-        if (!rawDate) continue;
-
-        let key = rawDate;
-        if (rawDate.length >= 7 && (rawDate.includes('-') || rawDate.includes('/'))) {
-          const parsed = new Date(rawDate);
-          if (!isNaN(parsed.getTime())) {
-            key = `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}`;
-          }
-        }
-
-        const bucket = periodsMap.get(key) || [];
-        bucket.push(row);
-        periodsMap.set(key, bucket);
-      }
-
-      sortedPeriodKeys = Array.from(periodsMap.keys()).sort((a, b) => a.localeCompare(b));
-      if (sortedPeriodKeys.length >= 2) {
-        isDateDerived = true;
-      }
+    const periodsMap = new Map<string, Record<string, any>[]>();
+    for (const row of cleanedRows) {
+      const parsedDate = parseDateDeterministic(row[dateCol]);
+      if (!parsedDate) continue;
+      const key = formatMonthKey(parsedDate);
+      const bucket = periodsMap.get(key) || [];
+      bucket.push(row);
+      periodsMap.set(key, bucket);
     }
 
-    // If no date column or fewer than 2 distinct periods detected, partition chronological halves
-    let currentPeriodName = '';
-    let previousPeriodName = '';
-    let currentRows: Record<string, any>[] = [];
-    let previousRows: Record<string, any>[] = [];
-    let allTimelinePeriods: { period: string; current: boolean; [metric: string]: any }[] = [];
-
-    if (isDateDerived && sortedPeriodKeys.length >= 2) {
-      const curKey = sortedPeriodKeys[sortedPeriodKeys.length - 1];
-      const prevKey = sortedPeriodKeys[sortedPeriodKeys.length - 2];
-
-      currentPeriodName = curKey;
-      previousPeriodName = prevKey;
-      currentRows = periodsMap.get(curKey) || [];
-      previousRows = periodsMap.get(prevKey) || [];
-
-      // Build full timeline points for all historical periods
-      allTimelinePeriods = sortedPeriodKeys.map((pKey) => {
-        const pRows = periodsMap.get(pKey) || [];
-        const rev = pRows.reduce((acc, r) => acc + (Number(r[primaryMeasureCol]) || 0), 0);
-        const prof = profitCol ? pRows.reduce((acc, r) => acc + (Number(r[profitCol]) || 0), 0) : 0;
-        const vol = pRows.length;
-        const aov = vol > 0 ? rev / vol : 0;
-
-        return {
-          period: pKey,
-          current: pKey === curKey,
-          revenue: Number(rev.toFixed(2)),
-          profit: Number(prof.toFixed(2)),
-          volume: vol,
-          aov: Number(aov.toFixed(2)),
-        };
-      });
-    } else {
-      // Split into two equal halves (Prior Baseline vs. Most Recent Window)
-      const mid = Math.floor(cleanedRows.length / 2);
-      previousRows = cleanedRows.slice(0, mid);
-      currentRows = cleanedRows.slice(mid);
-      previousPeriodName = 'Baseline Period (T-1)';
-      currentPeriodName = 'Most Recent Period (T)';
-
-      const prevRev = previousRows.reduce((acc, r) => acc + (Number(r[primaryMeasureCol]) || 0), 0);
-      const curRev = currentRows.reduce((acc, r) => acc + (Number(r[primaryMeasureCol]) || 0), 0);
-      const prevProf = profitCol ? previousRows.reduce((acc, r) => acc + (Number(r[profitCol]) || 0), 0) : 0;
-      const curProf = profitCol ? currentRows.reduce((acc, r) => acc + (Number(r[profitCol]) || 0), 0) : 0;
-
-      allTimelinePeriods = [
-        {
-          period: previousPeriodName,
-          current: false,
-          revenue: Number(prevRev.toFixed(2)),
-          profit: Number(prevProf.toFixed(2)),
-          volume: previousRows.length,
-          aov: previousRows.length > 0 ? Number((prevRev / previousRows.length).toFixed(2)) : 0,
-        },
-        {
-          period: currentPeriodName,
-          current: true,
-          revenue: Number(curRev.toFixed(2)),
-          profit: Number(curProf.toFixed(2)),
-          volume: currentRows.length,
-          aov: currentRows.length > 0 ? Number((curRev / currentRows.length).toFixed(2)) : 0,
-        },
-      ];
+    const sortedPeriodKeys = Array.from(periodsMap.keys()).sort((a, b) => a.localeCompare(b));
+    if (sortedPeriodKeys.length < 2) {
+      return null;
     }
 
-    // Helper to calculate percentage variance safely
-    const calcVariance = (prev: number, cur: number): { diff: number; pct: number; dir: 'up' | 'down' | 'flat' } => {
-      const diff = cur - prev;
-      if (prev === 0 && cur === 0) {
-        return { diff: 0, pct: 0, dir: 'flat' };
-      }
-      if (prev === 0) {
-        return { diff, pct: 100, dir: 'up' };
-      }
-      const pct = Number(((diff / Math.abs(prev)) * 100).toFixed(1));
+    const curKey = sortedPeriodKeys[sortedPeriodKeys.length - 1];
+    const prevKey = sortedPeriodKeys[sortedPeriodKeys.length - 2];
+    const currentPeriodName = curKey;
+    const previousPeriodName = prevKey;
+    const currentRows = periodsMap.get(curKey) || [];
+    const previousRows = periodsMap.get(prevKey) || [];
+
+    const allTimelinePeriods = sortedPeriodKeys.map((pKey) => {
+      const pRows = periodsMap.get(pKey) || [];
+      const revAgg = primaryMeasureCol ? aggregateMetricColumn(pRows, primaryMeasureCol, 'SUM') : null;
+      const profAgg = profitCol ? aggregateMetricColumn(pRows, profitCol, 'SUM') : null;
+      const rev = revAgg?.value ?? 0;
+      const prof = profAgg?.value ?? 0;
+      const validRevCount = revAgg?.validRows ?? 0;
+      const aov = validRevCount > 0 ? rev / validRevCount : 0;
+
       return {
-        diff: Number(diff.toFixed(2)),
-        pct: Math.abs(pct),
+        period: pKey,
+        current: pKey === curKey,
+        revenue: Number(rev.toFixed(2)),
+        profit: Number(prof.toFixed(2)),
+        volume: pRows.length,
+        aov: Number(aov.toFixed(2)),
+      };
+    });
+
+    const calcVariance = (prev: number, cur: number): { diff: number; pct: number | null; dir: 'up' | 'down' | 'flat' } => {
+      const res = computePeriodChangePct(cur, prev);
+      const diff = Number((res.absDiff ?? cur - prev).toFixed(2));
+      const pct = res.signedPctChange !== null ? Number(Math.abs(res.signedPctChange).toFixed(1)) : null;
+      return {
+        diff,
+        pct,
         dir: diff > 0.0001 ? 'up' : diff < -0.0001 ? 'down' : 'flat',
       };
     };
 
-    // Calculate metrics
     const metrics: PeriodMetricStats[] = [];
 
     // 1. Primary Volume / Revenue Metric
-    const prevRev = previousRows.reduce((acc, r) => acc + (Number(r[primaryMeasureCol]) || 0), 0);
-    const curRev = currentRows.reduce((acc, r) => acc + (Number(r[primaryMeasureCol]) || 0), 0);
+    const prevRevAgg = primaryMeasureCol ? aggregateMetricColumn(previousRows, primaryMeasureCol, 'SUM') : null;
+    const curRevAgg = primaryMeasureCol ? aggregateMetricColumn(currentRows, primaryMeasureCol, 'SUM') : null;
+    const prevRev = prevRevAgg?.value ?? 0;
+    const curRev = curRevAgg?.value ?? 0;
     const revVar = calcVariance(prevRev, curRev);
     metrics.push({
       id: 'primary',
@@ -282,13 +226,15 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
       isPercent: false,
     });
 
-    // 3. Average Order Value (AOV)
-    const prevAov = prevVol > 0 ? prevRev / prevVol : 0;
-    const curAov = curVol > 0 ? curRev / curVol : 0;
+    // 3. Average per Valid Record
+    const prevValidCount = prevRevAgg?.validRows ?? 0;
+    const curValidCount = curRevAgg?.validRows ?? 0;
+    const prevAov = prevValidCount > 0 ? prevRev / prevValidCount : 0;
+    const curAov = curValidCount > 0 ? curRev / curValidCount : 0;
     const aovVar = calcVariance(prevAov, curAov);
     metrics.push({
       id: 'aov',
-      name: 'Avg Transaction Value (AOV)',
+      name: 'Avg Value per Valid Record',
       previousValue: prevAov,
       currentValue: curAov,
       diff: aovVar.diff,
@@ -299,14 +245,14 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
       isPercent: false,
     });
 
-    // 4. Net Profit / Margin (if detected)
+    // 4. Profit (if detected)
     if (profitCol) {
-      const prevProf = previousRows.reduce((acc, r) => acc + (Number(r[profitCol]) || 0), 0);
-      const curProf = currentRows.reduce((acc, r) => acc + (Number(r[profitCol]) || 0), 0);
+      const prevProf = aggregateMetricColumn(previousRows, profitCol, 'SUM').value ?? 0;
+      const curProf = aggregateMetricColumn(currentRows, profitCol, 'SUM').value ?? 0;
       const profVar = calcVariance(prevProf, curProf);
       metrics.push({
         id: 'profit',
-        name: 'Operating Profit / Margin',
+        name: profitCol.replace(/_/g, ' '),
         previousValue: prevProf,
         currentValue: curProf,
         diff: profVar.diff,
@@ -320,8 +266,8 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
 
     // 5. Units / Quantity (if detected)
     if (quantityCol) {
-      const prevUnits = previousRows.reduce((acc, r) => acc + (Number(r[quantityCol]) || 0), 0);
-      const curUnits = currentRows.reduce((acc, r) => acc + (Number(r[quantityCol]) || 0), 0);
+      const prevUnits = aggregateMetricColumn(previousRows, quantityCol, 'SUM').value ?? 0;
+      const curUnits = aggregateMetricColumn(currentRows, quantityCol, 'SUM').value ?? 0;
       const unitsVar = calcVariance(prevUnits, curUnits);
       metrics.push({
         id: 'units',
@@ -337,32 +283,36 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
       });
     }
 
-    // Top Category Shift in Recent Period
+    // Top Category Shift in Recent Period (requires positive additive segments)
     let topCategoryRecent = 'Unspecified';
-    let topCategoryShare = 0;
-    if (categoryCol && currentRows.length > 0) {
+    let topCategoryShare: number | null = null;
+    if (categoryCol && currentRows.length > 0 && primaryMeasureCol) {
       const catMap = new Map<string, number>();
       for (const r of currentRows) {
-        const cat = String(r[categoryCol] || 'Unassigned').trim();
-        const val = Number(r[primaryMeasureCol]) || 1;
-        catMap.set(cat, (catMap.get(cat) || 0) + val);
+        const rawCat = r[categoryCol];
+        const cat = isCellMissing(rawCat) ? 'Unassigned' : String(rawCat).trim();
+        const parsedVal = parseInternationalNumber(r[primaryMeasureCol]);
+        if (!parsedVal.isValid) continue;
+        catMap.set(cat, (catMap.get(cat) || 0) + parsedVal.value);
       }
-      let topVal = 0;
+      let topVal = -Infinity;
       let totalCurVal = 0;
+      let hasNegative = false;
       catMap.forEach((val, cat) => {
         totalCurVal += val;
+        if (val < 0) hasNegative = true;
         if (val > topVal) {
           topVal = val;
           topCategoryRecent = cat;
         }
       });
-      if (totalCurVal > 0) {
+      if (!hasNegative && totalCurVal > 0 && topVal > -Infinity) {
         topCategoryShare = Math.round((topVal / totalCurVal) * 100);
       }
     }
 
     return {
-      isDateDerived,
+      isDateDerived: true,
       currentPeriodName,
       previousPeriodName,
       currentRowsCount: currentRows.length,
@@ -376,7 +326,11 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
   }, [cleanedRows, dateCol, primaryMeasureCol, revenueCol, profitCol, quantityCol, categoryCol]);
 
   if (!periodAnalysis) {
-    return null;
+    return (
+      <div className="mb-12 border border-[#e2e1de] bg-white p-6 text-xs font-mono-space text-[#1a1a1a]/70">
+        Period comparison is unavailable: a valid date column with at least 2 chronological periods is required.
+      </div>
+    );
   }
 
   const activeMetric =
@@ -491,8 +445,7 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                     : 'text-neutral-500'
                 }`}
               >
-                {isUp ? '+' : isDown ? '-' : ''}
-                {m.pctVariance}%
+                {m.pctVariance !== null ? `${isUp ? '+' : isDown ? '-' : ''}${m.pctVariance}%` : 'N/A'}
               </span>
             </button>
           );
@@ -526,8 +479,9 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                 {activeMetric.direction === 'down' && <ArrowDownRight className="w-4 h-4 text-rose-600" />}
                 {activeMetric.direction === 'flat' && <Minus className="w-4 h-4 text-neutral-500" />}
                 <span>
-                  {activeMetric.direction === 'up' ? '+' : activeMetric.direction === 'down' ? '-' : ''}
-                  {activeMetric.pctVariance}% Variance
+                  {activeMetric.pctVariance !== null
+                    ? `${activeMetric.direction === 'up' ? '+' : activeMetric.direction === 'down' ? '-' : ''}${activeMetric.pctVariance}% Variance`
+                    : 'Variance % N/A (0 baseline)'}
                 </span>
               </div>
 
@@ -586,13 +540,9 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                     : 'text-[#1a1a1a]'
                 }`}
               >
-                {activeMetric.direction === 'up' ? '+' : activeMetric.direction === 'down' ? '-' : ''}
-                {activeMetric.pctVariance}%{' '}
-                {activeMetric.direction === 'up'
-                  ? 'expansion'
-                  : activeMetric.direction === 'down'
-                  ? 'contraction'
-                  : 'stability'}
+                {activeMetric.pctVariance !== null
+                  ? `${activeMetric.direction === 'up' ? '+' : activeMetric.direction === 'down' ? '-' : ''}${activeMetric.pctVariance}% ${activeMetric.direction === 'up' ? 'expansion' : activeMetric.direction === 'down' ? 'contraction' : 'stability'}`
+                  : `a ${activeMetric.diff >= 0 ? 'net increase' : 'net decrease'} (baseline is 0, % unavailable)`}
               </span>{' '}
               against the previous period value of{' '}
               <strong className="text-[#1a1a1a]">
@@ -602,10 +552,15 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
               {periodAnalysis.topCategoryRecent !== 'Unspecified' && (
                 <>
                   {' '}
-                  The primary driver in the recent period was{' '}
-                  <strong className="text-[#1a1a1a]">{periodAnalysis.topCategoryRecent}</strong>, representing{' '}
-                  <strong className="text-[#1a1a1a]">{periodAnalysis.topCategoryShare}%</strong> of recent period
-                  volume.
+                  The largest segment in the recent period was{' '}
+                  <strong className="text-[#1a1a1a]">{periodAnalysis.topCategoryRecent}</strong>
+                  {periodAnalysis.topCategoryShare !== null && (
+                    <>
+                      , representing{' '}
+                      <strong className="text-[#1a1a1a]">{periodAnalysis.topCategoryShare}%</strong> of recent period volume
+                    </>
+                  )}
+                  .
                 </>
               )}
             </p>
@@ -781,8 +736,7 @@ export const TrendAnalysisWidget: React.FC<TrendAnalysisWidgetProps> = ({ datase
                           : 'bg-neutral-100 text-neutral-700 border-neutral-300'
                       }`}
                     >
-                      {isUp ? '+' : isDown ? '-' : ''}
-                      {metric.pctVariance}%
+                      {metric.pctVariance !== null ? `${isUp ? '+' : isDown ? '-' : ''}${metric.pctVariance}%` : 'N/A (0 baseline)'}
                     </span>
                   </td>
                   <td className="py-3.5 px-6 text-right">

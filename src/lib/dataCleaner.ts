@@ -43,13 +43,13 @@ export function auditDataQuality(
   const rowCount = rawRows.length;
   const issues: DataQualityIssue[] = [];
 
-  // 1. Exact duplicate rows using canonical hashing (order-independent)
+  // 1. Exact duplicate rows using canonical signature (counts every duplicate after first occurrence)
   const rowHashes = new Map<string, number>();
   let duplicateRowCount = 0;
   for (const row of rawRows) {
     const hash = canonicalRowHash(row);
     const count = rowHashes.get(hash) || 0;
-    if (count === 1) duplicateRowCount++;
+    if (count >= 1) duplicateRowCount++;
     rowHashes.set(hash, count + 1);
   }
 
@@ -65,31 +65,40 @@ export function auditDataQuality(
     });
   }
 
-  // 2. ID Columns check for duplicate keys
+  // 2. ID Columns check for duplicate keys (preserve numeric 0 as a valid ID; separate distinct key count from extra affected rows)
   let duplicateIdsCount = 0;
+  let duplicateIdAffectedRowsCount = 0;
   const idColumns = columns.filter(
     (c) => c.toLowerCase().includes('id') || c.toLowerCase().endsWith('_key') || c.toLowerCase().includes('code')
   );
 
   for (const idCol of idColumns) {
-    const seen = new Set<string>();
+    const seenCounts = new Map<string, number>();
     const dupes = new Set<string>();
+    let extraAffectedRows = 0;
     for (const r of rawRows) {
-      const val = String(r[idCol] || '').trim();
-      if (val) {
-        if (seen.has(val)) dupes.add(val);
-        seen.add(val);
+      const rawVal = r[idCol];
+      if (rawVal === null || rawVal === undefined) continue;
+      const val = String(rawVal).trim();
+      if (val !== '') {
+        const prev = seenCounts.get(val) || 0;
+        if (prev >= 1) {
+          dupes.add(val);
+          extraAffectedRows++;
+        }
+        seenCounts.set(val, prev + 1);
       }
     }
     if (dupes.size > 0) {
       duplicateIdsCount += dupes.size;
+      duplicateIdAffectedRowsCount += extraAffectedRows;
       issues.push({
         id: `issue-dupe-id-${idCol}`,
         column: idCol,
         type: 'DUPLICATE_ID',
         severity: 'CRITICAL',
-        affectedRowsCount: dupes.size,
-        description: `Column "${idCol}" contains ${dupes.size} duplicated primary/transaction identifiers.`,
+        affectedRowsCount: extraAffectedRows,
+        description: `Column "${idCol}" contains ${dupes.size} duplicated identifier value(s) affecting ${extraAffectedRows} extra record(s).`,
         recommendation: 'Verify if the table grain is at line-item level (e.g. Order ID + Line Item) rather than single header.',
         sampleProblemValues: Array.from(dupes).slice(0, 4),
       });
@@ -224,9 +233,11 @@ export function auditDataQuality(
   const criticalIssues = issues.filter((i) => i.severity === 'CRITICAL').length;
   const warnings = issues.filter((i) => i.severity === 'WARNING').length;
 
-  // Explainable Scorecard calculations
   const completenessScore = Math.max(0, Math.round(100 - overallNullPct));
-  const uniquenessScore = Math.max(0, Math.round(100 - ((duplicateRowCount + duplicateIdsCount) / Math.max(1, rowCount)) * 100));
+  const uniquenessScore = Math.max(
+    0,
+    Math.round(100 - ((duplicateRowCount + duplicateIdAffectedRowsCount) / Math.max(1, rowCount)) * 100)
+  );
   const validityScore = Math.max(0, Math.round(100 - (criticalIssues * 15 + warnings * 5)));
 
   let healthScore = 'EXCELLENT';
@@ -500,8 +511,9 @@ export function purgeDuplicates(
 
   for (const r of rows) {
     if (mode === 'primaryKey' && keyColumn) {
-      const k = String(r[keyColumn] || '').trim();
-      if (k) {
+      const rawKey = r[keyColumn];
+      const k = rawKey === null || rawKey === undefined ? '' : String(rawKey).trim();
+      if (k !== '') {
         if (seenKeys.has(k)) {
           removedCount++;
           continue;

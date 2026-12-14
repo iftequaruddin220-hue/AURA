@@ -2,6 +2,11 @@ import { RawRow, RootCauseDecomposition, SemanticMetric } from '../types';
 import { parseDateDeterministic } from './calendarEngine';
 import { parseInternationalNumber } from './numberParser';
 import { formatNumber } from './metricEngine';
+import {
+  FORMULA_REGISTER,
+  isCellMissing,
+  type PopulationAccounting,
+} from './analyticalContract';
 
 type AnalysisStatus = RootCauseDecomposition['status'];
 
@@ -10,7 +15,8 @@ function unavailableResult(
   status: AnalysisStatus,
   reason: string,
   baselinePeriod = 'Unavailable',
-  comparisonPeriod = 'Unavailable'
+  comparisonPeriod = 'Unavailable',
+  populationAccounting?: PopulationAccounting
 ): RootCauseDecomposition {
   return {
     status,
@@ -21,11 +27,14 @@ function unavailableResult(
     baselineValue: 0,
     comparisonValue: 0,
     varianceValue: 0,
-    variancePct: 0,
+    variancePct: null,
     drivers: [],
     primaryDriverSegment: 'Unavailable',
     primaryDriverContributionPct: 0,
     narrativeExplanation: reason,
+    formulaId: FORMULA_REGISTER.RCA_VARIANCE_DECOMP.id,
+    formulaVersion: FORMULA_REGISTER.RCA_VARIANCE_DECOMP.version,
+    populationAccounting,
   };
 }
 
@@ -40,8 +49,8 @@ function monthLabel(monthKey: string, lastDay?: number): string {
 
 /**
  * Decompose an additive measure across a dimension for the latest two adjacent
- * calendar months. It intentionally refuses row-position comparisons and
- * non-additive ratios, for which segment variances cannot be summed meaningfully.
+ * calendar months using one canonical valid-row population for both headline
+ * totals and every segment delta so sum(Delta_i) === Delta_total without truncation.
  */
 export function runRootCauseAnalysis(
   rows: RawRow[],
@@ -70,7 +79,12 @@ export function runRootCauseAnalysis(
     return unavailableResult(dimensionCol, 'INVALID_MAPPING', 'The selected metric must map to one source column.');
   }
 
-  if (!isCount && (targetMetric.aggregation !== 'sum' || targetMetric.additivity === 'non_additive_ratio' || targetMetric.format === 'percentage')) {
+  if (
+    !isCount &&
+    (targetMetric.aggregation !== 'sum' ||
+      targetMetric.additivity === 'non_additive_ratio' ||
+      targetMetric.format === 'percentage')
+  ) {
     return unavailableResult(
       dimensionCol,
       'UNSUPPORTED_METRIC',
@@ -115,51 +129,101 @@ export function runRootCauseAnalysis(
 
   const comparisonRows = datedRows.filter(({ monthKey }) => monthKey === comparisonMonth).map(({ row }) => row);
   const baselineRows = datedRows.filter(({ monthKey }) => monthKey === baselineMonth).map(({ row }) => row);
-  const validValue = (row: RawRow): number | null => {
-    if (isCount) return 1;
-    const parsed = parseInternationalNumber(row[metricCol]);
-    return parsed.isValid && Number.isFinite(parsed.value) ? parsed.value : null;
+
+  const extractValidEntries = (periodRows: RawRow[]) => {
+    const entries: { segment: string; value: number }[] = [];
+    let valid = 0;
+    let missing = 0;
+    let invalid = 0;
+
+    for (const row of periodRows) {
+      const rawSegment = row[dimensionCol];
+      const segment = isCellMissing(rawSegment) ? 'Unassigned' : String(rawSegment).trim();
+
+      if (isCount) {
+        valid++;
+        entries.push({ segment, value: 1 });
+        continue;
+      }
+
+      const rawVal = row[metricCol];
+      if (isCellMissing(rawVal)) {
+        missing++;
+        continue;
+      }
+      const parsed = parseInternationalNumber(rawVal);
+      if (!parsed.isValid || !Number.isFinite(parsed.value)) {
+        invalid++;
+        continue;
+      }
+      valid++;
+      entries.push({ segment, value: Object.is(parsed.value, -0) ? 0 : parsed.value });
+    }
+    return { entries, valid, missing, invalid };
   };
 
-  const sumValues = (periodRows: RawRow[]): number => periodRows.reduce((sum, row) => sum + (validValue(row) ?? 0), 0);
-  const baselineTotal = sumValues(baselineRows);
-  const comparisonTotal = sumValues(comparisonRows);
-  const totalVariance = comparisonTotal - baselineTotal;
-  const totalVariancePct = baselineTotal !== 0 ? (totalVariance / Math.abs(baselineTotal)) * 100 : 0;
+  const basePop = extractValidEntries(baselineRows);
+  const compPop = extractValidEntries(comparisonRows);
+  const totalPeriodRows = baselineRows.length + comparisonRows.length;
+  const totalValidRows = basePop.valid + compPop.valid;
+  const populationAccounting: PopulationAccounting = {
+    totalRows: totalPeriodRows,
+    validRows: totalValidRows,
+    missingRows: basePop.missing + compPop.missing,
+    invalidRows: basePop.invalid + compPop.invalid,
+    excludedRows: totalPeriodRows - totalValidRows,
+  };
 
-  const sumBySegment = (periodRows: RawRow[]): Map<string, number> => {
+  if (totalValidRows === 0) {
+    return unavailableResult(
+      dimensionCol,
+      'INSUFFICIENT_DATA',
+      'No valid finite metric observations were found in either period.',
+      monthLabel(baselineMonth),
+      monthLabel(comparisonMonth),
+      populationAccounting
+    );
+  }
+
+  const aggregateEntriesBySegment = (entries: { segment: string; value: number }[]): Map<string, number> => {
     const totals = new Map<string, number>();
-    for (const row of periodRows) {
-      const value = validValue(row);
-      if (value === null) continue;
-      const rawSegment = row[dimensionCol];
-      const segment = rawSegment === null || rawSegment === undefined || String(rawSegment).trim() === ''
-        ? 'Unassigned'
-        : String(rawSegment).trim();
-      totals.set(segment, (totals.get(segment) ?? 0) + value);
+    for (const entry of entries) {
+      totals.set(entry.segment, (totals.get(entry.segment) ?? 0) + entry.value);
     }
     return totals;
   };
 
-  const baselineBySegment = sumBySegment(baselineRows);
-  const comparisonBySegment = sumBySegment(comparisonRows);
+  const baselineBySegment = aggregateEntriesBySegment(basePop.entries);
+  const comparisonBySegment = aggregateEntriesBySegment(compPop.entries);
+
+  // Derive headline totals strictly from the same validated segment sums so reconciliation is exact
+  let baselineTotal = 0;
+  for (const val of baselineBySegment.values()) baselineTotal += val;
+  let comparisonTotal = 0;
+  for (const val of comparisonBySegment.values()) comparisonTotal += val;
+
+  const totalVariance = comparisonTotal - baselineTotal;
+  const totalVariancePct = baselineTotal !== 0 ? (totalVariance / Math.abs(baselineTotal)) * 100 : null;
+
   const segments = new Set([...baselineBySegment.keys(), ...comparisonBySegment.keys()]);
-  const drivers = [...segments].map((segment) => {
-    const baselineSubValue = baselineBySegment.get(segment) ?? 0;
-    const comparisonSubValue = comparisonBySegment.get(segment) ?? 0;
-    const varianceSubValue = comparisonSubValue - baselineSubValue;
-    const contributionPct = Math.abs(totalVariance) > 0.0001 ? (varianceSubValue / totalVariance) * 100 : 0;
-    const impact: 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL' =
-      varianceSubValue > 0.001 ? 'POSITIVE' : varianceSubValue < -0.001 ? 'NEGATIVE' : 'NEUTRAL';
-    return {
-      segment,
-      baselineSubValue: Number(baselineSubValue.toFixed(2)),
-      comparisonSubValue: Number(comparisonSubValue.toFixed(2)),
-      varianceSubValue: Number(varianceSubValue.toFixed(2)),
-      contributionPct: Number(contributionPct.toFixed(1)),
-      impact,
-    };
-  }).sort((a, b) => Math.abs(b.varianceSubValue) - Math.abs(a.varianceSubValue));
+  const drivers = [...segments]
+    .map((segment) => {
+      const baselineSubValue = baselineBySegment.get(segment) ?? 0;
+      const comparisonSubValue = comparisonBySegment.get(segment) ?? 0;
+      const varianceSubValue = comparisonSubValue - baselineSubValue;
+      const contributionPct = Math.abs(totalVariance) > 1e-9 ? (varianceSubValue / totalVariance) * 100 : 0;
+      const impact: 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL' =
+        varianceSubValue > 1e-6 ? 'POSITIVE' : varianceSubValue < -1e-6 ? 'NEGATIVE' : 'NEUTRAL';
+      return {
+        segment,
+        baselineSubValue: Number(baselineSubValue.toFixed(6)),
+        comparisonSubValue: Number(comparisonSubValue.toFixed(6)),
+        varianceSubValue: Number(varianceSubValue.toFixed(6)),
+        contributionPct: Number(contributionPct.toFixed(2)),
+        impact,
+      };
+    })
+    .sort((a, b) => Math.abs(b.varianceSubValue) - Math.abs(a.varianceSubValue));
 
   const primaryDriver = drivers[0];
   const baselineLabel = monthLabel(baselineMonth);
@@ -170,7 +234,13 @@ export function runRootCauseAnalysis(
   const formattedVar = formatNumber(Math.abs(totalVariance), metricFormat);
   const direction = totalVariance > 0 ? 'increased' : totalVariance < 0 ? 'declined' : 'did not change';
   const primaryContribution = primaryDriver?.contributionPct ?? 0;
-  const narrative = `Between ${baselineLabel} and ${comparisonLabel}, ${targetMetric.name} ${direction} by ${formattedVar} (${totalVariancePct >= 0 ? '+' : ''}${totalVariancePct.toFixed(1)}%), moving from ${formattedBase} to ${formattedComp}. “${primaryDriver?.segment ?? 'No segment'}” contributed ${Math.abs(primaryContribution).toFixed(1)}% of the net change across “${dimensionCol}”. This is a descriptive decomposition, not a causal finding.`;
+  const signedPrimaryStr = `${primaryContribution >= 0 ? '+' : ''}${primaryContribution.toFixed(1)}%`;
+  const variancePctText =
+    totalVariancePct === null
+      ? 'percentage change unavailable due to zero baseline'
+      : `${totalVariancePct >= 0 ? '+' : ''}${totalVariancePct.toFixed(1)}%`;
+
+  const narrative = `Between ${baselineLabel} and ${comparisonLabel}, ${targetMetric.name} ${direction} by ${formattedVar} (${variancePctText}), moving from ${formattedBase} to ${formattedComp}. “${primaryDriver?.segment ?? 'No segment'}” had a signed contribution to net variance of ${signedPrimaryStr} across “${dimensionCol}” (positive and negative segment contributions can offset and sum to +100% when net variance is non-zero). This is a descriptive decomposition, not a causal finding.`;
 
   return {
     status: 'READY',
@@ -178,13 +248,16 @@ export function runRootCauseAnalysis(
     dimension: dimensionCol,
     baselinePeriod: baselineLabel,
     comparisonPeriod: comparisonLabel,
-    baselineValue: Number(baselineTotal.toFixed(2)),
-    comparisonValue: Number(comparisonTotal.toFixed(2)),
-    varianceValue: Number(totalVariance.toFixed(2)),
-    variancePct: Number(totalVariancePct.toFixed(2)),
-    drivers: drivers.slice(0, 10),
+    baselineValue: Number(baselineTotal.toFixed(6)),
+    comparisonValue: Number(comparisonTotal.toFixed(6)),
+    varianceValue: Number(totalVariance.toFixed(6)),
+    variancePct: totalVariancePct === null ? null : Number(totalVariancePct.toFixed(2)),
+    drivers,
     primaryDriverSegment: primaryDriver?.segment ?? 'No change',
     primaryDriverContributionPct: primaryContribution,
     narrativeExplanation: narrative,
+    formulaId: FORMULA_REGISTER.RCA_VARIANCE_DECOMP.id,
+    formulaVersion: FORMULA_REGISTER.RCA_VARIANCE_DECOMP.version,
+    populationAccounting,
   };
 }

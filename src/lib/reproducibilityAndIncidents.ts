@@ -4,6 +4,7 @@ import {
   IncidentRecord,
   ReproducibilitySnapshot,
 } from '../types';
+import { aggregateMetricColumn } from './analyticalContract';
 
 /**
  * AURA Reproducibility, Version Diffing, and Incident Management Engine
@@ -71,9 +72,9 @@ export function captureReproducibilitySnapshot(
     snapshotId: `snap-${Date.now().toString(36)}-${++snapshotSequence}`,
     createdAt: new Date().toISOString(),
     datasetVersion: dataset.version || 'unversioned',
-    semanticModelVersion: 'not-versioned',
-    metricVersion: 'not-versioned',
-    analysisVersion: 'not-versioned',
+    semanticModelVersion: dataset.version || 'v2.0.0',
+    metricVersion: 'AURA.FORMULA_REGISTER@2.0.0',
+    analysisVersion: '2.0.0',
     filters: {},
     parameters: {},
     query,
@@ -164,15 +165,19 @@ export function compareDatasetVersions(
   const metricShifts: { metric: string; baseValue: number; currentValue: number; shiftPct: number }[] = [];
   const numCol = currCols.find((c) => c.inferredType === 'number');
   if (numCol && baseColNames.has(numCol.name)) {
-    const baseSum = baseRows.reduce((s, r) => s + (Number(r[numCol.name]) || 0), 0);
-    const currSum = currRows.reduce((s, r) => s + (Number(r[numCol.name]) || 0), 0);
-    const shiftPct = baseSum !== 0 ? ((currSum - baseSum) / baseSum) * 100 : 0;
-    metricShifts.push({
-      metric: `Total ${numCol.name}`,
-      baseValue: baseSum,
-      currentValue: currSum,
-      shiftPct,
-    });
+    const baseAgg = aggregateMetricColumn(baseRows, numCol.name, 'SUM');
+    const currAgg = aggregateMetricColumn(currRows, numCol.name, 'SUM');
+    if (baseAgg.value !== null && currAgg.value !== null) {
+      const baseSum = baseAgg.value;
+      const currSum = currAgg.value;
+      const shiftPct = baseSum !== 0 ? ((currSum - baseSum) / Math.abs(baseSum)) * 100 : 0;
+      metricShifts.push({
+        metric: `Total ${numCol.name}`,
+        baseValue: baseSum,
+        currentValue: currSum,
+        shiftPct,
+      });
+    }
   }
 
   const hasBreakingChanges = schemaChanges.some((sc) => sc.type === 'REMOVED' || sc.type === 'TYPE_CHANGED');

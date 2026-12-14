@@ -506,7 +506,7 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
       {/* ===================================================================== */}
       <div className="bg-[#F2F3F5] rounded-[26px] border border-slate-200/90 p-5 sm:p-7 lg:p-8 shadow-[0_8px_36px_rgba(15,23,42,0.06)] space-y-6">
         {/* ROW 1: BRAND LOCKUP + ENTITY SEGMENTED SLICER + DROPDOWN SLICERS */}
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           {/* Top-Left Brand Lockup */}
           <div className="flex items-center gap-3 shrink-0">
             <div className="w-11 h-11 flex items-center justify-center shrink-0">
@@ -526,11 +526,18 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
               </svg>
             </div>
             <div>
-              <div
-                className="text-lg sm:text-xl font-extrabold tracking-tight leading-none"
-                style={{ color: palette.accentDark }}
-              >
-                {data.brandTitle}
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="text-lg sm:text-xl font-extrabold tracking-tight leading-none"
+                  style={{ color: palette.accentDark }}
+                >
+                  {data.brandTitle}
+                </div>
+                {data.isSyntheticDemo && (
+                  <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                    Synthetic Demo Data
+                  </span>
+                )}
               </div>
               <div className="text-[10px] font-semibold tracking-[0.18em] text-slate-500 mt-1">
                 {data.brandSubtitle}
@@ -540,11 +547,11 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
 
           {/* Center Horizontal Segmented Entity Slicer Strip + Full Entity Selector */}
           {data.allEntities.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
               <div
                 role="tablist"
                 aria-label={`Filter by ${prettifyColumnName(data.mapping.entityCol)}`}
-                className="flex flex-wrap sm:flex-nowrap items-stretch bg-white border border-slate-200/90 rounded-xl p-1 shadow-[0_2px_10px_rgba(15,23,42,0.04)] overflow-x-auto"
+                className="flex flex-wrap items-stretch bg-white border border-slate-200/90 rounded-xl p-1 shadow-[0_2px_10px_rgba(15,23,42,0.04)] max-w-full"
               >
                 <button
                   type="button"
@@ -601,7 +608,7 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
           )}
 
           {/* Top-Right Secondary Dropdown Slicers */}
-          <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-3 max-w-full">
             {data.mapping.filter1Col && data.filter1Options.length > 0 && (
               <div className="flex items-center gap-2.5 bg-white border border-slate-200/90 rounded-2xl px-3.5 py-2 shadow-[0_2px_10px_rgba(15,23,42,0.03)]">
                 <div className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center shrink-0">
@@ -876,62 +883,73 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
             </div>
 
             <div className="w-full h-[205px] relative">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={data.shareSlices}
-                    dataKey="value"
-                    nameKey="name"
-                    cx="50%"
-                    cy="52%"
-                    innerRadius={44}
-                    outerRadius={66}
-                    paddingAngle={2}
-                    stroke="#FFFFFF"
-                    strokeWidth={2}
-                    label={renderDonutLabel}
-                    labelLine={{ stroke: '#CBD5E1', strokeWidth: 1 }}
-                    onClick={(entry: any) => {
-                      const sliceName = String(entry?.name || '');
-                      if (sliceName && !sliceName.startsWith('Other (')) {
-                        toggleEntity(sliceName);
-                      }
-                    }}
-                    className="cursor-pointer"
-                  >
-                    {data.shareSlices.map((entry, idx) => {
-                      const isDimmed = selectedEntity !== 'ALL' && selectedEntity !== entry.name;
-                      return (
-                        <Cell
-                          key={entry.name}
-                          fill={palette.ramp[idx % palette.ramp.length]}
-                          fillOpacity={isDimmed ? 0.35 : 1}
-                        />
-                      );
-                    })}
-                  </Pie>
-                  <Tooltip
-                    contentStyle={{
-                      borderRadius: '12px',
-                      border: '1px solid #E2E8F0',
-                      boxShadow: '0 8px 24px rgba(15,23,42,0.08)',
-                      fontSize: '12px',
-                      fontWeight: 600,
-                    }}
-                    formatter={(value: any, name: any, props: any) => [
-                      `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} (${(props?.payload?.sharePct || 0).toFixed(2)}%)`,
-                      name,
-                    ]}
-                  />
-                </PieChart>
-              </ResponsiveContainer>
+              {data.shareUnavailableReason ? (
+                <div className="h-full flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 text-center">
+                  <span className="text-xs font-bold text-slate-700 mb-1">Share Breakdown Unavailable</span>
+                  <span className="text-[11px] text-slate-500 leading-relaxed">{data.shareUnavailableReason}</span>
+                </div>
+              ) : (
+                <>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={data.shareSlices}
+                        dataKey="value"
+                        nameKey="name"
+                        cx="50%"
+                        cy="52%"
+                        innerRadius={44}
+                        outerRadius={66}
+                        paddingAngle={2}
+                        stroke="#FFFFFF"
+                        strokeWidth={2}
+                        label={renderDonutLabel}
+                        labelLine={{ stroke: '#CBD5E1', strokeWidth: 1 }}
+                        onClick={(entry: any) => {
+                          const sliceName = String(entry?.name || '');
+                          if (sliceName && !sliceName.startsWith('Other (')) {
+                            toggleEntity(sliceName);
+                          }
+                        }}
+                        className="cursor-pointer"
+                      >
+                        {data.shareSlices.map((entry, idx) => {
+                          const isDimmed = selectedEntity !== 'ALL' && selectedEntity !== entry.name;
+                          return (
+                            <Cell
+                              key={entry.name}
+                              fill={palette.ramp[idx % palette.ramp.length]}
+                              fillOpacity={isDimmed ? 0.35 : 1}
+                            />
+                          );
+                        })}
+                      </Pie>
+                      <Tooltip
+                        contentStyle={{
+                          borderRadius: '12px',
+                          border: '1px solid #E2E8F0',
+                          boxShadow: '0 8px 24px rgba(15,23,42,0.08)',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                        }}
+                        formatter={(value: any, name: any, props: any) => [
+                          props?.payload?.sharePct !== undefined
+                            ? `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} (${props.payload.sharePct.toFixed(2)}%)`
+                            : Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 }),
+                          name,
+                        ]}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
 
-              {/* Center Grand Total */}
-              <div className="absolute inset-0 flex items-center justify-center pointer-events-none pt-1">
-                <span className="text-lg font-extrabold text-slate-900 tabular-nums tracking-tight">
-                  {data.shareTotalFormatted}
-                </span>
-              </div>
+                  {/* Center Grand Total */}
+                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none pt-1">
+                    <span className="text-lg font-extrabold text-slate-900 tabular-nums tracking-tight">
+                      {data.shareTotalFormatted}
+                    </span>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

@@ -20,7 +20,7 @@ interface Message {
   sender: 'user' | 'aura';
   text: string;
   evidence?: EvidenceBlock;
-  breakdown?: { name: string; value: number; sharePct: number }[];
+  breakdown?: { name: string; value: number; sharePct?: number }[];
   daxSnippet?: string;
   sqlSnippet?: string;
   suggestedActions?: string[];
@@ -254,11 +254,13 @@ export const AskDataTab: React.FC<AskDataTabProps> = ({ dataset }) => {
                       </div>
 
                       <div>
-                        <span className="meta text-[#1a1a1a]/50 block">Top Contributor</span>
+                        <span className="meta text-[#1a1a1a]/50 block">Top Segment</span>
                         <div className="font-mono-space text-lg font-bold text-[#1a1a1a] truncate">
-                          {msg.evidence.topSegment}
+                          {msg.evidence.topSegment || 'N/A'}
                         </div>
-                        <span className="meta text-[#248a3d] font-bold">{msg.evidence.topSegmentSharePct}% share</span>
+                        <span className="meta text-[#248a3d] font-bold">
+                          {msg.evidence.topSegmentSharePct !== undefined ? `${msg.evidence.topSegmentSharePct}% share` : 'Share N/A'}
+                        </span>
                       </div>
                     </div>
 
@@ -270,12 +272,16 @@ export const AskDataTab: React.FC<AskDataTabProps> = ({ dataset }) => {
                           {msg.breakdown.slice(0, 4).map((b) => (
                             <div key={b.name} className="flex items-center justify-between text-[11px] font-mono-space">
                               <span className="text-[#1a1a1a]/80 truncate max-w-[150px]">{b.name}</span>
-                              <div className="flex items-center space-x-2">
-                                <div className="w-20 bg-[#f0eee9] h-2 border border-[#e2e1de] overflow-hidden">
-                                  <div className="bg-[#1a1a1a] h-full" style={{ width: `${Math.min(100, b.sharePct)}%` }} />
+                              {b.sharePct !== undefined ? (
+                                <div className="flex items-center space-x-2">
+                                  <div className="w-20 bg-[#f0eee9] h-2 border border-[#e2e1de] overflow-hidden">
+                                    <div className="bg-[#1a1a1a] h-full" style={{ width: `${Math.min(100, Math.max(0, b.sharePct))}%` }} />
+                                  </div>
+                                  <span className="w-10 text-right text-[#1a1a1a] font-bold">{b.sharePct}%</span>
                                 </div>
-                                <span className="w-10 text-right text-[#1a1a1a] font-bold">{b.sharePct}%</span>
-                              </div>
+                              ) : (
+                                <span className="text-right text-[#1a1a1a] font-bold">{b.value.toLocaleString()}</span>
+                              )}
                             </div>
                           ))}
                         </div>

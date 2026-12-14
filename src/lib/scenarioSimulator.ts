@@ -1,16 +1,23 @@
 import { formatNumber } from './metricEngine';
-import { parseInternationalNumber } from './numberParser';
+import { parseInternationalNumber, detectColumnCurrencies } from './numberParser';
+import { FORMULA_REGISTER, type AnalyticalStatus, isCellMissing } from './analyticalContract';
 
 export interface ScenarioParams {
   priceChangePct: number;    // -50% to +50%
   volumeChangePct: number;   // -50% to +50%
   costInflationPct: number;  // -30% to +50%
   churnRatePct: number;      // 0% to 30%
+  fixedCostShare?: number;   // 0 to 1 (proportion of baseline cost that does not scale with volume)
 }
 
 export interface ScenarioResult {
   available: boolean;
+  status: AnalyticalStatus;
   limitation?: string;
+  resultLabel: string;
+  assumptions: string[];
+  formulaId: string;
+  formulaVersion: string;
   rowsIncluded: number;
   rowsExcluded: number;
   baselineRevenue: number;
@@ -18,11 +25,20 @@ export interface ScenarioResult {
   revenueVariance: number;
   revenueVariancePct: number;
 
+  baselineCost: number;
+  simulatedCost: number;
+  fixedCostShare: number;
+
   baselineProfit: number;
   simulatedProfit: number;
   profitVariance: number;
-  profitVariancePct: number;
+  profitVariancePct: number | null;
 
+  baselineMarginRatio: number;
+  simulatedMarginRatio: number;
+  marginChangePercentagePoints: number;
+
+  // Backward-compatible aliases preserving units explicitly documented above
   baselineMarginPct: number;
   simulatedMarginPct: number;
   marginVariancePct: number;
@@ -46,120 +62,194 @@ export function simulateWhatIfScenario(
   profitCol: string | undefined,
   params: ScenarioParams
 ): ScenarioResult {
+  const fixedCostShare = Math.max(
+    0,
+    Math.min(1, Number.isFinite(params.fixedCostShare) ? params.fixedCostShare! : 0)
+  );
+  const resultLabel = 'Scenario estimate under supplied assumptions (deterministic sensitivity model, not an empirical forecast).';
+  const baseAssumptions = [
+    `Fixed cost share of baseline cost = ${(fixedCostShare * 100).toFixed(0)}%; variable cost share = ${((1 - fixedCostShare) * 100).toFixed(0)}%.`,
+    'Retention factor multiplies revenue only; variable cost scales linearly with volume factor and cost inflation.',
+    'Demand price elasticity, taxes, capacity limits, and stochastic market shocks are not modeled.',
+  ];
+
+  const makeUnavailable = (
+    status: AnalyticalStatus,
+    limitation: string,
+    rowsIncluded: number,
+    rowsExcluded: number,
+    baselineRevenue = 0,
+    baselineProfit = 0
+  ): ScenarioResult => ({
+    available: false,
+    status,
+    limitation,
+    resultLabel,
+    assumptions: baseAssumptions,
+    formulaId: FORMULA_REGISTER.SCENARIO_SENSITIVITY.id,
+    formulaVersion: FORMULA_REGISTER.SCENARIO_SENSITIVITY.version,
+    rowsIncluded,
+    rowsExcluded,
+    baselineRevenue,
+    simulatedRevenue: 0,
+    revenueVariance: 0,
+    revenueVariancePct: 0,
+    baselineCost: 0,
+    simulatedCost: 0,
+    fixedCostShare,
+    baselineProfit,
+    simulatedProfit: 0,
+    profitVariance: 0,
+    profitVariancePct: null,
+    baselineMarginRatio: 0,
+    simulatedMarginRatio: 0,
+    marginChangePercentagePoints: 0,
+    baselineMarginPct: 0,
+    simulatedMarginPct: 0,
+    marginVariancePct: 0,
+    formatted: {
+      baselineRev: '—',
+      simulatedRev: '—',
+      revVar: '—',
+      baselineProf: '—',
+      simulatedProf: '—',
+      profVar: '—',
+      baselineMargin: '—',
+      simulatedMargin: '—',
+      marginVar: '—',
+    },
+  });
+
   if (!rows || rows.length === 0 || !revenueCol || !profitCol) {
-    return {
-      available: false,
-      limitation: !revenueCol || !profitCol ? 'Map both a revenue and profit measure to run this scenario.' : 'No rows are available for this scenario.',
-      rowsIncluded: 0,
-      rowsExcluded: rows?.length || 0,
-      baselineRevenue: 0,
-      simulatedRevenue: 0,
-      revenueVariance: 0,
-      revenueVariancePct: 0,
-      baselineProfit: 0,
-      simulatedProfit: 0,
-      profitVariance: 0,
-      profitVariancePct: 0,
-      baselineMarginPct: 0,
-      simulatedMarginPct: 0,
-      marginVariancePct: 0,
-      formatted: {
-        baselineRev: '$0',
-        simulatedRev: '$0',
-        revVar: '$0',
-        baselineProf: '$0',
-        simulatedProf: '$0',
-        profVar: '$0',
-        baselineMargin: '0.0%',
-        simulatedMargin: '0.0%',
-        marginVar: '0.0%',
-      },
-    };
+    return makeUnavailable(
+      'INSUFFICIENT_DATA',
+      !revenueCol || !profitCol
+        ? 'Map both a revenue and profit measure to run this scenario.'
+        : 'No rows are available for this scenario.',
+      0,
+      rows?.length || 0
+    );
+  }
+
+  const revCurrencies = detectColumnCurrencies(rows, revenueCol);
+  const profCurrencies = detectColumnCurrencies(rows, profitCol);
+  if (revCurrencies.hasMixedCurrencies || profCurrencies.hasMixedCurrencies) {
+    return makeUnavailable(
+      'MIXED_CURRENCY',
+      'Mixed currencies detected in mapped revenue or profit column. Normalize to a single currency before scenario simulation.',
+      0,
+      rows.length
+    );
   }
 
   const parseFinite = (value: unknown): number | null => {
-    if (value === null || value === undefined || String(value).trim() === '') return null;
-    const parsed = typeof value === 'number' ? { isValid: Number.isFinite(value), value } : parseInternationalNumber(value);
-    return parsed.isValid && Number.isFinite(parsed.value) ? parsed.value : null;
+    if (isCellMissing(value)) return null;
+    const parsed = parseInternationalNumber(value);
+    return parsed.isValid && Number.isFinite(parsed.value)
+      ? (Object.is(parsed.value, -0) ? 0 : parsed.value)
+      : null;
   };
-  const completeRows = rows.filter((row) => parseFinite(row[revenueCol]) !== null && parseFinite(row[profitCol]) !== null);
-  if (completeRows.length === 0) {
-    return {
-      available: false,
-      limitation: `No rows contain valid values for both ${revenueCol} and ${profitCol}.`,
-      rowsIncluded: 0,
-      rowsExcluded: rows.length,
-      baselineRevenue: 0, simulatedRevenue: 0, revenueVariance: 0, revenueVariancePct: 0,
-      baselineProfit: 0, simulatedProfit: 0, profitVariance: 0, profitVariancePct: 0,
-      baselineMarginPct: 0, simulatedMarginPct: 0, marginVariancePct: 0,
-      formatted: { baselineRev: '—', simulatedRev: '—', revVar: '—', baselineProf: '—', simulatedProf: '—', profVar: '—', baselineMargin: '—', simulatedMargin: '—', marginVar: '—' },
-    };
-  }
-  const baseRev = completeRows.reduce((acc, row) => acc + (parseFinite(row[revenueCol]) ?? 0), 0);
-  const baseProf = completeRows.reduce((acc, row) => acc + (parseFinite(row[profitCol]) ?? 0), 0);
-  if (baseRev <= 0) {
-    return {
-      available: false,
-      limitation: `The total ${revenueCol} must be positive to calculate scenario percentages.`,
-      rowsIncluded: completeRows.length,
-      rowsExcluded: rows.length - completeRows.length,
-      baselineRevenue: baseRev, simulatedRevenue: 0, revenueVariance: 0, revenueVariancePct: 0,
-      baselineProfit: baseProf, simulatedProfit: 0, profitVariance: 0, profitVariancePct: 0,
-      baselineMarginPct: 0, simulatedMarginPct: 0, marginVariancePct: 0,
-      formatted: { baselineRev: '—', simulatedRev: '—', revVar: '—', baselineProf: '—', simulatedProf: '—', profVar: '—', baselineMargin: '—', simulatedMargin: '—', marginVar: '—' },
-    };
-  }
-  const baseCost = baseRev - baseProf;
 
+  const completePairs: { rev: number; prof: number }[] = [];
+  for (const row of rows) {
+    const rev = parseFinite(row[revenueCol]);
+    const prof = parseFinite(row[profitCol]);
+    if (rev !== null && prof !== null) {
+      completePairs.push({ rev, prof });
+    }
+  }
+
+  if (completePairs.length === 0) {
+    return makeUnavailable(
+      'INSUFFICIENT_DATA',
+      `No rows contain valid finite values for both ${revenueCol} and ${profitCol}.`,
+      0,
+      rows.length
+    );
+  }
+
+  const baseRev = completePairs.reduce((acc, p) => acc + p.rev, 0);
+  const baseProf = completePairs.reduce((acc, p) => acc + p.prof, 0);
+  if (baseRev <= 0) {
+    return makeUnavailable(
+      'UNDEFINED_ZERO_BASELINE',
+      `The total ${revenueCol} must be positive to compute scenario margin and revenue percentages.`,
+      completePairs.length,
+      rows.length - completePairs.length,
+      baseRev,
+      baseProf
+    );
+  }
+
+  const baseCost = baseRev - baseProf;
   const priceFactor = 1 + Math.max(-50, Math.min(50, Number.isFinite(params.priceChangePct) ? params.priceChangePct : 0)) / 100;
   const volumeFactor = 1 + Math.max(-50, Math.min(50, Number.isFinite(params.volumeChangePct) ? params.volumeChangePct : 0)) / 100;
   const costFactor = 1 + Math.max(-30, Math.min(50, Number.isFinite(params.costInflationPct) ? params.costInflationPct : 0)) / 100;
   const retentionFactor = 1 - Math.max(0, Math.min(30, Number.isFinite(params.churnRatePct) ? params.churnRatePct : 0)) / 100;
 
-  // Effective simulated revenue: BaseRev * PriceFactor * VolumeFactor * RetentionFactor
   const simRev = baseRev * priceFactor * volumeFactor * retentionFactor;
-  // Effective simulated cost: BaseCost * CostFactor * VolumeFactor
-  const simCost = baseCost * costFactor * volumeFactor;
+  const fixedCost = baseCost * fixedCostShare * costFactor;
+  const variableCost = baseCost * (1 - fixedCostShare) * volumeFactor * costFactor;
+  const simCost = fixedCost + variableCost;
   const simProf = simRev - simCost;
 
   const revVar = simRev - baseRev;
-  const revVarPct = baseRev > 0 ? (revVar / baseRev) * 100 : 0;
+  const revVarPct = (revVar / baseRev) * 100;
 
   const profVar = simProf - baseProf;
-  const profVarPct = baseProf !== 0 ? (profVar / Math.abs(baseProf)) * 100 : 0;
+  const profVarPct = baseProf !== 0 ? (profVar / Math.abs(baseProf)) * 100 : null;
 
-  const baseMargin = baseRev > 0 ? baseProf / baseRev : 0;
-  const simMargin = simRev > 0 ? simProf / simRev : 0;
-  const marginVarPct = (simMargin - baseMargin) * 100;
+  const baseMarginRatio = baseProf / baseRev;
+  const simMarginRatio = simRev > 0 ? simProf / simRev : 0;
+  const marginChangePercentagePoints = (simMarginRatio - baseMarginRatio) * 100;
+
+  const detectedCurrency = revCurrencies.currencies[0] || profCurrencies.currencies[0];
+  const isCurrency = Boolean(detectedCurrency);
 
   return {
     available: true,
-    rowsIncluded: completeRows.length,
-    rowsExcluded: rows.length - completeRows.length,
+    status: profVarPct === null ? 'UNDEFINED_ZERO_BASELINE' : 'AVAILABLE',
+    resultLabel,
+    assumptions: baseAssumptions,
+    formulaId: FORMULA_REGISTER.SCENARIO_SENSITIVITY.id,
+    formulaVersion: FORMULA_REGISTER.SCENARIO_SENSITIVITY.version,
+    rowsIncluded: completePairs.length,
+    rowsExcluded: rows.length - completePairs.length,
     baselineRevenue: baseRev,
     simulatedRevenue: simRev,
     revenueVariance: revVar,
     revenueVariancePct: revVarPct,
+
+    baselineCost: baseCost,
+    simulatedCost: simCost,
+    fixedCostShare,
 
     baselineProfit: baseProf,
     simulatedProfit: simProf,
     profitVariance: profVar,
     profitVariancePct: profVarPct,
 
-    baselineMarginPct: baseMargin,
-    simulatedMarginPct: simMargin,
-    marginVariancePct: marginVarPct,
+    baselineMarginRatio: baseMarginRatio,
+    simulatedMarginRatio: simMarginRatio,
+    marginChangePercentagePoints,
+
+    baselineMarginPct: baseMarginRatio,
+    simulatedMarginPct: simMarginRatio,
+    marginVariancePct: marginChangePercentagePoints,
 
     formatted: {
-      baselineRev: formatNumber(baseRev),
-      simulatedRev: formatNumber(simRev),
-      revVar: `${revVar >= 0 ? '+' : ''}${formatNumber(revVar)} (${revVarPct >= 0 ? '+' : ''}${revVarPct.toFixed(1)}%)`,
-      baselineProf: formatNumber(baseProf),
-      simulatedProf: formatNumber(simProf),
-      profVar: `${profVar >= 0 ? '+' : ''}${formatNumber(profVar)} (${profVarPct >= 0 ? '+' : ''}${profVarPct.toFixed(1)}%)`,
-      baselineMargin: `${(baseMargin * 100).toFixed(1)}%`,
-      simulatedMargin: `${(simMargin * 100).toFixed(1)}%`,
-      marginVar: `${marginVarPct >= 0 ? '+' : ''}${marginVarPct.toFixed(1)} pts`,
+      baselineRev: formatNumber(baseRev, isCurrency, false, '', 'ratio', detectedCurrency),
+      simulatedRev: formatNumber(simRev, isCurrency, false, '', 'ratio', detectedCurrency),
+      revVar: `${revVar >= 0 ? '+' : ''}${formatNumber(revVar, isCurrency, false, '', 'ratio', detectedCurrency)} (${revVarPct >= 0 ? '+' : ''}${revVarPct.toFixed(1)}%)`,
+      baselineProf: formatNumber(baseProf, isCurrency, false, '', 'ratio', detectedCurrency),
+      simulatedProf: formatNumber(simProf, isCurrency, false, '', 'ratio', detectedCurrency),
+      profVar:
+        profVarPct === null
+          ? `${profVar >= 0 ? '+' : ''}${formatNumber(profVar, isCurrency, false, '', 'ratio', detectedCurrency)} (N/A — 0 baseline)`
+          : `${profVar >= 0 ? '+' : ''}${formatNumber(profVar, isCurrency, false, '', 'ratio', detectedCurrency)} (${profVarPct >= 0 ? '+' : ''}${profVarPct.toFixed(1)}%)`,
+      baselineMargin: `${(baseMarginRatio * 100).toFixed(1)}%`,
+      simulatedMargin: `${(simMarginRatio * 100).toFixed(1)}%`,
+      marginVar: `${marginChangePercentagePoints >= 0 ? '+' : ''}${marginChangePercentagePoints.toFixed(1)} pts`,
     },
   };
 }
@@ -172,55 +262,79 @@ export interface ForecastPoint {
   upperBound?: number;
 }
 
+export interface LinearForecastOptions {
+  enforceNonNegative?: boolean;
+}
+
+/**
+ * OLS linear regression projection with centered sum-of-squares S_xx prediction interval:
+ *   margin = 1.96 * s * sqrt(1 + 1/n + (x0 - x_bar)^2 / S_xx)
+ * Requires n >= 3 finite observations for residual degrees of freedom (n - 2 >= 1).
+ */
 export function generateLinearForecast(
   timeSeries: { date: string; value: number }[],
-  periodsAhead = 4
+  periodsAhead = 4,
+  options?: LinearForecastOptions
 ): ForecastPoint[] {
-  if (!timeSeries || timeSeries.length < 2) return [];
+  if (!timeSeries || timeSeries.length < 3) return [];
 
-  const points: ForecastPoint[] = timeSeries.map((t) => ({
+  const clean = timeSeries.filter((pt) => typeof pt.value === 'number' && Number.isFinite(pt.value));
+  if (clean.length < 3) return [];
+
+  const n = clean.length;
+  const horizon = Number.isFinite(periodsAhead) ? Math.max(1, Math.min(120, Math.floor(periodsAhead))) : 4;
+  const enforceNonNegative = options?.enforceNonNegative === true;
+
+  const points: ForecastPoint[] = clean.map((t) => ({
     period: t.date,
-    actual: t.value,
+    actual: Object.is(t.value, -0) ? 0 : t.value,
   }));
 
-  const n = timeSeries.length;
   let sumX = 0;
   let sumY = 0;
-  let sumXY = 0;
-  let sumX2 = 0;
-
   for (let i = 0; i < n; i++) {
-    const x = i;
-    const y = timeSeries[i].value;
-    sumX += x;
-    sumY += y;
-    sumXY += x * y;
-    sumX2 += x * x;
+    sumX += i;
+    sumY += clean[i].value;
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = i - meanX;
+    const dy = clean[i].value - meanY;
+    sxx += dx * dx;
+    sxy += dx * dy;
   }
 
-  const denominator = n * sumX2 - sumX * sumX;
-  const slope = denominator !== 0 ? (n * sumXY - sumX * sumY) / denominator : 0;
-  const intercept = (sumY - slope * sumX) / n;
+  const slope = sxx > 0 ? sxy / sxx : 0;
+  const intercept = meanY - slope * meanX;
 
-  // Compute residual standard error
   let sumResidualSq = 0;
   for (let i = 0; i < n; i++) {
     const predicted = intercept + slope * i;
-    sumResidualSq += Math.pow(timeSeries[i].value - predicted, 2);
+    const residual = clean[i].value - predicted;
+    sumResidualSq += residual * residual;
   }
-  const stdError = Math.sqrt(sumResidualSq / Math.max(1, n - 2)) || (sumY / n) * 0.1;
 
-  // Project future periods
-  for (let step = 1; step <= periodsAhead; step++) {
+  // Degrees of freedom n - 2 (>= 1 since n >= 3); never use negative or arbitrary fallback SE
+  const stdError = Math.sqrt(sumResidualSq / (n - 2));
+
+  for (let step = 1; step <= horizon; step++) {
     const futureIndex = n - 1 + step;
-    const projectedVal = Math.max(0, intercept + slope * futureIndex);
-    const uncertaintyBand = stdError * 1.96 * Math.sqrt(1 + 1 / n + Math.pow(futureIndex - sumX / n, 2) / sumX2);
+    const rawProjected = intercept + slope * futureIndex;
+    const projectedVal = enforceNonNegative ? Math.max(0, rawProjected) : rawProjected;
+    const leverage = sxx > 0 ? Math.pow(futureIndex - meanX, 2) / sxx : 0;
+    const margin = stdError * 1.96 * Math.sqrt(1 + 1 / n + leverage);
+    const lowerRaw = projectedVal - margin;
+    const upperRaw = projectedVal + margin;
 
     points.push({
       period: `P+${step} Proj`,
-      forecast: Math.round(projectedVal),
-      lowerBound: Math.round(Math.max(0, projectedVal - uncertaintyBand)),
-      upperBound: Math.round(projectedVal + uncertaintyBand),
+      forecast: Number(projectedVal.toFixed(4)),
+      lowerBound: Number((enforceNonNegative ? Math.max(0, lowerRaw) : lowerRaw).toFixed(4)),
+      upperBound: Number(upperRaw.toFixed(4)),
     });
   }
 

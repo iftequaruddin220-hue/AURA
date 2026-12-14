@@ -20,6 +20,7 @@ import {
 import { DatasetState, SemanticMetric, RawRow } from '../types';
 import { buildDataLineage } from '../lib/lineageEngine';
 import { formatNumber } from '../lib/metricEngine';
+import { aggregateMetricColumn, computeSafeRatio } from '../lib/analyticalContract';
 
 interface SemanticMetricsTabProps {
   dataset: DatasetState;
@@ -78,38 +79,47 @@ export const SemanticMetricsTab: React.FC<SemanticMetricsTabProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  // Preview calculation of new metric against raw data
+  // Preview calculation of new metric against raw data using canonical contract
   const previewValue = (): { value: number; formatted: string } => {
     const rows = dataset.cleanedRows || [];
-    if (rows.length === 0 || !newMetric.sourceColumn) return { value: 0, formatted: '0' };
+    if (rows.length === 0 || !newMetric.sourceColumn) return { value: 0, formatted: '—' };
 
     const col = newMetric.sourceColumn;
     const isPercent = newMetric.format === 'percentage';
     const isCurr = newMetric.format === 'currency';
 
     if (newMetric.aggregation === 'avg') {
-      const vals = rows.map((r) => Number(r[col]) || 0);
-      const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
-      return { value: avg, formatted: formatNumber(avg, isCurr, isPercent) };
+      const agg = aggregateMetricColumn(rows, col, 'AVG');
+      const val = agg.value ?? 0;
+      return { value: val, formatted: formatNumber(agg.value, isCurr, isPercent, '', 'ratio') };
     }
 
     if (newMetric.aggregation === 'count') {
       return { value: rows.length, formatted: rows.length.toLocaleString() };
     }
 
-    if (newMetric.additivity === 'non_additive_ratio' || isPercent) {
-      // Governed non-additive calculation
-      const numCol = col.split(',')[0]?.trim() || col;
-      const denCol = col.split(',')[1]?.trim() || 'Sales';
-      const sumNum = rows.reduce((s, r) => s + (Number(r[numCol]) || 0), 0);
-      const sumDen = rows.reduce((s, r) => s + (Number(r[denCol]) || 0), 0);
-      const ratio = sumDen !== 0 ? (sumNum / sumDen) * 100 : 0;
-      return { value: ratio, formatted: `${ratio.toFixed(1)}%` };
+    if (newMetric.aggregation === 'distinct_count') {
+      const agg = aggregateMetricColumn(rows, col, 'DISTINCT_COUNT');
+      const val = agg.value ?? 0;
+      return { value: val, formatted: agg.value !== null ? agg.value.toLocaleString() : '—' };
     }
 
-    // Default SUM
-    const sum = rows.reduce((s, r) => s + (Number(r[col]) || 0), 0);
-    return { value: sum, formatted: formatNumber(sum, isCurr, isPercent) };
+    if (newMetric.additivity === 'non_additive_ratio' || isPercent) {
+      const numCol = col.split(',')[0]?.trim() || col;
+      const denCol = col.split(',')[1]?.trim() || 'Sales';
+      const numAgg = aggregateMetricColumn(rows, numCol, 'SUM');
+      const denAgg = aggregateMetricColumn(rows, denCol, 'SUM');
+      const ratio = computeSafeRatio(numAgg.value, denAgg.value);
+      const val = ratio.value ?? 0;
+      return {
+        value: val,
+        formatted: ratio.value !== null ? formatNumber(ratio.value, false, true, '%', 'ratio', '') : '—',
+      };
+    }
+
+    const agg = aggregateMetricColumn(rows, col, 'SUM');
+    const val = agg.value ?? 0;
+    return { value: val, formatted: formatNumber(agg.value, isCurr, isPercent, '', 'ratio') };
   };
 
   const handleSaveNewMetric = (e: React.FormEvent) => {
@@ -292,7 +302,7 @@ export const SemanticMetricsTab: React.FC<SemanticMetricsTabProps> = ({
                       </code>
                     </td>
                     <td className="p-3.5 font-bold text-[#1a1a1a]">
-                      {m.formattedValue || formatNumber(m.calculatedValue || 0, m.format === 'currency', m.format === 'percentage')}
+                      {m.formattedValue || formatNumber(m.calculatedValue, m.format === 'currency', m.format === 'percentage', '', m.percentScale || 'ratio')}
                     </td>
                     <td className="p-3.5">
                       <span className={`tag text-[10px] ${
@@ -595,7 +605,7 @@ export const SemanticMetricsTab: React.FC<SemanticMetricsTabProps> = ({
               <div>
                 <span className="text-[#1a1a1a]/50 block">Current Evaluated Value:</span>
                 <span className="text-2xl font-bold text-[#1a1a1a] block mt-1">
-                  {explainingMetric.formattedValue || formatNumber(explainingMetric.calculatedValue || 0, explainingMetric.format === 'currency', explainingMetric.format === 'percentage')}
+                  {explainingMetric.formattedValue || formatNumber(explainingMetric.calculatedValue, explainingMetric.format === 'currency', explainingMetric.format === 'percentage', '', explainingMetric.percentScale || 'ratio')}
                 </span>
               </div>
 

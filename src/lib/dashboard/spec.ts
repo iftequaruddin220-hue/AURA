@@ -351,13 +351,20 @@ export function buildDeterministicDashboardSpec(
 
   if (factBundle.topEntityBreakdown.length > 0 && profile.primaryEntityCol) {
     const top = factBundle.topEntityBreakdown[0];
+    const hasShare = top.sharePct !== undefined && Number.isFinite(top.sharePct);
     insights.push({
       id: 'insight-top-segment',
       factId: primaryFact?.id || 'fact_record_count',
       category: 'Driver',
-      title: `${top.name} leads ${prettifyFieldName(profile.primaryEntityCol)} (${top.sharePct}%)`,
-      summary: `${top.name} accounts for ${top.sharePct}% (${top.formattedValue}) of the full-dataset total across ${factBundle.allEntitiesOrdered.length} categories.`,
-      evidence: `Full-denominator share across ${factBundle.activeRowCount.toLocaleString()} active records`,
+      title: hasShare
+        ? `${top.name} leads ${prettifyFieldName(profile.primaryEntityCol)} (${top.sharePct}%)`
+        : `${top.name} ranks #1 in ${prettifyFieldName(profile.primaryEntityCol)}`,
+      summary: hasShare
+        ? `${top.name} accounts for ${top.sharePct}% (${top.formattedValue}) of the full-dataset total across ${factBundle.allEntitiesOrdered.length} categories.`
+        : `${top.name} ranks highest (${top.formattedValue}) across ${factBundle.allEntitiesOrdered.length} categories.`,
+      evidence: hasShare
+        ? `Full-denominator share across ${factBundle.activeRowCount.toLocaleString()} active records`
+        : `Ranked metric value across ${factBundle.activeRowCount.toLocaleString()} active records`,
     });
   }
 

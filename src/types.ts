@@ -1,3 +1,5 @@
+import type { AnalyticalStatus, PopulationAccounting } from './lib/analyticalContract';
+
 export type SemanticCategory =
   | 'ID'
   | 'DATE'
@@ -143,12 +145,17 @@ export interface MetricKPI {
   value: number;
   formattedValue: string;
   previousValue?: number;
-  periodChangePct?: number;
+  periodChangePct?: number | null;
   trendDirection?: 'up' | 'down' | 'neutral';
   sparkline?: number[];
   formula: string;
   description: string;
   unit?: string;
+  formulaId?: string;
+  formulaVersion?: string;
+  analyticalStatus?: AnalyticalStatus;
+  populationAccounting?: PopulationAccounting;
+  limitations?: string[];
 }
 
 export interface AnomalyItem {
@@ -238,6 +245,12 @@ export interface SemanticMetric {
   version?: number;
   status?: 'DRAFT' | 'REVIEW' | 'GOVERNED';
   filters?: string[];
+  formulaId?: string;
+  formulaVersion?: string;
+  analyticalStatus?: AnalyticalStatus;
+  populationAccounting?: PopulationAccounting;
+  percentScale?: 'ratio' | 'points';
+  limitations?: string[];
 }
 
 // Phase 5: Autonomous Root-Cause Analysis
@@ -250,18 +263,21 @@ export interface RootCauseDecomposition {
   baselineValue: number;
   comparisonValue: number;
   varianceValue: number;
-  variancePct: number;
+  variancePct: number | null;
   drivers: {
     segment: string;
     baselineSubValue: number;
     comparisonSubValue: number;
     varianceSubValue: number;
-    contributionPct: number; // percentage contribution to the net change
+    contributionPct: number; // signed percentage contribution to the net change
     impact: 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL';
   }[];
   primaryDriverSegment: string;
   primaryDriverContributionPct: number;
   narrativeExplanation: string;
+  formulaId?: string;
+  formulaVersion?: string;
+  populationAccounting?: PopulationAccounting;
 }
 
 // Phase 6: Anomaly Center & Alerts
@@ -279,6 +295,8 @@ export interface AnomalyRecord {
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
   detectionMethod: 'IQR_OUTLIER' | 'Z_SCORE_SPIKE' | 'SEASONAL_RESIDUAL' | 'RATE_SHIFT';
   confidence: number;
+  severityScore?: number;
+  zScore?: number;
   status: AnomalyStatus;
   affectedRowCount: number;
   supportingEvidence: string;
@@ -320,6 +338,17 @@ export interface ForecastModelMetadata {
   trainingPeriodStart: string;
   trainingPeriodEnd: string;
   mape: number | null; // null when MAPE is undefined (for example, all actual values are zero)
+  parameters?: { alpha: number; beta: number; phi: number };
+  mae?: number | null;
+  rmse?: number | null;
+  smape?: number | null;
+  mapeValidDenominatorCount?: number;
+  mapeExcludedZeroCount?: number;
+  empiricalIntervalCoveragePct?: number | null;
+  holdoutCount?: number;
+  isPerfectFit?: boolean;
+  formulaId?: string;
+  formulaVersion?: string;
   assumptions: string[];
   limitations: string[];
 }
@@ -466,14 +495,19 @@ export type DomainDashboardType = 'AUTO' | 'FINANCIAL' | 'MARKETING' | 'HR' | 'C
 
 export interface EvidenceBlock {
   metricName: string;
-  computedValue: number;
+  computedValue: number | null;
   formattedValue: string;
-  comparisonValue?: number;
-  deltaPct?: number;
+  comparisonValue?: number | null;
+  deltaPct?: number | null;
   topSegment?: string;
   topSegmentSharePct?: number;
+  unit?: string;
+  periodLabel?: string;
+  formulaId?: string;
+  formulaVersion?: string;
+  analyticalStatus?: AnalyticalStatus;
   confidenceLevel: 'HIGH' | 'MEDIUM' | 'LOW' | 'INSUFFICIENT DATA';
-  supportingData?: { name: string; value: number }[];
+  supportingData?: { name: string; value: number; sharePct?: number }[];
   methodology: string;
 }
 
@@ -481,6 +515,7 @@ export interface DatasetState {
   id?: string;
   filename: string;
   fileType: string;
+  isSyntheticDemo?: boolean;
   isMerged?: boolean;
   sourceFiles?: string[];
   sheetNames: string[];
@@ -704,6 +739,10 @@ export interface ProductionQualityGateEvaluation {
   releaseReady: boolean;
   score: number;
   evaluatedAt: string;
+  evaluatedCount?: number;
+  unevaluatedCount?: number;
+  evaluatedCoveragePct?: number;
+  scoreNote?: string;
   domains: QualityGateDomainResult[];
   blockers: string[];
   warnings: string[];

@@ -15,7 +15,7 @@
     "db:generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
     "db:migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts",
     "check:secrets": "node scripts/checkSecrets.mjs",
-    "test": "node scripts/checkSecrets.mjs && tsx test/edgeCases.test.ts && tsx test/dashboardEngine.test.ts && tsx test/apiSecurity.test.ts"
+    "test": "node scripts/checkSecrets.mjs && tsx test/edgeCases.test.ts && tsx test/dashboardEngine.test.ts && tsx test/apiSecurity.test.ts && tsx test/mathIntegrity.test.ts"
   },
   "dependencies": {
     "dotenv": "^17.2.3",

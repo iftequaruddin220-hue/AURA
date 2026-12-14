@@ -7,57 +7,153 @@ import {
 } from '../types';
 import { formatSmartNumber } from './dashboardVisualEngine';
 import { computeCalendarTimeIntelligence, extractDatasetDateBounds } from './calendarEngine';
+import { parseInternationalNumber } from './numberParser';
+import { isCellMissing } from './analyticalContract';
 
-export function detectDatasetAnomalies(
+export const DEFAULT_ANOMALY_Z_THRESHOLD = 3.5;
+
+export interface AnomalyDetectionOptions {
+  zThreshold?: number;
+  maxRecords?: number;
+}
+
+export interface AnomalyScanResult {
+  anomalies: AnomalyRecord[];
+  testedColumns: string[];
+  skippedColumns: { column: string; reason: string }[];
+  totalDetectedCount: number;
+  truncated: boolean;
+  threshold: number;
+  maxDisplayRecords: number;
+}
+
+export function detectDatasetAnomaliesWithCoverage(
   rows: RawRow[],
-  profiles: ColumnProfile[]
-): AnomalyRecord[] {
-  if (!rows || rows.length === 0) return [];
+  profiles: ColumnProfile[],
+  options?: AnomalyDetectionOptions
+): AnomalyScanResult {
+  const zThreshold = options?.zThreshold ?? DEFAULT_ANOMALY_Z_THRESHOLD;
+  const maxDisplayRecords = options?.maxRecords ?? 100;
 
-  const anomalies: AnomalyRecord[] = [];
-  const numericProfiles = profiles.filter(
-    (p) => p.inferredType === 'number' && p.stats.mean !== undefined && p.stats.stdDev !== undefined
-  );
+  if (!rows || rows.length === 0) {
+    return {
+      anomalies: [],
+      testedColumns: [],
+      skippedColumns: [],
+      totalDetectedCount: 0,
+      truncated: false,
+      threshold: zThreshold,
+      maxDisplayRecords,
+    };
+  }
+
+  const numericProfiles = profiles.filter((p) => p.inferredType === 'number');
   const catProfiles = profiles.filter((p) => p.inferredType === 'string' && p.cardinality !== 'HIGH');
   const primaryDimCol = catProfiles[0]?.name || 'Category';
 
-  numericProfiles.slice(0, 3).forEach((prof) => {
-    const mean = prof.stats.mean || 0;
-    const stdDev = prof.stats.stdDev || 1;
+  const testedColumns: string[] = [];
+  const skippedColumns: { column: string; reason: string }[] = [];
+  const detectedWithRank: { record: AnomalyRecord; absZ: number }[] = [];
+
+  for (const prof of numericProfiles) {
     const colName = prof.name;
+    const validObservations: { idx: number; val: number; row: RawRow }[] = [];
 
-    // Evaluate row outliers with z-score >= 3.0
-    rows.forEach((r, idx) => {
-      const val = Number(r[colName]);
-      if (!isNaN(val) && stdDev > 0) {
-        const z = (val - mean) / stdDev;
-        if (Math.abs(z) >= 3.2 && anomalies.length < 15) {
-          const dimVal = String(r[primaryDimCol] || r['Region'] || `Row ${idx + 1}`);
-          const devPct = mean !== 0 ? ((val - mean) / Math.abs(mean)) * 100 : 100;
-          const severity = Math.abs(z) >= 4.5 ? 'CRITICAL' : Math.abs(z) >= 3.5 ? 'HIGH' : 'MEDIUM';
+    for (let idx = 0; idx < rows.length; idx++) {
+      const r = rows[idx];
+      const rawVal = r[colName];
+      if (isCellMissing(rawVal)) continue;
+      const parsed = parseInternationalNumber(rawVal);
+      if (!parsed.isValid || !Number.isFinite(parsed.value)) continue;
+      validObservations.push({
+        idx,
+        val: Object.is(parsed.value, -0) ? 0 : parsed.value,
+        row: r,
+      });
+    }
 
-          anomalies.push({
-            id: `anom-${colName}-${idx}-${Date.now().toString(36)}`,
+    const n = validObservations.length;
+    if (n < 3) {
+      skippedColumns.push({
+        column: colName,
+        reason: `Insufficient valid numeric observations (${n} < 3).`,
+      });
+      continue;
+    }
+
+    const mean = validObservations.reduce((acc, o) => acc + o.val, 0) / n;
+    const m2 = validObservations.reduce((acc, o) => acc + Math.pow(o.val - mean, 2), 0);
+    const stdDev = Math.sqrt(m2 / (n - 1));
+
+    if (stdDev <= 0 || !Number.isFinite(stdDev)) {
+      skippedColumns.push({
+        column: colName,
+        reason: 'Zero sample variance (stdDev = 0).',
+      });
+      continue;
+    }
+
+    testedColumns.push(colName);
+
+    for (const obs of validObservations) {
+      const z = (obs.val - mean) / stdDev;
+      const absZ = Math.abs(z);
+      if (absZ >= zThreshold) {
+        const rawDim = obs.row[primaryDimCol] ?? obs.row['Region'];
+        const dimVal = !isCellMissing(rawDim) ? String(rawDim) : `Row ${obs.idx + 1}`;
+        const devPct = mean !== 0 ? ((obs.val - mean) / Math.abs(mean)) * 100 : 100;
+        const severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' =
+          absZ >= 4.5 ? 'CRITICAL' : absZ >= 3.5 ? 'HIGH' : 'MEDIUM';
+        const severityScore = Number(Math.min(0.99, 0.5 + (absZ / 10) * 0.49).toFixed(2));
+        const safeColSlug = colName.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+        detectedWithRank.push({
+          absZ,
+          record: {
+            id: `anom-${safeColSlug}-${obs.idx}`,
             metric: colName,
             dimension: primaryDimCol,
             dimensionValue: dimVal,
-            dateOrRow: String(r['Date'] || r['Order_Date'] || `Row #${idx + 1}`),
+            dateOrRow: String(obs.row['Date'] || obs.row['Order_Date'] || `Row #${obs.idx + 1}`),
             expectedValue: Number(mean.toFixed(2)),
-            actualValue: Number(val.toFixed(2)),
+            actualValue: Number(obs.val.toFixed(2)),
             deviationPct: Number(devPct.toFixed(1)),
             severity,
             detectionMethod: 'Z_SCORE_SPIKE',
-            confidence: Number(Math.min(0.99, 0.8 + Math.abs(z) * 0.04).toFixed(2)),
+            confidence: severityScore,
+            severityScore,
+            zScore: Number(z.toFixed(3)),
             status: 'New',
             affectedRowCount: 1,
-            supportingEvidence: `Observed value of ${formatSmartNumber(val)} exhibits a Z-Score of ${z.toFixed(2)} vs population mean of ${formatSmartNumber(mean)} (standard deviation: ${formatSmartNumber(stdDev)}).`,
-          });
-        }
+            supportingEvidence: `Observed value of ${formatSmartNumber(obs.val)} exhibits a sample Z-Score of ${z.toFixed(2)} vs valid-sample mean of ${formatSmartNumber(mean)} (sample SD n-1: ${formatSmartNumber(stdDev)}). Heuristic severity score: ${Math.round(severityScore * 100)}% (not a calibrated probability; requires domain review).`,
+          },
+        });
       }
-    });
-  });
+    }
+  }
 
-  return anomalies;
+  detectedWithRank.sort((a, b) => b.absZ - a.absZ);
+  const totalDetectedCount = detectedWithRank.length;
+  const truncated = totalDetectedCount > maxDisplayRecords;
+  const anomalies = detectedWithRank.slice(0, maxDisplayRecords).map((item) => item.record);
+
+  return {
+    anomalies,
+    testedColumns,
+    skippedColumns,
+    totalDetectedCount,
+    truncated,
+    threshold: zThreshold,
+    maxDisplayRecords,
+  };
+}
+
+export function detectDatasetAnomalies(
+  rows: RawRow[],
+  profiles: ColumnProfile[],
+  options?: AnomalyDetectionOptions
+): AnomalyRecord[] {
+  return detectDatasetAnomaliesWithCoverage(rows, profiles, options).anomalies;
 }
 
 export function getDefaultAlertRules(metrics: SemanticMetric[]): AlertRule[] {
@@ -89,14 +185,14 @@ export function getDefaultAlertRules(metrics: SemanticMetric[]): AlertRule[] {
     },
     {
       id: 'rule-outlier-detected',
-      name: 'Statistical Anomaly Detected (Z > 3.5)',
+      name: `Statistical Anomaly Detected (Z >= ${DEFAULT_ANOMALY_Z_THRESHOLD})`,
       metric: 'All Measures',
       condition: 'ANOMALY_DETECTED',
-      threshold: 3.5,
+      threshold: DEFAULT_ANOMALY_Z_THRESHOLD,
       severity: 'CRITICAL',
       isActive: true,
       status: 'NOT_EVALUATED',
-      triggerDetails: 'Evaluated against the current profile anomaly scan; not continuously monitored.',
+      triggerDetails: 'Evaluated against the full numeric profile anomaly scan using the configured Z-score threshold.',
     },
     {
       id: 'rule-null-rate',
@@ -110,6 +206,18 @@ export function getDefaultAlertRules(metrics: SemanticMetric[]): AlertRule[] {
       triggerDetails: 'Evaluated against the active browser dataset when opened.',
     },
   ];
+}
+
+function resolveRecordZScore(anomaly: AnomalyRecord): number {
+  if (typeof anomaly.zScore === 'number' && Number.isFinite(anomaly.zScore)) {
+    return Math.abs(anomaly.zScore);
+  }
+  const match = anomaly.supportingEvidence?.match(/Z-Score of (-?\d+(?:\.\d+)?)/i);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed)) return Math.abs(parsed);
+  }
+  return 0;
 }
 
 export function evaluateAlertRules(
@@ -127,13 +235,16 @@ export function evaluateAlertRules(
     let details = 'This rule type has no connected evaluator.';
 
     if (rule.condition === 'ANOMALY_DETECTED') {
-      const activeAnoms = anomalies.filter((a) => a.status === 'New' || a.status === 'Confirmed');
+      const zFloor = Number.isFinite(rule.threshold) ? Math.max(0, rule.threshold) : DEFAULT_ANOMALY_Z_THRESHOLD;
+      const matchingAnoms = anomalies.filter(
+        (a) => (a.status === 'New' || a.status === 'Confirmed') && resolveRecordZScore(a) >= zFloor
+      );
       evaluated = true;
-      if (activeAnoms.length > 0) {
+      if (matchingAnoms.length > 0) {
         triggered = true;
-        details = `${activeAnoms.length} active Z-score profile anomaly finding(s) flagged in the current dataset.`;
+        details = `${matchingAnoms.length} active Z-score anomaly finding(s) met |Z| >= ${zFloor} in the current dataset.`;
       } else {
-        details = 'No profile anomaly findings matched this rule in the current dataset.';
+        details = `No active anomaly findings met |Z| >= ${zFloor} in the current dataset.`;
       }
     } else if (rule.condition === 'PERCENT_DROP' || rule.condition === 'PERCENT_SPIKE') {
       const match = metrics.find((m) => m.name.toLowerCase() === rule.metric.toLowerCase());
@@ -145,13 +256,15 @@ export function evaluateAlertRules(
           dateBounds.dateCol,
           'AUTO'
         );
-        if (trend.hasSufficientData) {
+        if (trend.hasSufficientData && trend.percentageChange !== null) {
           evaluated = true;
           const isDrop = trend.direction === 'down';
           triggered = rule.condition === 'PERCENT_DROP'
             ? isDrop && trend.percentageChange >= rule.threshold
             : !isDrop && trend.percentageChange >= rule.threshold;
           details = `${trend.currentPeriodLabel} vs ${trend.comparisonPeriodLabel}: ${trend.direction} ${trend.percentageChange}%. Threshold: ${rule.threshold}%.`;
+        } else if (trend.comparisonStatus === 'UNDEFINED_ZERO_BASELINE') {
+          details = `Not evaluated: ${trend.currentPeriodLabel} vs ${trend.comparisonPeriodLabel} has zero prior baseline, so percentage change is undefined.`;
         } else {
           details = `Not evaluated: ${trend.formulaLineage}`;
         }

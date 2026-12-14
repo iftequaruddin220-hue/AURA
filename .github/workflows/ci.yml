@@ -54,8 +54,8 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Run dependency security audit (advisory report)
-        run: bun audit --audit-level=high || true
+      - name: Run dependency security audit (enforce high/critical threshold)
+        run: bun audit --audit-level=high
 
       - name: Run secret scanner
         run: bun run check:secrets

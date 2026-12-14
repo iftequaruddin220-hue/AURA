@@ -426,11 +426,12 @@ console.log('\n▶ SUITE 6: Infographic Engine Correctness');
 
   // Full-denominator donut share + Other collapse across 8 entities
   const otherSlice = info.shareSlices.find((s) => s.name.startsWith('Other'));
-  const shareSum = info.shareSlices.reduce((s, x) => s + x.sharePct, 0);
+  const shareSum = info.shareSlices.reduce((s, x) => s + (x.sharePct ?? 0), 0);
   const topSlice = info.shareSlices[0];
   assert(
     Boolean(otherSlice) &&
       Math.abs(shareSum - 100) <= 0.6 &&
+      topSlice?.sharePct !== undefined &&
       Math.abs(topSlice.sharePct - (800 / 3600) * 100) < 0.5,
     'Donut shares compute against the full denominator across 8 entities and collapse tail into Other',
     `slices=${JSON.stringify(info.shareSlices.map((s) => ({ name: s.name, sharePct: s.sharePct })))}`

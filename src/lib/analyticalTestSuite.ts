@@ -1,6 +1,7 @@
 import { AnalyticalTestResult, SemanticMetric, StarSchemaModel, RawRow } from '../types';
 import { runRootCauseAnalysis } from './rootCauseEngine';
 import { parseInternationalNumber, canonicalRowHash } from './numberParser';
+import { aggregateMetricColumn, computeSafeRatio } from './analyticalContract';
 
 export function runAnalyticalTestSuite(
   cleanedRows: Record<string, any>[],
@@ -37,54 +38,48 @@ export function runAnalyticalTestSuite(
     });
   }
 
-  // Test 2: Mathematical Aggregation Parity (Sum of Parts == Total)
+  // Test 2: Mathematical Aggregation Parity (Catalog vs aggregateMetricColumn oracle)
   const sumMetric = semanticMetrics.find(
     (m) => m.aggregation === 'sum' && m.calculatedValue !== undefined && m.sourceColumn && !m.sourceColumn.includes(',')
-  ) || semanticMetrics.find((m) => m.calculatedValue !== undefined);
+  ) || semanticMetrics.find((m) => m.calculatedValue !== undefined && m.sourceColumn && !m.sourceColumn.includes(','));
 
   if (sumMetric && sumMetric.calculatedValue !== undefined && sumMetric.sourceColumn) {
     const colName = sumMetric.sourceColumn;
-    const directSum = cleanedRows.reduce((acc, r) => {
-      const parsed = parseInternationalNumber(r[colName]);
-      return acc + (parsed.isValid ? parsed.value : 0);
-    }, 0);
-    const diff = Math.abs(directSum - sumMetric.calculatedValue);
-    const tolerance = Math.max(0.05, Math.abs(sumMetric.calculatedValue) * 0.001);
+    const aggResult = aggregateMetricColumn(cleanedRows, colName, sumMetric.aggregation === 'avg' ? 'AVG' : 'SUM');
+    const directVal = aggResult.value;
+    const tolerance = Math.max(1e-4, Math.abs(sumMetric.calculatedValue) * 1e-6);
+    const diff = directVal !== null ? Math.abs(directVal - sumMetric.calculatedValue) : Number.POSITIVE_INFINITY;
     results.push({
       id: 'test-math-parity',
       name: `Deterministic Vector Reduction Parity [${sumMetric.name}]`,
       category: 'MATHEMATICAL',
-      status: diff <= tolerance ? 'PASSED' : 'FAILED',
-      details: `Direct vectorized reduction (${directSum.toFixed(2)}) reconciles with Metric Catalog (${sumMetric.calculatedValue.toFixed(2)}) within ${tolerance.toFixed(2)} tolerance (delta: ${diff.toFixed(4)}).`,
+      status: directVal !== null && diff <= tolerance ? 'PASSED' : 'FAILED',
+      details: directVal !== null
+        ? `Canonical aggregation (${directVal.toFixed(4)}) reconciles with Metric Catalog (${sumMetric.calculatedValue.toFixed(4)}) within ${tolerance.toExponential(2)} tolerance (delta: ${diff.toExponential(2)}).`
+        : `Canonical aggregation returned null (${aggResult.status}) while Metric Catalog reported ${sumMetric.calculatedValue}.`,
       durationMs: 1,
     });
   }
 
-  // Test 3: Ratio Zero-Division Firewall & Formula Safety
+  // Test 3: Ratio Zero-Division Firewall & Production Engine Safety
   const ratioMetrics = semanticMetrics.filter((m) => m.format === 'percentage' || m.aggregation === 'derived' || m.additivity === 'non_additive_ratio');
-  let zeroDivFired = false;
+  const zeroDivContract = computeSafeRatio(100, 0);
+  const zeroContractOk = zeroDivContract.value === null && zeroDivContract.status === 'UNDEFINED_ZERO_BASELINE';
+  let ratioEngineSafe = zeroContractOk;
   let inspectedRatioCount = 0;
 
   for (const rm of ratioMetrics) {
     inspectedRatioCount++;
-    // Verify that ratio evaluation across zero or null cells does not produce Infinity or NaN
     const cols = (rm.sourceColumn || '').split(',').map((c) => c.trim()).filter(Boolean);
     if (cols.length >= 2) {
-      const denomCol = cols[1];
-      const zeroDenomRows = cleanedRows.filter((r) => {
-        const val = Number(r[denomCol]);
-        return val === 0 || isNaN(val);
-      });
-      if (zeroDenomRows.length > 0) {
-        // Assert that zero denominator yields safe fallback (0) rather than Infinity/NaN
-        const sampleSafe = zeroDenomRows.every((r) => {
-          const num = Number(r[cols[0]]) || 0;
-          const den = Number(r[denomCol]) || 0;
-          const ratio = den !== 0 ? num / den : 0;
-          return Number.isFinite(ratio) && !isNaN(ratio);
-        });
-        if (!sampleSafe) zeroDivFired = true;
-      }
+      const numAgg = aggregateMetricColumn(cleanedRows, cols[0], 'SUM');
+      const denAgg = aggregateMetricColumn(cleanedRows, cols[1], 'SUM');
+      const ratioRes = computeSafeRatio(numAgg.value, denAgg.value);
+      const validOutcome =
+        ratioRes.value === null
+          ? ['UNDEFINED_ZERO_BASELINE', 'INSUFFICIENT_DATA', 'MIXED_CURRENCY'].includes(ratioRes.status)
+          : Number.isFinite(ratioRes.value) && ratioRes.status === 'AVAILABLE';
+      if (!validOutcome) ratioEngineSafe = false;
     }
   }
 
@@ -92,10 +87,10 @@ export function runAnalyticalTestSuite(
     id: 'test-divide-safety',
     name: 'Ratio Zero-Division Firewall & Finite Guardrail',
     category: 'MATHEMATICAL',
-    status: !zeroDivFired ? 'PASSED' : 'FAILED',
+    status: ratioEngineSafe ? 'PASSED' : 'FAILED',
     details: inspectedRatioCount > 0
-      ? `Tested ${inspectedRatioCount} derived ratio/percentage metric(s) across all rows. Zero-denominator firewall confirmed active with zero NaN/Infinity leaks.`
-      : 'Zero derived ratio metrics defined; standard additive measures are immune to zero-division hazards.',
+      ? `Verified production computeSafeRatio zero-denominator contract (returns null + UNDEFINED_ZERO_BASELINE) and audited ${inspectedRatioCount} derived ratio metric(s).`
+      : 'Verified production computeSafeRatio zero-denominator contract returns null + UNDEFINED_ZERO_BASELINE without NaN/Infinity.',
     durationMs: 2,
   });
 
@@ -143,20 +138,30 @@ export function runAnalyticalTestSuite(
     });
   }
 
-  // Test 6: Root Cause Engine Period & Boundary Decomposition Invariant
+  // Test 6: Root Cause Engine Period & Segment Additivity Reconciliation Invariant
   const firstMetric = semanticMetrics[0];
   const catCol = Object.keys(firstRow).find((k) => typeof firstRow[k] === 'string' && k !== idCol) || Object.keys(firstRow)[0] || 'Category';
   const dateCol = Object.keys(firstRow).find((k) => k.toLowerCase().includes('date') || k.toLowerCase().includes('time'));
 
   const rcaResult = runRootCauseAnalysis(cleanedRows, firstMetric, catCol, dateCol);
-  // RCA should return structured status without throwing
-  const rcaValid = ['READY', 'INSUFFICIENT_DATA', 'INVALID_MAPPING', 'UNSUPPORTED_METRIC'].includes(rcaResult.status);
+  const rcaValidStatus = ['READY', 'INSUFFICIENT_DATA', 'INVALID_MAPPING', 'UNSUPPORTED_METRIC'].includes(rcaResult.status);
+  let rcaReconciled = true;
+  let reconciliationNote = rcaResult.reason;
+
+  if (rcaResult.status === 'READY') {
+    const driverSum = rcaResult.drivers.reduce((s, d) => s + d.varianceSubValue, 0);
+    const delta = Math.abs(driverSum - rcaResult.varianceValue);
+    const tol = Math.max(1e-4, Math.abs(rcaResult.varianceValue) * 1e-6);
+    rcaReconciled = Number.isFinite(delta) && delta <= tol;
+    reconciliationNote = `Reconciled sum across all ${rcaResult.drivers.length} segments (${driverSum.toFixed(4)}) against net variance (${rcaResult.varianceValue.toFixed(4)}), delta=${delta.toExponential(2)}.`;
+  }
+
   results.push({
     id: 'test-rca-decomposition',
     name: 'Root Cause Decomposition Boundary & Additivity Invariant',
     category: 'MATHEMATICAL',
-    status: rcaValid ? 'PASSED' : 'FAILED',
-    details: `Root Cause Engine evaluated on [${firstMetric?.name || 'Metric'}, ${catCol}]. Status: ${rcaResult.status}. ${rcaResult.status === 'READY' ? `Reconciled net delta ${rcaResult.varianceValue} across ${rcaResult.drivers.length} segments.` : rcaResult.reason}`,
+    status: rcaValidStatus && rcaReconciled ? 'PASSED' : 'FAILED',
+    details: `Root Cause Engine evaluated on [${firstMetric?.name || 'Metric'}, ${catCol}]. Status: ${rcaResult.status}. ${reconciliationNote}`,
     durationMs: 2,
   });
 

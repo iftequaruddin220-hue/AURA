@@ -1,4 +1,6 @@
 import { ColumnProfile, DataContractRule } from '../types';
+import { parseInternationalNumber } from './numberParser';
+import { parseDateDeterministic } from './calendarEngine';
 
 export function evaluateDataContracts(
   profiles: ColumnProfile[],
@@ -19,7 +21,9 @@ export function evaluateDataContracts(
     let dupCount = 0;
     const offenders: any[] = [];
     for (const r of cleanedRows) {
-      const val = String(r[idCol] || '').trim();
+      const raw = r[idCol];
+      const val = raw === null || raw === undefined ? '' : String(raw).trim();
+      if (val === '') continue;
       if (seen.has(val)) {
         dupCount++;
         if (offenders.length < 5) offenders.push(val);
@@ -39,7 +43,7 @@ export function evaluateDataContracts(
       failedCount: dupCount,
       totalEvaluated: total,
       sampleOffenders: offenders,
-      contractVersion: 'v2.1',
+      contractVersion: 'v2.2',
     });
   }
 
@@ -70,7 +74,7 @@ export function evaluateDataContracts(
       passedCount: total - nullCount,
       failedCount: nullCount,
       totalEvaluated: total,
-      contractVersion: 'v2.1',
+      contractVersion: 'v2.2',
     });
   }
 
@@ -84,12 +88,16 @@ export function evaluateDataContracts(
   );
   if (revenueCol) {
     let negCount = 0;
+    let evaluated = 0;
     const offenders: any[] = [];
     for (const r of cleanedRows) {
-      const val = Number(r[revenueCol]);
-      if (!isNaN(val) && val < 0) {
-        negCount++;
-        if (offenders.length < 5) offenders.push(val);
+      const parsed = parseInternationalNumber(r[revenueCol]);
+      if (parsed.isValid) {
+        evaluated++;
+        if (parsed.value < 0) {
+          negCount++;
+          if (offenders.length < 5) offenders.push(parsed.value);
+        }
       }
     }
     contracts.push({
@@ -100,11 +108,11 @@ export function evaluateDataContracts(
       ruleType: 'non_negative',
       severity: 'CRITICAL',
       status: negCount === 0 ? 'PASSED' : 'FAILED',
-      passedCount: total - negCount,
+      passedCount: Math.max(0, evaluated - negCount),
       failedCount: negCount,
-      totalEvaluated: total,
+      totalEvaluated: evaluated,
       sampleOffenders: offenders,
-      contractVersion: 'v2.1',
+      contractVersion: 'v2.2',
     });
   }
 
@@ -115,16 +123,14 @@ export function evaluateDataContracts(
   if (dateCol) {
     let invalidDateCount = 0;
     for (const r of cleanedRows) {
-      const dStr = String(r[dateCol] || '').trim();
-      const parsed = Date.parse(dStr);
-      if (isNaN(parsed)) {
+      if (parseDateDeterministic(r[dateCol]) === null) {
         invalidDateCount++;
       }
     }
     contracts.push({
       id: 'contract-date-validity',
       name: `Temporal Horizon & Format [${dateCol}]`,
-      description: `Date field ${dateCol} must conform to ISO-8601 or standard Gregorian dates with valid epoch representations.`,
+      description: `Date field ${dateCol} must conform to ISO-8601 or unambiguous Gregorian dates.`,
       targetColumn: dateCol,
       ruleType: 'date_validity',
       severity: 'CRITICAL',
@@ -132,7 +138,7 @@ export function evaluateDataContracts(
       passedCount: total - invalidDateCount,
       failedCount: invalidDateCount,
       totalEvaluated: total,
-      contractVersion: 'v2.1',
+      contractVersion: 'v2.2',
     });
   }
 
@@ -142,11 +148,15 @@ export function evaluateDataContracts(
   );
   if (profitCol && revenueCol) {
     let excessiveLossCount = 0;
+    let evaluatedPairs = 0;
     for (const r of cleanedRows) {
-      const rev = Number(r[revenueCol]) || 0;
-      const prof = Number(r[profitCol]) || 0;
-      if (rev > 0 && prof < -rev * 2) {
-        excessiveLossCount++;
+      const revParsed = parseInternationalNumber(r[revenueCol]);
+      const profParsed = parseInternationalNumber(r[profitCol]);
+      if (revParsed.isValid && profParsed.isValid) {
+        evaluatedPairs++;
+        if (revParsed.value > 0 && profParsed.value < -revParsed.value * 2) {
+          excessiveLossCount++;
+        }
       }
     }
     contracts.push({
@@ -157,10 +167,10 @@ export function evaluateDataContracts(
       ruleType: 'range',
       severity: 'WARNING',
       status: excessiveLossCount === 0 ? 'PASSED' : 'WARNING',
-      passedCount: total - excessiveLossCount,
+      passedCount: Math.max(0, evaluatedPairs - excessiveLossCount),
       failedCount: excessiveLossCount,
-      totalEvaluated: total,
-      contractVersion: 'v2.1',
+      totalEvaluated: evaluatedPairs,
+      contractVersion: 'v2.2',
     });
   }
 

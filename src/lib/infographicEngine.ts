@@ -111,7 +111,7 @@ export interface RankedEntityBar {
   name: string;
   value: number;
   formattedValue: string;
-  sharePct: number;
+  sharePct?: number;
   count: number;
   isOther?: boolean;
 }
@@ -127,6 +127,8 @@ export interface TrendPoint {
 
 export interface InfographicComputedData {
   detectedHeroStyle: Exclude<InfographicHeroStyle, 'auto'>;
+  isSyntheticDemo?: boolean;
+  shareUnavailableReason?: string;
   brandTitle: string;
   brandSubtitle: string;
   headlinePrefix: string;
@@ -243,9 +245,10 @@ export function formatInfographicNumber(
   value: number,
   colName = '',
   compact = false,
-  explicitCurrencySymbol?: string
+  explicitCurrencySymbol?: string,
+  percentScale: 'ratio' | 'points' = 'points'
 ): string {
-  if (!Number.isFinite(value)) return '0';
+  if (!Number.isFinite(value)) return '—';
   const lower = colName.toLowerCase();
   const currencyMeta = detectExplicitCurrency(colName);
   const isMillionsCol = lower.endsWith('_m') || lower.includes('(m)') || lower.includes('millions');
@@ -258,7 +261,7 @@ export function formatInfographicNumber(
   const abs = Math.abs(value);
 
   if (isPercent) {
-    const pctVal = abs <= 1 && abs > 0 ? value * 100 : value;
+    const pctVal = percentScale === 'ratio' ? value * 100 : value;
     return `${pctVal.toFixed(1)}%`;
   }
 
@@ -693,12 +696,12 @@ export function computeInfographicDashboard(
     };
   });
 
-  // Helper to aggregate per entity over slicerRows with TRUE full-dataset denominator
+  // Helper to aggregate per entity over slicerRows without negative clipping or AVG share fabrication
   const groupByEntity = (
     col: string,
     mode: 'sum' | 'avg',
     options: { maxVisible?: number; includeOtherBucket?: boolean } = {}
-  ): { bars: RankedEntityBar[]; fullTotal: number } => {
+  ): { bars: RankedEntityBar[]; fullTotal: number; hasNegative: boolean } => {
     const maxVisible = options.maxVisible ?? 6;
     const includeOtherBucket = options.includeOtherBucket ?? false;
     const sym = currencySymbolForCol(col);
@@ -718,19 +721,20 @@ export function computeInfographicDashboard(
 
     rawList.sort((a, b) => b.value - a.value);
 
-    // Compute denominator across ALL categories before slicing
-    const fullTotal = rawList.reduce((acc, item) => acc + Math.max(0, item.value), 0);
+    const hasNegative = rawList.some((item) => item.value < 0);
+    const fullTotal = rawList.reduce((acc, item) => acc + item.value, 0);
+    const canComputeShare = mode === 'sum' && !hasNegative && fullTotal > 0;
 
     const formatItem = (item: { name: string; value: number; count: number; isOther?: boolean }): RankedEntityBar => ({
       name: item.name,
       value: item.value,
       formattedValue: col ? formatInfographicNumber(item.value, col, mode === 'sum', sym) : item.count.toLocaleString(),
-      sharePct: fullTotal > 0 ? Number(((Math.max(0, item.value) / fullTotal) * 100).toFixed(2)) : 0,
+      sharePct: canComputeShare ? Number(((item.value / fullTotal) * 100).toFixed(2)) : undefined,
       count: item.count,
       isOther: item.isOther,
     });
 
-    if (includeOtherBucket && mode === 'sum' && rawList.length > maxVisible) {
+    if (includeOtherBucket && canComputeShare && rawList.length > maxVisible) {
       const visibleCount = Math.max(1, maxVisible - 1);
       const head = rawList.slice(0, visibleCount);
       const tail = rawList.slice(visibleCount);
@@ -747,12 +751,14 @@ export function computeInfographicDashboard(
           }),
         ],
         fullTotal,
+        hasNegative,
       };
     }
 
     return {
       bars: rawList.slice(0, maxVisible).map(formatItem),
       fullTotal,
+      hasNegative,
     };
   };
 
@@ -825,10 +831,15 @@ export function computeInfographicDashboard(
   const volumeTitle = `${prettifyColumnName(mapping.volumeCol || 'Records')} by ${prettifyColumnName(mapping.entityCol || 'Category')}`;
   const volumeSubtitle = `Comparative ${prettifyColumnName(mapping.volumeCol || 'volume').toLowerCase()} across ${prettifyColumnName(mapping.entityCol || 'entities').toLowerCase()}s`;
 
-  // Card 4: Center-Total Ring Donut (true full-dataset total + Other bucket when > 5 categories)
+  // Card 4: Center-Total Ring Donut (true full-dataset total + Other bucket when additive & non-negative)
   const shareGrouped = groupByEntity(mapping.shareCol, 'sum', { maxVisible: 5, includeOtherBucket: true });
   const shareBars = shareGrouped.bars;
   const shareTotal = shareGrouped.fullTotal;
+  const shareUnavailableReason = shareGrouped.hasNegative
+    ? `Part-to-whole shares are unavailable because ${prettifyColumnName(mapping.shareCol || 'metric')} contains negative values.`
+    : shareTotal <= 0
+    ? `Part-to-whole shares require a positive net total.`
+    : undefined;
   const shareTotalFormatted = formatInfographicNumber(
     shareTotal,
     mapping.shareCol,
@@ -836,7 +847,11 @@ export function computeInfographicDashboard(
     currencySymbolForCol(mapping.shareCol)
   );
   const shareTitle = `${prettifyColumnName(mapping.shareCol || 'Value')} by ${prettifyColumnName(mapping.entityCol || 'Category')}`;
-  const shareSubtitle = `Full-total share of ${prettifyColumnName(mapping.shareCol || 'total').toLowerCase()} across all ${allEntities.length} ${prettifyColumnName(mapping.entityCol || 'segment').toLowerCase()}s`;
+  const shareSubtitle = shareUnavailableReason
+    ? shareUnavailableReason
+    : `Full-total share of ${prettifyColumnName(mapping.shareCol || 'total').toLowerCase()} across all ${allEntities.length} ${prettifyColumnName(mapping.entityCol || 'segment').toLowerCase()}s`;
+
+  const isSyntheticDemo = Boolean(dataset.isSyntheticDemo || /synthetic_demo/i.test(dataset.filename));
 
   // Clean editorial brand & headline generation
   const cleanFileBase = dataset.filename
@@ -852,7 +867,7 @@ export function computeInfographicDashboard(
   const headlineAccent = words.length > 0 ? words[words.length - 1] : 'Analytics';
 
   const subtitleParts = [
-    'PERFORMANCE',
+    isSyntheticDemo ? 'SYNTHETIC DEMO DATA' : 'PERFORMANCE',
     prettifyColumnName(mapping.volumeCol).toUpperCase().split(' ')[0],
     prettifyColumnName(mapping.filter1Col || mapping.entityCol).toUpperCase().split(' ')[0],
     prettifyColumnName(mapping.ratingCol).toUpperCase().split(' ')[0],
@@ -860,6 +875,8 @@ export function computeInfographicDashboard(
 
   return {
     detectedHeroStyle,
+    isSyntheticDemo,
+    shareUnavailableReason,
     brandTitle: brandSource.toUpperCase(),
     brandSubtitle: [...new Set(subtitleParts)].slice(0, 4).join(' · '),
     headlinePrefix: 'Explore',
@@ -898,11 +915,10 @@ export function computeInfographicDashboard(
 }
 
 /**
- * Generates a realistic, deterministic Indian Airlines Analytics showcase dataset
- * modeled after executive aviation BI scorecards so users can experience the
- * Infographic Studio in 1 click before uploading their own files.
+ * Generates a synthetic demonstration Indian Airlines dataset so users can explore
+ * the Infographic Studio before uploading their own files. Always tagged as Synthetic Demo Data.
  */
-export function createIndianAirlinesShowcaseRows(): { filename: string; rows: RawRow[] } {
+export function createIndianAirlinesShowcaseRows(): { filename: string; rows: RawRow[]; isSyntheticDemo: true } {
   const airlines = [
     { name: 'Air India', capacity: 382.4, co2: 248.6, fuel: 342.8, duration: 156.2, rating: 4.11, paxBase: 480, profitBase: 2.67 },
     { name: 'IndiGo', capacity: 368.0, co2: 214.2, fuel: 358.4, duration: 138.5, rating: 4.07, paxBase: 432, profitBase: 0.83 },
@@ -971,7 +987,8 @@ export function createIndianAirlinesShowcaseRows(): { filename: string; rows: Ra
   }
 
   return {
-    filename: 'Indian_Airlines_Analytics.csv',
+    filename: 'Indian_Airlines_Synthetic_Demo.csv',
     rows,
+    isSyntheticDemo: true,
   };
 }

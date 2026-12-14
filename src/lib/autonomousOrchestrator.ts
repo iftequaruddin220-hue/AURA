@@ -11,10 +11,12 @@ import {
   ActiveTab,
 } from '../types';
 import { runRootCauseAnalysis } from './rootCauseEngine';
-import { detectDatasetAnomalies, getDefaultAlertRules } from './anomalyAlertEngine';
+import { detectDatasetAnomalies } from './anomalyAlertEngine';
 import { generateTimeSeriesForecast } from './forecastingEngine';
 import { simulateWhatIfScenario } from './scenarioSimulator';
 import { computeCalendarTimeIntelligence } from './calendarEngine';
+import { aggregateMetricColumn } from './analyticalContract';
+import { parseInternationalNumber } from './numberParser';
 
 // ---------------------------------------------------------------------------
 // Phase 3 & 4: Data Health Gate & Deterministic Trust Score
@@ -414,9 +416,10 @@ export async function runAutonomousAnalysis(
     (c) => c.inferredType === 'string' && (c.cardinality === 'LOW' || c.cardinality === 'MEDIUM')
   );
   const primaryMeasure = numCols[0]?.name || 'Value';
-
-  const primarySum = dataset.cleanedRows.reduce((acc, r) => acc + (Number(r[primaryMeasure]) || 0), 0);
-  const primaryAvg = primarySum / Math.max(1, dataset.cleanedRows.length);
+  const sumAgg = aggregateMetricColumn(dataset.cleanedRows, primaryMeasure, 'SUM');
+  const avgAgg = aggregateMetricColumn(dataset.cleanedRows, primaryMeasure, 'AVG');
+  const primarySum = sumAgg.value ?? 0;
+  const primaryAvg = avgAgg.value ?? 0;
 
   canonicalResults.push({
     analysisId: `res-metric-${primaryMeasure}`,
@@ -424,31 +427,36 @@ export async function runAutonomousAnalysis(
     datasetVersion: 'v1.0.0',
     operation: 'AGGREGATE_SUM_AND_MEAN',
     question: `What is the total and average ${primaryMeasure}?`,
-    interpretation: `Total ${primaryMeasure} aggregates to ${primarySum.toLocaleString(undefined, {
-      maximumFractionDigits: 2,
-    })} across ${dataset.cleanedRows.length.toLocaleString()} records.`,
+    interpretation: sumAgg.value === null
+      ? `Total ${primaryMeasure} is unavailable (${sumAgg.status}).`
+      : `Total ${primaryMeasure} aggregates to ${primarySum.toLocaleString(undefined, {
+          maximumFractionDigits: 2,
+        })} across ${sumAgg.validRows.toLocaleString()} valid observations (${sumAgg.excludedRows} missing/invalid excluded).`,
     metrics: [primaryMeasure],
     dimensions: [],
     filters: {},
     sourceTables: ['Fact_Table'],
     sourceColumns: [primaryMeasure],
-    calculation: `sum(${primaryMeasure}) = ${primarySum.toFixed(2)}`,
-    result: { sum: primarySum, mean: primaryAvg },
+    calculation: `sum(${primaryMeasure}) = ${primarySum.toFixed(2)} (${sumAgg.formulaId}@${sumAgg.formulaVersion})`,
+    result: { sum: sumAgg.value, mean: avgAgg.value, status: sumAgg.status, populationAccounting: sumAgg },
     evidence: {
       sourceDataset: dataset.filename,
       tables: ['Fact_Table'],
       columns: [primaryMeasure],
       filters: {},
-      metricFormula: `SUM([${primaryMeasure}])`,
-      calculationSteps: [`Aggregated ${dataset.cleanedRows.length} non-null numeric float values.`],
-      rowCount: dataset.cleanedRows.length,
+      metricFormula: `SUM([${primaryMeasure}]) / validRows`,
+      calculationSteps: [
+        `Valid observations: ${sumAgg.validRows} of ${sumAgg.totalRows} rows`,
+        `Excluded missing/invalid: ${sumAgg.excludedRows}`,
+      ],
+      rowCount: sumAgg.validRows,
     },
-    assumptions: ['Additive measure aggregation over full table grain.'],
-    confidence: { scorePct: 98, level: 'HIGH', factors: ['Ground truth table evaluation', 'Zero imputation'] },
+    assumptions: sumAgg.assumptions,
+    confidence: { scorePct: 98, level: sumAgg.value === null ? 'INSUFFICIENT_DATA' : 'HIGH', factors: ['Canonical numeric parser', 'Valid observation denominator'] },
     dataFreshness: new Date().toISOString(),
-    lineage: [dataset.filename, primaryMeasure],
-    validationStatus: 'VALIDATED',
-    warnings: [],
+    lineage: [dataset.filename, primaryMeasure, `${sumAgg.formulaId}@${sumAgg.formulaVersion}`],
+    validationStatus: sumAgg.value === null ? 'WARNING' : 'VALIDATED',
+    warnings: sumAgg.limitations,
   });
 
   updateStage('metric_discovery', 'COMPLETED', Date.now() - t2);
@@ -462,40 +470,39 @@ export async function runAutonomousAnalysis(
     if (!comparison.hasSufficientData) {
       updateStage('trend_detection', 'SKIPPED', Date.now() - t3);
     } else {
-      const deltaPct = comparison.percentageChange;
+      const signedDeltaPct = comparison.signedPercentageChange ?? comparison.percentageChange;
       const direction = comparison.direction === 'up' ? 'UP' : comparison.direction === 'down' ? 'DOWN' : 'STABLE';
-      const isMaterial = Math.abs(deltaPct) >= 1.5;
+      const isMaterial = signedDeltaPct !== null ? Math.abs(signedDeltaPct) >= 1.5 : Math.abs(comparison.absoluteChange) > 0;
+      const deltaLabel = signedDeltaPct === null ? 'N/A (zero baseline)' : `${signedDeltaPct >= 0 ? '+' : ''}${signedDeltaPct.toFixed(1)}%`;
 
       insights.push({
       id: `ins-trend-${Date.now()}`,
       type: 'Trend',
-      title: `${primaryMeasure} Shifted ${deltaPct >= 0 ? '+' : ''}${deltaPct.toFixed(1)}% Period-over-Period`,
-      narrative: `${primaryMeasure} changed from ${comparison.priorValue.toLocaleString(undefined, { maximumFractionDigits: 2 })} in ${comparison.comparisonPeriodLabel} to ${comparison.currentValue.toLocaleString(undefined, { maximumFractionDigits: 2 })} in ${comparison.currentPeriodLabel}, a ${
-        deltaPct >= 0 ? 'growth' : 'contraction'
-      } of ${Math.abs(deltaPct).toFixed(1)}%.`,
+      title: `${primaryMeasure} Shifted ${deltaLabel} Period-over-Period`,
+      narrative: `${primaryMeasure} changed from ${comparison.priorValue.toLocaleString(undefined, { maximumFractionDigits: 2 })} in ${comparison.comparisonPeriodLabel} to ${comparison.currentValue.toLocaleString(undefined, { maximumFractionDigits: 2 })} in ${comparison.currentPeriodLabel} (${deltaLabel}).`,
       evidence: {
         sourceDataset: dataset.filename,
         tables: ['Fact_Table'],
         columns: [dateCol.name, primaryMeasure],
         filters: {},
-        metricFormula: `(${comparison.currentPeriodLabel} - ${comparison.comparisonPeriodLabel}) / ${comparison.comparisonPeriodLabel} * 100`,
+        metricFormula: `(${comparison.currentPeriodLabel} - ${comparison.comparisonPeriodLabel}) / ABS(${comparison.comparisonPeriodLabel}) * 100`,
         comparisonPeriod: `${comparison.comparisonPeriodLabel} vs ${comparison.currentPeriodLabel}`,
         calculationSteps: [
           `Prior period sum = ${comparison.priorValue.toFixed(2)}`,
           `Current period sum = ${comparison.currentValue.toFixed(2)}`,
-          `Calculated delta: ${deltaPct.toFixed(2)}%`,
+          `Calculated delta: ${deltaLabel}`,
         ],
         rowCount: dataset.cleanedRows.length,
       },
-      magnitude: Math.abs(deltaPct),
+      magnitude: signedDeltaPct !== null ? Math.abs(signedDeltaPct) : Math.abs(comparison.absoluteChange),
       direction,
       timePeriod: `${comparison.comparisonPeriodLabel} to ${comparison.currentPeriodLabel}`,
       dimensions: [dateCol.name],
-      calculation: `(sum2 - sum1) / sum1 * 100`,
+      calculation: `(sum2 - sum1) / abs(sum1) * 100`,
       confidence: 94,
       causalityClassification: 'Observed',
       causalityEvidence: 'Observed adjacent calendar-period aggregation; this describes association, not cause.',
-      materialityScore: Math.min(100, Math.round(Math.abs(deltaPct) * 4)),
+      materialityScore: signedDeltaPct !== null ? Math.min(100, Math.round(Math.abs(signedDeltaPct) * 4)) : 50,
       isMaterial,
       source: 'AURA Time-Series Engine',
       actionLinks: [{ label: 'View Dashboard', tab: 'dashboard' }],
@@ -572,17 +579,16 @@ export async function runAutonomousAnalysis(
 
     const primaryDriver = rcaResult.drivers[0];
     if (primaryDriver && rcaResult.status === 'READY') {
+      const signedContrib = `${primaryDriver.contributionPct >= 0 ? '+' : ''}${primaryDriver.contributionPct.toFixed(1)}%`;
       insights.push({
         id: `ins-rca-${Date.now()}`,
         type: 'Driver',
-        title: `Largest Observed Segment Change: "${primaryDriver.segment}" Contributed ${Math.abs(primaryDriver.contributionPct).toFixed(
-          1
-        )}% of ${primaryMeasure} Net Change`,
+        title: `Largest Observed Segment Change: "${primaryDriver.segment}" Signed Contribution ${signedContrib} to ${primaryMeasure} Net Change`,
         narrative: `In decomposing ${primaryMeasure} across dimension "${rcaDim}", segment "${
           primaryDriver.segment
         }" accounted for ${primaryDriver.varianceSubValue.toLocaleString(undefined, {
           maximumFractionDigits: 1,
-        })} in observed change and contributed ${primaryDriver.contributionPct.toFixed(1)}% of the net change. This is descriptive, not causal.`,
+        })} in observed change with a signed contribution of ${signedContrib} to net variance. This is descriptive, not causal.`,
         evidence: {
           sourceDataset: dataset.filename,
           tables: ['Fact_Table', `Dim_${rcaDim}`],
@@ -594,21 +600,21 @@ export async function runAutonomousAnalysis(
             `Total variance = ${rcaResult.varianceValue.toFixed(2)}`,
             `Segment baseline = ${primaryDriver.baselineSubValue.toFixed(2)}`,
             `Segment comparison = ${primaryDriver.comparisonSubValue.toFixed(2)}`,
-            `Segment contribution = ${primaryDriver.contributionPct.toFixed(1)}%`,
+            `Signed segment contribution = ${signedContrib}`,
           ],
           rowCount: dataset.cleanedRows.length,
         },
-        magnitude: primaryDriver.contributionPct,
+        magnitude: Math.abs(primaryDriver.contributionPct),
         direction: primaryDriver.impact === 'POSITIVE' ? 'UP' : 'DOWN',
         timePeriod: `${rcaResult.baselinePeriod} vs ${rcaResult.comparisonPeriod}`,
         dimensions: [rcaDim],
-        calculation: `Contribution% = SegmentVariance / TotalVariance`,
+        calculation: `SignedContribution% = SegmentVariance / TotalVariance`,
         confidence: 0,
         causalityClassification: 'Contributing',
         causalityEvidence:
-          'Calendar-period arithmetic decomposition describes the segment contribution. It does not establish causality or statistical confidence.',
-        materialityScore: Math.min(100, Math.round(primaryDriver.contributionPct)),
-        isMaterial: primaryDriver.contributionPct >= 10,
+          'Calendar-period arithmetic decomposition describes the signed segment contribution. It does not establish causality or statistical confidence.',
+        materialityScore: Math.min(100, Math.round(Math.abs(primaryDriver.contributionPct))),
+        isMaterial: Math.abs(primaryDriver.contributionPct) >= 10,
         source: 'AURA Deterministic RCA Engine',
         actionLinks: [{ label: 'Deep Dive in RCA Studio', tab: 'root-cause' }],
       });
@@ -898,11 +904,18 @@ export function routeAnalyticalQuestion(
     };
     const rca = runRootCauseAnalysis(dataset.cleanedRows, targetMetric, primaryDim, dateCol?.name);
     const top = rca.drivers[0];
+    const variancePctLabel =
+      rca.variancePct === null
+        ? 'N/A — zero baseline'
+        : `${rca.variancePct >= 0 ? '+' : ''}${rca.variancePct.toFixed(1)}%`;
+    const topContribLabel = top
+      ? `${top.contributionPct >= 0 ? '+' : ''}${top.contributionPct.toFixed(1)}%`
+      : '0.0%';
     return {
       intent: 'RCA',
       targetEngine: 'Deterministic Root-Cause Variance Engine',
       deterministicAnswer: rca.status === 'READY' && top
-        ? `Between ${rca.baselinePeriod} and ${rca.comparisonPeriod}, ${primaryMeasure} changed by ${rca.varianceValue.toLocaleString(undefined, { maximumFractionDigits: 1 })} (${rca.variancePct >= 0 ? '+' : ''}${rca.variancePct.toFixed(1)}%). Segment "${top.segment}" contributed ${top.contributionPct.toFixed(1)}% of the net change across "${primaryDim}". This is descriptive, not causal.`
+        ? `Between ${rca.baselinePeriod} and ${rca.comparisonPeriod}, ${primaryMeasure} changed by ${rca.varianceValue.toLocaleString(undefined, { maximumFractionDigits: 1 })} (${variancePctLabel}). Segment "${top.segment}" had a signed contribution of ${topContribLabel} to the net change across "${primaryDim}". This is descriptive, not causal.`
         : `Variance decomposition is unavailable: ${rca.reason}`,
       evidence: {
         sourceDataset: dataset.filename,
@@ -915,7 +928,7 @@ export function routeAnalyticalQuestion(
             ? [
                 `Baseline: ${rca.baselinePeriod} = ${rca.baselineValue.toFixed(2)}`,
                 `Comparison: ${rca.comparisonPeriod} = ${rca.comparisonValue.toFixed(2)}`,
-                `Top segment contribution: ${top.segment} (${top.contributionPct.toFixed(1)}%)`,
+                `Signed segment contribution: ${top.segment} (${topContribLabel})`,
               ]
             : [rca.reason]),
         ],
@@ -1003,11 +1016,34 @@ export function routeAnalyticalQuestion(
 
   if (intent === 'RANKING' && catCols.length > 0) {
     const segmentMap = new Map<string, number>();
+    let validRowsCount = 0;
     dataset.cleanedRows.forEach((r) => {
-      const seg = String(r[primaryDim] || 'Unknown');
-      segmentMap.set(seg, (segmentMap.get(seg) || 0) + (Number(r[primaryMeasure]) || 0));
+      const parsed = parseInternationalNumber(r[primaryMeasure]);
+      if (!parsed.isValid || !Number.isFinite(parsed.value)) return;
+      validRowsCount++;
+      const seg = String(r[primaryDim] ?? 'Unassigned');
+      segmentMap.set(seg, (segmentMap.get(seg) || 0) + parsed.value);
     });
     const sorted = Array.from(segmentMap.entries()).sort((a, b) => b[1] - a[1]);
+    if (sorted.length === 0) {
+      return {
+        intent: 'RANKING',
+        targetEngine: 'Deterministic Group-By Aggregation Engine',
+        deterministicAnswer: `No valid numeric values found for "${primaryMeasure}" across "${primaryDim}".`,
+        evidence: {
+          sourceDataset: dataset.filename,
+          tables: ['Fact_Table'],
+          columns: [primaryDim, primaryMeasure],
+          filters: {},
+          metricFormula: `SUM([${primaryMeasure}]) GROUP BY [${primaryDim}]`,
+          calculationSteps: ['0 valid finite values observed.'],
+          rowCount: dataset.cleanedRows.length,
+        },
+        confidencePct: 0,
+        causalityBadge: 'Observed',
+        suggestedFollowUps: [`Inspect ${primaryMeasure} for missing or invalid entries`],
+      };
+    }
     const top = sorted[0];
     const bottom = sorted[sorted.length - 1];
 
@@ -1024,8 +1060,8 @@ export function routeAnalyticalQuestion(
         columns: [primaryDim, primaryMeasure],
         filters: {},
         metricFormula: `SUM([${primaryMeasure}]) GROUP BY [${primaryDim}] ORDER BY DESC`,
-        calculationSteps: [`Evaluated ${sorted.length} distinct segments across ${dataset.cleanedRows.length} rows.`],
-        rowCount: dataset.cleanedRows.length,
+        calculationSteps: [`Evaluated ${sorted.length} distinct segments across ${validRowsCount} valid rows.`],
+        rowCount: validRowsCount,
       },
       confidencePct: 100,
       causalityBadge: 'Observed',
@@ -1037,24 +1073,28 @@ export function routeAnalyticalQuestion(
   }
 
   // Default METRIC evaluation
-  const total = dataset.cleanedRows.reduce((acc, r) => acc + (Number(r[primaryMeasure]) || 0), 0);
-  const avg = total / Math.max(1, dataset.cleanedRows.length);
+  const totalAgg = aggregateMetricColumn(dataset.cleanedRows, primaryMeasure, 'SUM');
+  const meanAgg = aggregateMetricColumn(dataset.cleanedRows, primaryMeasure, 'AVG');
+  const total = totalAgg.value ?? 0;
+  const avg = meanAgg.value ?? 0;
   return {
     intent: 'METRIC',
     targetEngine: 'Canonical Metric Aggregation Engine',
-    deterministicAnswer: `Total ${primaryMeasure} is ${total.toLocaleString(undefined, {
-      maximumFractionDigits: 2,
-    })} (Average: ${avg.toLocaleString(undefined, { maximumFractionDigits: 2 })} across ${dataset.cleanedRows.length.toLocaleString()} records).`,
+    deterministicAnswer: totalAgg.value === null
+      ? `Total ${primaryMeasure} is unavailable (${totalAgg.status}).`
+      : `Total ${primaryMeasure} is ${total.toLocaleString(undefined, {
+          maximumFractionDigits: 2,
+        })} (Average: ${avg.toLocaleString(undefined, { maximumFractionDigits: 2 })} across ${totalAgg.validRows.toLocaleString()} valid observations; ${totalAgg.excludedRows} missing/invalid excluded).`,
     evidence: {
       sourceDataset: dataset.filename,
       tables: ['Fact_Table'],
       columns: [primaryMeasure],
       filters: {},
-      metricFormula: `SUM([${primaryMeasure}])`,
-      calculationSteps: [`100% verified ground-truth calculation without imputation.`],
-      rowCount: dataset.cleanedRows.length,
+      metricFormula: `SUM([${primaryMeasure}]) / validRows (${totalAgg.formulaId}@${totalAgg.formulaVersion})`,
+      calculationSteps: [`Valid rows: ${totalAgg.validRows}, Excluded missing/invalid: ${totalAgg.excludedRows}.`],
+      rowCount: totalAgg.validRows,
     },
-    confidencePct: 100,
+    confidencePct: totalAgg.value === null ? 0 : 100,
     causalityBadge: 'Observed',
     suggestedFollowUps: [`Decompose ${primaryMeasure} by ${primaryDim}`, `Evaluate historical trend for ${primaryMeasure}`],
   };

@@ -32,6 +32,7 @@ import {
 } from 'recharts';
 import { DatasetState, ActiveTab, MetricKPI, RawRow } from '../types';
 import { parseDateDeterministic, formatMonthKey } from '../lib/calendarEngine';
+import { parseInternationalNumber } from '../lib/numberParser';
 
 /**
  * AURA clean bento-style overview.
@@ -62,11 +63,8 @@ const SEVERITY_COLORS: Record<string, string> = {
 };
 
 const numberValue = (value: unknown): number | null => {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const normalized = value.replace(/[,\s]/g, '').replace(/^\((.*)\)$/, '-$1');
-  const parsed = Number(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
+  const parsed = parseInternationalNumber(value);
+  return parsed.isValid ? parsed.value : null;
 };
 
 const clamp = (value: number, min = 0, max = 100) => Math.min(max, Math.max(min, value));
@@ -150,42 +148,49 @@ function EmptyChart({ message }: { message: string }) {
 
 function buildMonthlyTrend(rows: RawRow[], dateColumn: string | undefined, metricColumn: string): ChartPoint[] {
   if (!dateColumn || !metricColumn) return [];
-  const totals = new Map<string, { value: number; count: number }>();
+  const totals = new Map<string, { value: number; count: number; validCount: number }>();
   for (const row of rows) {
     const date = parseDateDeterministic(row[dateColumn]);
     const value = numberValue(row[metricColumn]);
     if (!date || value === null) continue;
     const key = formatMonthKey(date);
-    const current = totals.get(key) || { value: 0, count: 0 };
+    const current = totals.get(key) || { value: 0, count: 0, validCount: 0 };
     current.value += value;
     current.count += 1;
+    current.validCount += 1;
     totals.set(key, current);
   }
+  const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   return [...totals.entries()]
+    .filter(([, item]) => item.validCount > 0)
     .sort(([a], [b]) => a.localeCompare(b))
     .slice(-8)
     .map(([key, item]) => {
       const [year, month] = key.split('-').map(Number);
-      const monthLabel = new Date(year, month - 1, 1).toLocaleString(undefined, { month: 'short' });
+      const monthLabel = MONTH_SHORT[(month - 1) % 12] || String(month);
       return { label: `${monthLabel} '${String(year).slice(-2)}`, value: item.value, count: item.count };
     });
 }
 
 function buildSegmentData(rows: RawRow[], dimensionColumn: string | undefined, metricColumn: string): ChartPoint[] {
   if (!dimensionColumn || !metricColumn) return [];
-  const totals = new Map<string, { value: number; count: number }>();
+  const totals = new Map<string, { value: number; count: number; validCount: number }>();
   for (const row of rows) {
     const rawLabel = row[dimensionColumn];
     const label = rawLabel === null || rawLabel === undefined || String(rawLabel).trim() === ''
       ? 'Unassigned'
-      : String(rawLabel).trim();
-    const current = totals.get(label) || { value: 0, count: 0 };
+      : String(typeof rawLabel === 'number' && Object.is(rawLabel, -0) ? 0 : rawLabel).trim();
+    const current = totals.get(label) || { value: 0, count: 0, validCount: 0 };
     const value = numberValue(row[metricColumn]);
-    if (value !== null) current.value += value;
+    if (value !== null) {
+      current.value += value;
+      current.validCount += 1;
+    }
     current.count += 1;
     totals.set(label, current);
   }
   return [...totals.entries()]
+    .filter(([, item]) => item.validCount > 0)
     .map(([label, item]) => ({ label, value: item.value, count: item.count }))
     .sort((a, b) => b.value - a.value)
     .slice(0, 6);
@@ -218,11 +223,13 @@ function KpiCard({ kpi, index }: { kpi: MetricKPI; index: number }) {
         <Sparkline values={kpi.sparkline} color={colors[index % colors.length]} />
       </div>
       <div className="mt-3 flex min-h-5 items-center gap-1.5 text-[11px]">
-        {kpi.periodChangePct !== undefined && Number.isFinite(kpi.periodChangePct) ? (
+        {kpi.periodChangePct !== undefined && kpi.periodChangePct !== null && Number.isFinite(kpi.periodChangePct) ? (
           <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 font-semibold ${positive ? 'bg-[#eff9e9] text-[#4b8b27]' : negative ? 'bg-[#fff0f2] text-[#c43d5d]' : 'bg-[#f2f1f5] text-[#777482]'}`}>
             {positive ? <ArrowUpRight className="h-3 w-3" /> : negative ? <ArrowDownRight className="h-3 w-3" /> : null}
             {Math.abs(kpi.periodChangePct).toFixed(1)}%
           </span>
+        ) : kpi.analyticalStatus === 'UNDEFINED_ZERO_BASELINE' ? (
+          <span className="shrink-0 text-[#a19eaa]">Baseline is 0 (% N/A)</span>
         ) : (
           <span className="shrink-0 text-[#a19eaa]">Calculated from this dataset</span>
         )}
@@ -297,12 +304,18 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   const criticalCount = dataset.qualityIssues.filter((issue) => issue.severity === 'CRITICAL').length;
   const warningCount = dataset.qualityIssues.filter((issue) => issue.severity === 'WARNING').length;
   const infoCount = dataset.qualityIssues.filter((issue) => issue.severity === 'INFO').length;
-  const segmentTotal = segmentData.reduce((sum, item) => sum + Math.max(0, item.value), 0);
-  const segmentDonut = segmentData.map((item, index) => ({
-    name: item.label,
-    value: Math.max(0, item.value),
-    color: PALETTE[index % PALETTE.length],
-  })).filter((item) => item.value > 0);
+  const hasNegativeSegment = segmentData.some((item) => item.value < 0);
+  const segmentTotal = segmentData.reduce((sum, item) => sum + item.value, 0);
+  const segmentDonut = !hasNegativeSegment && segmentTotal > 0
+    ? segmentData
+        .filter((item) => item.value > 0)
+        .map((item, index) => ({
+          name: item.label,
+          value: item.value,
+          color: PALETTE[index % PALETTE.length],
+        }))
+    : [];
+  const isSyntheticDemo = Boolean(dataset.isSyntheticDemo || /synthetic_demo/i.test(dataset.filename));
 
   const typeCounts = dataset.columnProfiles.reduce<Record<string, number>>((counts, column) => {
     counts[column.inferredType] = (counts[column.inferredType] || 0) + 1;
@@ -378,6 +391,11 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            {isSyntheticDemo && (
+              <span className="rounded-full border border-[#F59E0B]/40 bg-[#FFFBEB] px-3 py-1.5 font-semibold text-[#B45309]">
+                Synthetic Demo Data
+              </span>
+            )}
             <span className="rounded-full bg-[#f1f0f5] px-3 py-1.5 text-[#6e6a78]">{dataset.fileType}</span>
             <span className="rounded-full bg-[#eff9e9] px-3 py-1.5 font-semibold text-[#548b31]">{quality.healthScore || 'Not scored'}</span>
             <button type="button" onClick={() => onNavigateTab('quality')} className="inline-flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 font-semibold text-[#6d28d9] transition hover:bg-[#f3edff]">
@@ -496,7 +514,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   ))}
                 </div>
               </>
-            ) : <EmptyChart message="A categorical field and numeric measure are required for contribution analysis." />}
+            ) : <EmptyChart message={hasNegativeSegment ? "Part-to-whole donut chart is unavailable when segments contain negative values. See 'Top performing groups' instead." : 'A categorical field and numeric measure with positive total are required for contribution analysis.'} />}
           </Card>
 
           <Card className="xl:col-span-4" title="Top performing groups" subtitle={dimensionColumn ? `${dimensionColumn} ranked by ${metricLabel}` : 'Categorical breakdown unavailable'}>

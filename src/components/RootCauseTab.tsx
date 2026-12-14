@@ -14,11 +14,26 @@ export const RootCauseTab: React.FC<RootCauseTabProps> = ({ dataset }) => {
   const dateColumn = columnProfiles.find((profile) => profile.inferredType === 'date' || profile.name.toLowerCase().includes('date'))?.name;
   const [selectedMetricId, setSelectedMetricId] = useState(semanticMetrics[0]?.id || '');
   const [selectedDimension, setSelectedDimension] = useState(categoryColumns[0]?.name || '');
+  const [showAllSegments, setShowAllSegments] = useState(false);
+
   const metric = semanticMetrics.find((candidate) => candidate.id === selectedMetricId) || semanticMetrics[0];
   const dimension = categoryColumns.some((candidate) => candidate.name === selectedDimension)
     ? selectedDimension
     : categoryColumns[0]?.name || '';
   const result = runRootCauseAnalysis(cleanedRows, metric, dimension, dateColumn);
+
+  const shouldFoldRemainder = !showAllSegments && result.drivers.length > 10;
+  const displayedDrivers = shouldFoldRemainder ? result.drivers.slice(0, 10) : result.drivers;
+  const foldedDrivers = shouldFoldRemainder ? result.drivers.slice(10) : [];
+  const otherSummary = foldedDrivers.length > 0
+    ? {
+        count: foldedDrivers.length,
+        baselineSubValue: foldedDrivers.reduce((acc, d) => acc + d.baselineSubValue, 0),
+        comparisonSubValue: foldedDrivers.reduce((acc, d) => acc + d.comparisonSubValue, 0),
+        varianceSubValue: foldedDrivers.reduce((acc, d) => acc + d.varianceSubValue, 0),
+        contributionPct: foldedDrivers.reduce((acc, d) => acc + d.contributionPct, 0),
+      }
+    : null;
 
   return (
     <div className="space-y-6 pb-12">
@@ -30,7 +45,7 @@ export const RootCauseTab: React.FC<RootCauseTabProps> = ({ dataset }) => {
               Variance Drivers &bull; Deterministic Decomposition
             </h2>
             <p className="text-xs text-[#1a1a1a]/60 mt-1 max-w-2xl font-mono-space">
-              Compares adjacent calendar months when dates are available. Contributions describe the observed change; they do not establish cause.
+              Compares adjacent calendar months when dates are available. Signed contributions describe the observed net change; they do not establish cause.
             </p>
           </div>
           <div className="flex items-center space-x-3">
@@ -102,8 +117,16 @@ export const RootCauseTab: React.FC<RootCauseTabProps> = ({ dataset }) => {
                 <span className={`font-mono-space text-2xl font-bold ${result.varianceValue >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}`}>
                   {result.varianceValue >= 0 ? '+' : ''}{formatSmartNumber(result.varianceValue, metric.format === 'currency')}
                 </span>
-                <span className={`text-xs font-mono-space font-bold ${result.variancePct >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}`}>
-                  ({result.variancePct >= 0 ? '+' : ''}{result.variancePct.toFixed(1)}%)
+                <span
+                  className={`text-xs font-mono-space font-bold ${
+                    result.variancePct === null
+                      ? 'text-[#1a1a1a]/55'
+                      : result.variancePct >= 0
+                        ? 'text-[#248a3d]'
+                        : 'text-rose-700'
+                  }`}
+                >
+                  ({result.variancePct === null ? 'N/A (0 baseline)' : `${result.variancePct >= 0 ? '+' : ''}${result.variancePct.toFixed(1)}%`})
                 </span>
               </div>
               <span className="meta text-[#1a1a1a]/40">Arithmetic net delta</span>
@@ -113,8 +136,8 @@ export const RootCauseTab: React.FC<RootCauseTabProps> = ({ dataset }) => {
               <span className="font-mono-space text-xl font-bold text-[#1a1a1a] mt-1 block truncate">
                 {result.primaryDriverSegment}
               </span>
-              <span className="meta text-[#248a3d] font-bold">
-                Contributes {Math.abs(result.primaryDriverContributionPct).toFixed(1)}% of net change
+              <span className={`meta font-bold ${result.primaryDriverContributionPct >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}`}>
+                Signed contribution: {result.primaryDriverContributionPct >= 0 ? '+' : ''}{result.primaryDriverContributionPct.toFixed(1)}%
               </span>
             </div>
           </div>
@@ -122,17 +145,35 @@ export const RootCauseTab: React.FC<RootCauseTabProps> = ({ dataset }) => {
           <div className="bg-[#f8f7f4] border border-[#1a1a1a] p-6 sm:p-8 space-y-3">
             <div className="flex items-center space-x-2 text-xs font-mono-space font-bold text-[#1a1a1a] uppercase tracking-wider">
               <CheckCircle2 className="w-4 h-4 text-[#248a3d]" />
-              <span>Observed Change &bull; Descriptive Contribution</span>
+              <span>Observed Change &bull; Descriptive Signed Contribution</span>
             </div>
             <p className="text-sm font-sans text-[#1a1a1a] leading-relaxed max-w-4xl">{result.narrativeExplanation}</p>
+            {result.populationAccounting && (
+              <p className="text-[11px] font-mono-space text-[#1a1a1a]/60">
+                Population: {result.populationAccounting.validRows.toLocaleString()} valid rows across both periods ({result.populationAccounting.excludedRows.toLocaleString()} missing/invalid rows excluded consistently from headline and segment totals).
+              </p>
+            )}
           </div>
 
           <div className="bg-white border border-[#1a1a1a] p-6 space-y-4">
-            <div className="pb-3 border-b border-[#e2e1de]">
-              <h3 className="text-sm font-bold font-mono-space text-[#1a1a1a]">Segment Changes for [{dimension}]</h3>
-              <p className="text-xs text-[#1a1a1a]/60 font-mono-space mt-0.5">
-                Ranked by absolute segment change. Signed contributions sum to the net change; positive and negative segments can offset.
-              </p>
+            <div className="pb-3 border-b border-[#e2e1de] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold font-mono-space text-[#1a1a1a]">
+                  Segment Changes for [{dimension}] ({result.drivers.length} segment{result.drivers.length === 1 ? '' : 's'})
+                </h3>
+                <p className="text-xs text-[#1a1a1a]/60 font-mono-space mt-0.5">
+                  Ranked by absolute segment change. Signed contributions sum to the net change; positive and negative segments can offset.
+                </p>
+              </div>
+              {result.drivers.length > 10 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllSegments((prev) => !prev)}
+                  className="btn-outline text-xs py-1 px-2.5"
+                >
+                  {showAllSegments ? 'Group Top 10 + Other' : `Show All ${result.drivers.length} Segments`}
+                </button>
+              )}
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs font-mono-space border-collapse">
@@ -142,12 +183,12 @@ export const RootCauseTab: React.FC<RootCauseTabProps> = ({ dataset }) => {
                     <th className="p-3 font-bold uppercase tracking-wider">Baseline</th>
                     <th className="p-3 font-bold uppercase tracking-wider">Comparison</th>
                     <th className="p-3 font-bold uppercase tracking-wider">Change</th>
-                    <th className="p-3 font-bold uppercase tracking-wider">Contribution</th>
+                    <th className="p-3 font-bold uppercase tracking-wider">Signed Contribution</th>
                     <th className="p-3 font-bold uppercase tracking-wider">Direction</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#e2e1de]">
-                  {result.drivers.map((driver, index) => (
+                  {displayedDrivers.map((driver, index) => (
                     <tr key={driver.segment} className="hover:bg-[#fcfbf9] transition-colors">
                       <td className="p-3 font-bold text-[#1a1a1a]">#{index + 1} {driver.segment}</td>
                       <td className="p-3 text-[#1a1a1a]/70">{formatSmartNumber(driver.baselineSubValue, metric.format === 'currency')}</td>
@@ -163,6 +204,20 @@ export const RootCauseTab: React.FC<RootCauseTabProps> = ({ dataset }) => {
                       </td>
                     </tr>
                   ))}
+                  {otherSummary && (
+                    <tr className="bg-[#f8f7f4] font-bold">
+                      <td className="p-3 text-[#1a1a1a]">Other ({otherSummary.count} remaining segment{otherSummary.count === 1 ? '' : 's'})</td>
+                      <td className="p-3 text-[#1a1a1a]/70">{formatSmartNumber(otherSummary.baselineSubValue, metric.format === 'currency')}</td>
+                      <td className="p-3 text-[#1a1a1a]">{formatSmartNumber(otherSummary.comparisonSubValue, metric.format === 'currency')}</td>
+                      <td className={`p-3 ${otherSummary.varianceSubValue >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}`}>
+                        {otherSummary.varianceSubValue >= 0 ? '+' : ''}{formatSmartNumber(otherSummary.varianceSubValue, metric.format === 'currency')}
+                      </td>
+                      <td className="p-3">{otherSummary.contributionPct >= 0 ? '+' : ''}{otherSummary.contributionPct.toFixed(1)}%</td>
+                      <td className="p-3">
+                        <span className="tag text-[10px] bg-white text-[#1a1a1a]/70 border-[#e2e1de]">Aggregated remainder</span>
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

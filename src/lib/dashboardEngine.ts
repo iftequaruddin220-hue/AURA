@@ -19,7 +19,7 @@ export interface StrategicDashboardData {
     id: string;
     label: string;
     value: string;
-    changePct: number;
+    changePct: number | null;
     trend: 'up' | 'down' | 'neutral';
     subtext: string;
     hasComparison: boolean;
@@ -60,10 +60,10 @@ export interface AnalyticalDashboardData {
   correlationMetrics: {
     xVar: string;
     yVar: string;
-    correlationCoefficient: number;
-    rSquared: number;
-    slope: number;
-    strength: 'STRONG' | 'MODERATE' | 'WEAK';
+    correlationCoefficient: number | null;
+    rSquared: number | null;
+    slope: number | null;
+    strength: 'STRONG' | 'MODERATE' | 'WEAK' | 'UNAVAILABLE';
   };
   scatterPoints: {
     x: number;
@@ -86,21 +86,21 @@ export interface AnalyticalDashboardData {
     matrix: { row: string; col: string; value: number; intensity: number }[];
   };
   statisticalSummary: {
-    mean: number;
-    median: number;
-    stdDev: number;
+    mean: number | null;
+    median: number | null;
+    stdDev: number | null;
     skewness: string;
     iqrOutlierCount: number;
   };
 }
 
 export interface TacticalDashboardData {
-  categoryVolumes: { category: string; value: number; sharePct: number }[];
+  categoryVolumes: { category: string; value: number; sharePct?: number }[];
   periodChanges: {
     metric: string;
     priorPeriod: string;
     currentPeriod: string;
-    deltaPct: number;
+    deltaPct: number | null;
     favorable: boolean;
   }[];
 }
@@ -145,11 +145,25 @@ export function computeDashboardEngine(
 
   const revTrend = effectiveDateCol && revenueCol
     ? computeCalendarTimeIntelligence(rows, revenueCol, effectiveDateCol, 'AUTO')
-    : { percentageChange: 0, direction: 'neutral' as const, currentPeriodLabel: 'Total', comparisonPeriodLabel: 'Baseline' };
+    : {
+        percentageChange: null,
+        signedPercentageChange: null,
+        direction: 'neutral' as const,
+        currentPeriodLabel: 'Total',
+        comparisonPeriodLabel: 'Baseline',
+        hasSufficientData: false,
+      };
 
   const profitTrend = effectiveDateCol && profitCol
     ? computeCalendarTimeIntelligence(rows, profitCol, effectiveDateCol, 'AUTO')
-    : { percentageChange: 0, direction: 'neutral' as const, currentPeriodLabel: 'Total', comparisonPeriodLabel: 'Baseline' };
+    : {
+        percentageChange: null,
+        signedPercentageChange: null,
+        direction: 'neutral' as const,
+        currentPeriodLabel: 'Total',
+        comparisonPeriodLabel: 'Baseline',
+        hasSufficientData: false,
+      };
 
   // Report measured cell completeness, not a synthetic business-health score.
   const cellCount = count * cols.length;
@@ -244,16 +258,16 @@ export function computeDashboardEngine(
         id: 'skpi-rev',
         label: revenueCol ? `Total ${revenueCol}` : 'Total Records',
         value: revenueCol ? totalRevenue.toLocaleString(undefined, { maximumFractionDigits: 2 }) : count.toLocaleString(),
-        changePct: revTrend.percentageChange,
+        changePct: revTrend.signedPercentageChange ?? revTrend.percentageChange,
         trend: revTrend.direction,
         subtext: effectiveDateCol ? `${revTrend.comparisonPeriodLabel} -> ${revTrend.currentPeriodLabel}` : 'Dataset Baseline',
-        hasComparison: Boolean(effectiveDateCol && revenueCol && revTrend.comparisonPeriodLabel !== 'Baseline'),
+        hasComparison: Boolean(effectiveDateCol && revenueCol && revTrend.hasSufficientData && revTrend.percentageChange !== null),
       },
       {
         id: 'skpi-margin',
         label: profitCol && revenueCol ? 'Profit Margin %' : 'Profit Margin',
         value: profitCol && revenueCol && totalRevenue !== 0 ? `${(grossMargin * 100).toFixed(1)}%` : '—',
-        changePct: 0,
+        changePct: null,
         trend: 'neutral',
         subtext: profitCol && revenueCol ? `Computed: SUM(${profitCol}) / SUM(${revenueCol})` : 'Map revenue and profit columns to calculate',
         hasComparison: false,
@@ -262,7 +276,7 @@ export function computeDashboardEngine(
         id: 'skpi-records',
         label: 'Validated Records',
         value: count.toLocaleString(),
-        changePct: 0,
+        changePct: null,
         trend: 'neutral',
         subtext: 'Dataset row count; duplicates are retained unless removed',
         hasComparison: false,
@@ -335,8 +349,7 @@ export function computeDashboardEngine(
   const numericCols = cols.filter((col) => {
     let numCount = 0;
     for (let i = 0; i < Math.min(rows.length, 30); i++) {
-      const v = rows[i][col];
-      if (typeof v === 'number' || (!isNaN(Number(v)) && v !== null && v !== '')) {
+      if (parseNumericOrNull(rows[i][col]) !== null) {
         numCount++;
       }
     }
@@ -349,22 +362,25 @@ export function computeDashboardEngine(
   // Run full-dataset statistical bivariate analysis (NO 250-row truncation)
   const bivariate = computeBivariateAnalysis(rows, xColName, yColName, primaryCatCol, regionCol);
 
-  // Compute univariate statistics on primary measure
-  const primaryMeasureVals = rows.map((r) => Number(r[xColName])).filter((v) => !isNaN(v));
+  // Compute univariate statistics on primary measure using canonical parser
+  const primaryMeasureVals = rows
+    .map((r) => parseNumericOrNull(r[xColName]))
+    .filter((v): v is number => v !== null);
   const univarStats = computeUnivariateStatistics(primaryMeasureVals);
 
   // 2D Heatmap across Category vs Region (or another dimension)
   const secDimCol = regionCol || cols.find((c) => c !== primaryCatCol && (c.toLowerCase().includes('region') || c.toLowerCase().includes('segment') || c.toLowerCase().includes('type'))) || primaryCatCol;
-  const topRows = Array.from(new Set(rows.map((r) => String(r[primaryCatCol] || 'Unassigned')))).slice(0, 5);
-  const topCols = Array.from(new Set(rows.map((r) => String(r[secDimCol] || 'Unassigned')))).slice(0, 5);
+  const topRows = Array.from(new Set(rows.map((r) => String(r[primaryCatCol] ?? 'Unassigned')))).slice(0, 5);
+  const topCols = Array.from(new Set(rows.map((r) => String(r[secDimCol] ?? 'Unassigned')))).slice(0, 5);
 
   const heatMatrixMap = new Map<string, number>();
   for (const r of rows) {
-    const rowKey = String(r[primaryCatCol] || 'Unassigned');
-    const colKey = String(r[secDimCol] || 'Unassigned');
+    const rowKey = String(r[primaryCatCol] ?? 'Unassigned');
+    const colKey = String(r[secDimCol] ?? 'Unassigned');
     if (topRows.includes(rowKey) && topCols.includes(colKey)) {
       const mapKey = `${rowKey}:::${colKey}`;
-      const val = revenueCol ? Number(r[revenueCol]) || 0 : 1;
+      const val = revenueCol ? parseNumericOrNull(r[revenueCol]) : 1;
+      if (val === null) continue;
       heatMatrixMap.set(mapKey, (heatMatrixMap.get(mapKey) || 0) + val);
     }
   }
@@ -387,6 +403,11 @@ export function computeDashboardEngine(
     });
   });
 
+  const skewDisplay =
+    univarStats.skewness === null || univarStats.skewness === undefined
+      ? 'Unavailable'
+      : `${univarStats.skewness > 0.5 ? 'Right-skewed' : univarStats.skewness < -0.5 ? 'Left-skewed' : 'Symmetric'} (${univarStats.skewness})`;
+
   const analyticalData: AnalyticalDashboardData = {
     correlationMetrics: {
       xVar: xColName,
@@ -394,7 +415,14 @@ export function computeDashboardEngine(
       correlationCoefficient: bivariate.pearsonCorrelation,
       rSquared: bivariate.rSquared,
       slope: bivariate.slope,
-      strength: bivariate.strength === 'STRONG' ? 'STRONG' : bivariate.strength === 'MODERATE' ? 'MODERATE' : 'WEAK',
+      strength:
+        bivariate.pearsonCorrelation === null
+          ? 'UNAVAILABLE'
+          : bivariate.strength === 'STRONG'
+          ? 'STRONG'
+          : bivariate.strength === 'MODERATE'
+          ? 'MODERATE'
+          : 'WEAK',
     },
     scatterPoints: bivariate.scatterPoints.map((p) => ({
       x: p.x,
@@ -412,34 +440,36 @@ export function computeDashboardEngine(
       matrix: heatMatrix,
     },
     statisticalSummary: {
-      mean: Math.round(univarStats.mean),
-      median: Math.round(univarStats.median),
-      stdDev: Math.round(univarStats.stdDev),
-      skewness: `${univarStats.skewness > 0.5 ? 'Right-skewed' : univarStats.skewness < -0.5 ? 'Left-skewed' : 'Symmetric'} (${univarStats.skewness})`,
+      mean: univarStats.mean !== null ? Math.round(univarStats.mean) : null,
+      median: univarStats.median !== null ? Math.round(univarStats.median) : null,
+      stdDev: univarStats.stdDev !== null ? Math.round(univarStats.stdDev) : null,
+      skewness: skewDisplay,
       iqrOutlierCount: bivariate.outliersCount,
     },
   };
 
   // 4. TACTICAL DASHBOARD DATA
+  const hasNegDim = sortedDims.some((d) => d.value < 0);
+  const canShareTactical = !hasNegDim && totalCatVal > 0;
   const tacticalData: TacticalDashboardData = {
     categoryVolumes: sortedDims.slice(0, 10).map((d) => ({
       category: d.name,
       value: d.value,
-      sharePct: totalCatVal !== 0 ? Number(((d.value / totalCatVal) * 100).toFixed(1)) : 0,
+      ...(canShareTactical ? { sharePct: Number(((d.value / totalCatVal) * 100).toFixed(1)) } : {}),
     })),
     periodChanges: effectiveDateCol ? [
       ...(revenueCol ? [{
         metric: revenueCol,
         priorPeriod: revTrend.comparisonPeriodLabel,
         currentPeriod: revTrend.currentPeriodLabel,
-        deltaPct: revTrend.percentageChange,
+        deltaPct: revTrend.signedPercentageChange ?? revTrend.percentageChange,
         favorable: revTrend.direction === 'up',
       }] : []),
       ...(profitCol ? [{
         metric: profitCol,
         priorPeriod: profitTrend.comparisonPeriodLabel,
         currentPeriod: profitTrend.currentPeriodLabel,
-        deltaPct: profitTrend.percentageChange,
+        deltaPct: profitTrend.signedPercentageChange ?? profitTrend.percentageChange,
         favorable: profitTrend.direction === 'up',
       }] : []),
     ].filter((comparison) => comparison.priorPeriod !== 'Baseline') : [],

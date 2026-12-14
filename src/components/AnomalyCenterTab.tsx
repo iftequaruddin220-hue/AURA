@@ -16,9 +16,10 @@ import {
 } from 'lucide-react';
 import { DatasetState, AnomalyRecord, AlertRule, AnomalyStatus } from '../types';
 import {
-  detectDatasetAnomalies,
+  detectDatasetAnomaliesWithCoverage,
   getDefaultAlertRules,
   evaluateAlertRules,
+  type AnomalyScanResult,
 } from '../lib/anomalyAlertEngine';
 import { formatSmartNumber } from '../lib/dashboardVisualEngine';
 
@@ -30,9 +31,10 @@ export const AnomalyCenterTab: React.FC<AnomalyCenterTabProps> = ({ dataset }) =
   const { cleanedRows = [], columnProfiles = [], semanticMetrics = [] } = dataset;
 
   const [activeSubTab, setActiveSubTab] = useState<'anomalies' | 'alerts'>('anomalies');
-  const [anomalies, setAnomalies] = useState<AnomalyRecord[]>(() =>
-    detectDatasetAnomalies(cleanedRows, columnProfiles)
+  const [scanResult, setScanResult] = useState<AnomalyScanResult>(() =>
+    detectDatasetAnomaliesWithCoverage(cleanedRows, columnProfiles)
   );
+  const [anomalies, setAnomalies] = useState<AnomalyRecord[]>(() => scanResult.anomalies);
   const [selectedAnomaly, setSelectedAnomaly] = useState<AnomalyRecord | null>(null);
 
   const [alertRules, setAlertRules] = useState<AlertRule[]>(() =>
@@ -52,7 +54,9 @@ export const AnomalyCenterTab: React.FC<AnomalyCenterTabProps> = ({ dataset }) =
   });
 
   useEffect(() => {
-    setAnomalies(detectDatasetAnomalies(cleanedRows, columnProfiles));
+    const nextScan = detectDatasetAnomaliesWithCoverage(cleanedRows, columnProfiles);
+    setScanResult(nextScan);
+    setAnomalies(nextScan.anomalies);
     setAlertRules(getDefaultAlertRules(semanticMetrics));
     setSelectedAnomaly(null);
   }, [dataset.id, cleanedRows, columnProfiles, semanticMetrics]);
@@ -93,7 +97,7 @@ export const AnomalyCenterTab: React.FC<AnomalyCenterTabProps> = ({ dataset }) =
       name: newRule.name || 'Custom Rule',
       metric: newRule.metric || 'Sales',
       condition: (newRule.condition as any) || 'PERCENT_DROP',
-      threshold: Number(newRule.threshold) || 10,
+      threshold: Number.isFinite(Number(newRule.threshold)) ? Number(newRule.threshold) : 10,
       severity: (newRule.severity as any) || 'WARNING',
       isActive: true,
       status: 'HEALTHY',
@@ -164,6 +168,18 @@ export const AnomalyCenterTab: React.FC<AnomalyCenterTabProps> = ({ dataset }) =
       {activeSubTab === 'anomalies' ? (
         /* VIEW 1: Anomalies Catalog & Investigation Drawer */
         <div className="bg-white border border-[#1a1a1a]">
+          {/* Scan Coverage Strip */}
+          <div className="px-4 py-2.5 bg-[#fcfbf9] border-b border-[#e2e1de] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-space text-[#1a1a1a]/70">
+            <span>
+              Scan Coverage: <strong>{scanResult.testedColumns.length}</strong> numeric column(s) tested (threshold |Z| &ge; {scanResult.threshold})
+              {scanResult.skippedColumns.length > 0 ? ` • ${scanResult.skippedColumns.length} skipped` : ''}
+            </span>
+            <span>
+              {scanResult.truncated
+                ? `Showing top ${scanResult.anomalies.length} of ${scanResult.totalDetectedCount} detected statistical outliers`
+                : `${scanResult.totalDetectedCount} outlier(s) detected (requires domain review)`}
+            </span>
+          </div>
           {/* Filter and Search Bar */}
           <div className="p-4 bg-[#f8f7f4] border-b border-[#e2e1de] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs font-mono-space">
             <div className="flex items-center space-x-2 flex-1 w-full relative">
@@ -381,9 +397,9 @@ export const AnomalyCenterTab: React.FC<AnomalyCenterTabProps> = ({ dataset }) =
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#1a1a1a]/50">Statistical Confidence:</span>
+                  <span className="text-[#1a1a1a]/50">Heuristic Severity Score:</span>
                   <span className="font-bold text-[#248a3d]">
-                    {(selectedAnomaly.confidence * 100).toFixed(0)}% Confidence
+                    {((selectedAnomaly.severityScore ?? selectedAnomaly.confidence) * 100).toFixed(0)}% (non-probabilistic)
                   </span>
                 </div>
                 <div className="flex justify-between">

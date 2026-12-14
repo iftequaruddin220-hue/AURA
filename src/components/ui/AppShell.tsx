@@ -305,7 +305,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                   aria-label="Active dataset"
                   value={activeDatasetIndex}
                   onChange={(e) => onSelectDataset(Number(e.target.value))}
-                  className="text-xs font-medium text-[#111827] bg-[#F9FAFB] border border-[#E4E7EC] rounded-lg px-2.5 py-1.5 max-w-[180px] sm:max-w-[220px] truncate cursor-pointer tabular-nums"
+                  className="text-xs font-medium text-[#111827] bg-[#F9FAFB] border border-[#E4E7EC] rounded-lg px-2 py-1.5 w-full max-w-[140px] sm:max-w-[220px] truncate cursor-pointer tabular-nums"
                 >
                   {datasets.map((ds, idx) => (
                     <option key={ds.id || `${ds.filename}-${idx}`} value={idx}>

@@ -40,12 +40,14 @@ export const MatrixTableVisual: React.FC<MatrixTableVisualProps> = ({
     }
 
     list = [...list].sort((a, b) => {
-      let vA = a[sortCol];
-      let vB = b[sortCol];
-      if (typeof vA === 'string') {
-        return sortAsc ? (vA as string).localeCompare(vB as string) : (vB as string).localeCompare(vA as string);
+      const vA = a[sortCol];
+      const vB = b[sortCol];
+      if (typeof vA === 'string' && typeof vB === 'string') {
+        return sortAsc ? vA.localeCompare(vB) : vB.localeCompare(vA);
       }
-      return sortAsc ? Number(vA || 0) - Number(vB || 0) : Number(vB || 0) - Number(vA || 0);
+      const numA = typeof vA === 'number' && Number.isFinite(vA) ? vA : -Infinity;
+      const numB = typeof vB === 'number' && Number.isFinite(vB) ? vB : -Infinity;
+      return sortAsc ? numA - numB : numB - numA;
     });
 
     return list;
@@ -57,6 +59,7 @@ export const MatrixTableVisual: React.FC<MatrixTableVisualProps> = ({
   const totalValSum = useMemo(() => {
     return data.reduce((s, d) => s + d.value, 0);
   }, [data]);
+  const hasShares = useMemo(() => data.some((d) => d.sharePct !== undefined), [data]);
 
   const handleSort = (col: 'name' | 'value' | 'secondaryValue' | 'sharePct') => {
     if (sortCol === col) {
@@ -72,8 +75,8 @@ export const MatrixTableVisual: React.FC<MatrixTableVisualProps> = ({
     const rows = processedData.map((d) => [
       `"${d.name.replace(/"/g, '""')}"`,
       d.value,
-      d.secondaryValue || 0,
-      `${d.sharePct || 0}%`,
+      d.secondaryValue !== undefined ? d.secondaryValue : '',
+      d.sharePct !== undefined ? `${d.sharePct}%` : 'N/A',
       d.count,
     ]);
     const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
@@ -251,7 +254,7 @@ export const MatrixTableVisual: React.FC<MatrixTableVisualProps> = ({
               <td className="py-2 px-3">Total ({processedData.length} items)</td>
               <td className="py-2 px-3 text-right">{formatSmartNumber(totalValSum, true)}</td>
               {secondaryMetricLabel && <td className="py-2 px-3 text-right">-</td>}
-              <td className="py-2 px-3 text-right">100.0%</td>
+              <td className="py-2 px-3 text-right">{hasShares ? '100.0%' : '—'}</td>
               <td className="py-2 px-3"></td>
             </tr>
           </tfoot>

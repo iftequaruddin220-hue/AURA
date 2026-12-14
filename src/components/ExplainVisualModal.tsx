@@ -6,8 +6,8 @@ export interface VisualExplainerData {
   metricLabel: string;
   dimensionLabel: string;
   totalVolume: string;
-  topContributor: { name: string; sharePct: number; value: string };
-  periodGrowth?: { deltaPct: number; direction: 'up' | 'down' | 'flat' };
+  topContributor: { name: string; sharePct?: number; value: string };
+  periodGrowth?: { deltaPct: number | null; direction: 'up' | 'down' | 'flat' };
   anomaliesDetected?: string;
   narrative: string;
 }
@@ -60,7 +60,9 @@ export const ExplainVisualModal: React.FC<ExplainVisualModalProps> = ({ isOpen, 
               <span className="font-mono-space text-base font-bold text-[#1a1a1a] mt-0.5 block truncate">
                 {data.topContributor.name}
               </span>
-              <span className="meta text-[#248a3d] font-semibold">{data.topContributor.sharePct}% of total</span>
+              <span className="meta text-[#248a3d] font-semibold">
+                {data.topContributor.sharePct !== undefined ? `${data.topContributor.sharePct}% of total` : data.topContributor.value}
+              </span>
             </div>
 
             <div>
@@ -74,7 +76,11 @@ export const ExplainVisualModal: React.FC<ExplainVisualModalProps> = ({ isOpen, 
                     : 'text-[#1a1a1a]'
                 }`}
               >
-                {data.periodGrowth ? `${data.periodGrowth.deltaPct >= 0 ? '+' : ''}${data.periodGrowth.deltaPct}%` : 'Stable'}
+                {data.periodGrowth
+                  ? data.periodGrowth.deltaPct !== null && Number.isFinite(data.periodGrowth.deltaPct)
+                    ? `${data.periodGrowth.deltaPct >= 0 ? '+' : ''}${data.periodGrowth.deltaPct}%`
+                    : 'N/A (0 baseline)'
+                  : 'Stable'}
               </span>
               <span className="meta text-[#1a1a1a]/40">Variance trend</span>
             </div>

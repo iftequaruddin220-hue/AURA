@@ -36,6 +36,7 @@ export const ScenarioStudioTab: React.FC<ScenarioStudioTabProps> = ({ dataset })
     volumeChangePct: 0,
     costInflationPct: 0,
     churnRatePct: 0,
+    fixedCostShare: 0.3,
   });
 
   const [activePreset, setActivePreset] = useState<'BASE' | 'OPTIMISTIC' | 'CONSERVATIVE' | 'CUSTOM'>('BASE');
@@ -44,12 +45,13 @@ export const ScenarioStudioTab: React.FC<ScenarioStudioTabProps> = ({ dataset })
 
   const applyPreset = (preset: 'BASE' | 'OPTIMISTIC' | 'CONSERVATIVE') => {
     setActivePreset(preset);
+    const currentFixed = params.fixedCostShare ?? 0.3;
     if (preset === 'BASE') {
-      setParams({ priceChangePct: 0, volumeChangePct: 0, costInflationPct: 0, churnRatePct: 0 });
+      setParams({ priceChangePct: 0, volumeChangePct: 0, costInflationPct: 0, churnRatePct: 0, fixedCostShare: currentFixed });
     } else if (preset === 'OPTIMISTIC') {
-      setParams({ priceChangePct: 5, volumeChangePct: 15, costInflationPct: -3, churnRatePct: 2 });
+      setParams({ priceChangePct: 5, volumeChangePct: 15, costInflationPct: -3, churnRatePct: 2, fixedCostShare: currentFixed });
     } else if (preset === 'CONSERVATIVE') {
-      setParams({ priceChangePct: 0, volumeChangePct: -10, costInflationPct: 8, churnRatePct: 6 });
+      setParams({ priceChangePct: 0, volumeChangePct: -10, costInflationPct: 8, churnRatePct: 6, fixedCostShare: currentFixed });
     }
   };
 
@@ -117,7 +119,7 @@ export const ScenarioStudioTab: React.FC<ScenarioStudioTabProps> = ({ dataset })
         </div>
 
         {/* Sliders Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-6 mt-6 text-xs font-mono-space">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mt-6 text-xs font-mono-space">
           {/* Price Change */}
           <div className="bg-[#fcfbf9] border border-[#e2e1de] p-4 space-y-2">
             <div className="flex justify-between font-bold">
@@ -213,6 +215,30 @@ export const ScenarioStudioTab: React.FC<ScenarioStudioTabProps> = ({ dataset })
               <span>25%</span>
             </div>
           </div>
+
+          {/* Fixed Cost Share */}
+          <div className="bg-[#fcfbf9] border border-[#e2e1de] p-4 space-y-2">
+            <div className="flex justify-between font-bold">
+              <span>Fixed Cost Share:</span>
+              <span className="text-[#1a1a1a]">
+                {Math.round((params.fixedCostShare ?? 0.3) * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="80"
+              step="5"
+              value={Math.round((params.fixedCostShare ?? 0.3) * 100)}
+              onChange={(e) => handleSliderChange('fixedCostShare', Number(e.target.value) / 100)}
+              className="w-full accent-[#1a1a1a] cursor-pointer"
+            />
+            <div className="flex justify-between text-[10px] text-[#1a1a1a]/40">
+              <span>0% (All Var)</span>
+              <span>30%</span>
+              <span>80%</span>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -238,7 +264,7 @@ export const ScenarioStudioTab: React.FC<ScenarioStudioTabProps> = ({ dataset })
             <div className="pt-2 border-t border-[#e2e1de] flex justify-between font-bold">
               <span>Net Revenue Delta:</span>
               <span className={result.revenueVariance >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}>
-                {result.revenueVariance >= 0 ? '+' : ''}{result.formatted.revVar} ({result.revenueVariancePct >= 0 ? '+' : ''}{result.revenueVariancePct.toFixed(1)}%)
+                {result.formatted.revVar}
               </span>
             </div>
           </div>
@@ -263,7 +289,7 @@ export const ScenarioStudioTab: React.FC<ScenarioStudioTabProps> = ({ dataset })
             <div className="pt-2 border-t border-[#e2e1de] flex justify-between font-bold">
               <span>Net Profit Delta:</span>
               <span className={result.profitVariance >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}>
-                {result.profitVariance >= 0 ? '+' : ''}{result.formatted.profVar} ({result.profitVariancePct >= 0 ? '+' : ''}{result.profitVariancePct.toFixed(1)}%)
+                {result.formatted.profVar}
               </span>
             </div>
           </div>
@@ -289,21 +315,29 @@ export const ScenarioStudioTab: React.FC<ScenarioStudioTabProps> = ({ dataset })
             </div>
             <div className="pt-2 border-t border-[#e2e1de] flex justify-between font-bold">
               <span>Net Margin Shift:</span>
-              <span className={result.marginVariancePct >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}>
-                {result.marginVariancePct >= 0 ? '+' : ''}{result.marginVariancePct.toFixed(1)}% pts
+              <span className={result.marginChangePercentagePoints >= 0 ? 'text-[#248a3d]' : 'text-rose-700'}>
+                {result.marginChangePercentagePoints >= 0 ? '+' : ''}{result.marginChangePercentagePoints.toFixed(1)}% pts
               </span>
             </div>
           </div>
         </div>
       </div>
-      <div className="text-[10px] font-mono-space text-[#1a1a1a]/55">Computed from {result.rowsIncluded.toLocaleString()} complete rows; {result.rowsExcluded.toLocaleString()} rows with missing or invalid measures were excluded. Currency units follow the source data.</div>
+      <div className="text-[10px] font-mono-space text-[#1a1a1a]/60 space-y-1 bg-[#fcfbf9] border border-[#e2e1de] p-3">
+        <div className="font-bold text-[#1a1a1a]">{result.resultLabel}</div>
+        <div>Computed from {result.rowsIncluded.toLocaleString()} complete rows; {result.rowsExcluded.toLocaleString()} rows with missing or invalid measures were excluded.</div>
+        <ul className="list-disc pl-4 space-y-0.5">
+          {result.assumptions.map((assumption, idx) => (
+            <li key={idx}>{assumption}</li>
+          ))}
+        </ul>
+      </div>
       </>}
 
       {/* Governance Audit Label */}
       <div className="bg-[#f8f7f4] border border-[#e2e1de] p-4 text-xs font-mono-space flex items-center justify-between">
         <div className="flex items-center space-x-2 text-[#1a1a1a]">
           <CheckCircle2 className="w-4 h-4 text-[#248a3d]" />
-          <span>Local scenario formula using user-supplied assumptions; no live market inputs or forecast guarantee.</span>
+          <span>{result.resultLabel}</span>
         </div>
         <button
           onClick={() => applyPreset('BASE')}

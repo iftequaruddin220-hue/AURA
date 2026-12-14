@@ -1,6 +1,7 @@
 import type { RawRow } from '../../types';
 import type { AggregationType } from '../../components/dashboard/types';
 import { formatMonthKey, parseDateDeterministic } from '../calendarEngine';
+import { isCellMissing, computePeriodChangePct } from '../analyticalContract';
 import {
   type DatasetSemanticProfile,
   type SemanticColumn,
@@ -43,7 +44,7 @@ export interface RankedBucket {
   name: string;
   value: number;
   formattedValue: string;
-  sharePct: number;
+  sharePct?: number;
   count: number;
   isOther?: boolean;
 }
@@ -51,7 +52,7 @@ export interface RankedBucket {
 export interface TimePeriodPoint {
   periodKey: string; // YYYY-MM (chronological multi-year safe)
   label: string; // e.g. Jan 2024
-  shortLabel: string; // e.g. Jan 24
+  shortLabel: string; // e.g. Jan '24
   value: number;
   formattedValue: string;
   count: number;
@@ -84,7 +85,8 @@ export function formatMonthPeriodLabel(monthKey: string): { label: string; short
 }
 
 /**
- * Formats numbers honestly: ONLY prefixes a currency symbol when explicitly provided by metadata.
+ * Formats numbers honestly: ONLY prefixes a currency symbol when explicitly provided by metadata
+ * and NEVER uses magnitude heuristics to guess ratio vs percentage-points.
  */
 export function formatFactNumber(
   value: number,
@@ -92,15 +94,23 @@ export function formatFactNumber(
     currencySymbol?: string;
     unit?: string;
     isPercent?: boolean;
+    percentScale?: 'ratio' | 'points';
     compact?: boolean;
     decimals?: number;
   } = {}
 ): string {
   if (!Number.isFinite(value)) return '—';
-  const { currencySymbol = '', unit = '', isPercent = false, compact = true, decimals = 1 } = options;
+  const {
+    currencySymbol = '',
+    unit = '',
+    isPercent = false,
+    percentScale = 'points',
+    compact = true,
+    decimals = 1,
+  } = options;
 
   if (isPercent || unit === '%') {
-    const pctVal = Math.abs(value) <= 1 ? value * 100 : value;
+    const pctVal = percentScale === 'ratio' ? value * 100 : value;
     return `${pctVal.toFixed(decimals)}%`;
   }
 
@@ -236,8 +246,10 @@ function computeCalendarPeriodComparison(
     };
   }
 
-  const delta = latestPoint.value - priorPoint.value;
-  if (priorPoint.value === 0) {
+  const pctResult = computePeriodChangePct(latestPoint.value, priorPoint.value);
+  const delta = pctResult.absDiff ?? latestPoint.value - priorPoint.value;
+
+  if (pctResult.status === 'UNDEFINED_ZERO_BASELINE' || priorPoint.value === 0) {
     return {
       sparkline,
       series,
@@ -247,15 +259,15 @@ function computeCalendarPeriodComparison(
         priorValue: 0,
         currentValue: latestPoint.value,
         delta,
-        deltaPct: latestPoint.value === 0 ? 0 : null,
-        direction: 'neutral',
-        isValid: latestPoint.value === 0,
-        reason: `Prior period (${priorPoint.label}) baseline is zero.`,
+        deltaPct: null,
+        direction: delta > 0 ? 'up' : delta < 0 ? 'down' : 'neutral',
+        isValid: false,
+        reason: `Prior period (${priorPoint.label}) baseline is zero; percentage change is undefined.`,
       },
     };
   }
 
-  const deltaPct = Number(((delta / Math.abs(priorPoint.value)) * 100).toFixed(1));
+  const deltaPct = Number((pctResult.signedPctChange ?? 0).toFixed(1));
   return {
     sparkline,
     series,
@@ -266,7 +278,7 @@ function computeCalendarPeriodComparison(
       currentValue: latestPoint.value,
       delta,
       deltaPct,
-      direction: deltaPct > 0 ? 'up' : deltaPct < 0 ? 'down' : 'neutral',
+      direction: delta > 0 ? 'up' : delta < 0 ? 'down' : 'neutral',
       isValid: true,
     },
   };
@@ -274,7 +286,8 @@ function computeCalendarPeriodComparison(
 
 /**
  * Computes full-denominator ranked breakdown for a dimension column.
- * Always computes sharePct against ALL categories, grouping tail into "Other" when capped.
+ * Computes part-to-whole sharePct ONLY for additive positive measures (SUM/COUNT)
+ * with positive grandTotal; omits sharePct for AVG/MIN/MAX/signed breakdowns (AUR-018).
  */
 export function computeRankedBreakdown(
   rows: RawRow[],
@@ -287,6 +300,7 @@ export function computeRankedBreakdown(
     currencySymbol?: string;
     unit?: string;
     isPercent?: boolean;
+    percentScale?: 'ratio' | 'points';
   } = {}
 ): { buckets: RankedBucket[]; allOrderedKeys: string[]; grandTotal: number } {
   const maxVisible = options.maxVisible ?? 5;
@@ -296,8 +310,11 @@ export function computeRankedBreakdown(
   const groupCounts = new Map<string, number>();
 
   for (const row of rows) {
-    const rawKey = String(row[dimensionCol] ?? '').trim();
-    const key = rawKey || 'Unspecified';
+    const rawCell = row[dimensionCol];
+    const key = isCellMissing(rawCell)
+      ? 'Unspecified'
+      : String(typeof rawCell === 'number' && Object.is(rawCell, -0) ? 0 : rawCell).trim();
+
     groupCounts.set(key, (groupCounts.get(key) || 0) + 1);
     if (isCount) {
       if (!groupValues.has(key)) groupValues.set(key, []);
@@ -321,7 +338,9 @@ export function computeRankedBreakdown(
 
   const allOrderedKeys = rawItems.map((item) => item.name);
   const grandTotal = rawItems.reduce((sum, item) => sum + item.value, 0);
-  const denom = Math.abs(grandTotal) > 0 ? grandTotal : 0;
+  const isAdditive = isCount || aggregation === 'SUM';
+  const hasNegative = rawItems.some((item) => item.value < 0);
+  const canComputeShares = isAdditive && !hasNegative && grandTotal > 0;
 
   const toBucket = (item: { name: string; value: number; count: number; isOther?: boolean }): RankedBucket => ({
     name: item.name,
@@ -330,8 +349,9 @@ export function computeRankedBreakdown(
       currencySymbol: options.currencySymbol,
       unit: options.unit,
       isPercent: options.isPercent,
+      percentScale: options.percentScale,
     }),
-    sharePct: denom !== 0 ? Number(((item.value / denom) * 100).toFixed(1)) : 0,
+    sharePct: canComputeShares ? Number(((item.value / grandTotal) * 100).toFixed(1)) : undefined,
     count: item.count,
     isOther: item.isOther,
   });
@@ -344,7 +364,7 @@ export function computeRankedBreakdown(
     };
   }
 
-  if (includeOtherBucket && aggregation !== 'AVG' && aggregation !== 'MIN' && aggregation !== 'MAX') {
+  if (includeOtherBucket && canComputeShares) {
     const visibleCount = Math.max(1, maxVisible - 1);
     const head = rawItems.slice(0, visibleCount);
     const tail = rawItems.slice(visibleCount);
@@ -393,12 +413,29 @@ export function buildDashboardFacts(
 
   let primaryPeriodSeries: TimePeriodPoint[] = [];
 
-  // 1. Measure facts (strictly unique columns, never summing IDs or ratios)
+  // 1. Measure facts (strictly unique columns, never summing IDs, ratios, or mixed currencies)
   for (const colName of profile.measureCols.slice(0, 6)) {
     if (seenFactCols.has(colName)) continue;
     const meta = colMap.get(colName);
     if (!meta || meta.role === 'id') continue;
     seenFactCols.add(colName);
+
+    if (meta.hasMixedCurrencies) {
+      facts.push({
+        id: `fact_measure_${colName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+        label: meta.label,
+        metricCol: colName,
+        aggregation: 'COUNT',
+        value: 0,
+        formattedValue: 'Mixed currencies (FX required)',
+        rowCount: activeRows.length,
+        validValueCount: meta.validNumericCount,
+        filterContext: filterSummary,
+        formula: `BLOCKED(${colName}: mixed currencies ${meta.currencies?.join(', ')})`,
+        limitation: `Multiple currencies (${meta.currencies?.join(', ')}) require FX conversion before aggregating.`,
+      });
+      continue;
+    }
 
     const agg: AggregationType = meta.isAdditive ? 'SUM' : 'AVG';
     const numericVals: number[] = [];
@@ -409,11 +446,15 @@ export function buildDashboardFacts(
 
     const value = aggregateNumericList(numericVals, agg);
     const isPercent = meta.unit === '%' || meta.role === 'ratio';
-    const formattedValue = formatFactNumber(value, {
-      currencySymbol: meta.currencySymbol,
-      unit: meta.unit,
-      isPercent: meta.unit === '%',
-    });
+    const formattedValue =
+      numericVals.length === 0
+        ? '—'
+        : formatFactNumber(value, {
+            currencySymbol: meta.currencySymbol,
+            unit: meta.unit,
+            isPercent: meta.unit === '%',
+            percentScale: meta.percentScale,
+          });
 
     const temporal = profile.primaryDateCol
       ? computeCalendarPeriodComparison(activeRows, profile.primaryDateCol, colName, agg, false)
@@ -426,6 +467,7 @@ export function buildDashboardFacts(
           currencySymbol: meta.currencySymbol,
           unit: meta.unit,
           isPercent: meta.unit === '%',
+          percentScale: meta.percentScale,
         }),
       }));
     }
@@ -515,7 +557,7 @@ export function buildDashboardFacts(
     limitation: 'Measures populated cells only, not business performance.',
   });
 
-  // 4. Primary Entity Breakdown (full denominator + Other bucket)
+  // 4. Primary Entity Breakdown (full denominator + Other bucket only when additive & non-negative)
   let topEntityBreakdown: RankedBucket[] = [];
   let allEntitiesOrdered: string[] = [];
   if (profile.primaryEntityCol) {
@@ -524,7 +566,7 @@ export function buildDashboardFacts(
     const breakdown = computeRankedBreakdown(
       activeRows,
       profile.primaryEntityCol,
-      primaryMeta?.name,
+      primaryMeta?.hasMixedCurrencies ? undefined : primaryMeta?.name,
       agg,
       {
         maxVisible: 5,
@@ -532,6 +574,7 @@ export function buildDashboardFacts(
         currencySymbol: primaryMeta?.currencySymbol,
         unit: primaryMeta?.unit,
         isPercent: primaryMeta?.unit === '%',
+        percentScale: primaryMeta?.percentScale,
       }
     );
     topEntityBreakdown = breakdown.buckets;

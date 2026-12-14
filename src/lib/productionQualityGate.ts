@@ -6,18 +6,22 @@ import {
   QualityGateVerdict,
 } from '../types';
 import { runRootCauseAnalysis } from './rootCauseEngine';
+import { parseInternationalNumber } from './numberParser';
+import { aggregateMetricColumn, computeSafeRatio, isCellMissing } from './analyticalContract';
 
 export interface PlatformReadinessContext {
   isAuthenticated?: boolean;
   coreReady?: boolean;
   aiCapability?: 'AVAILABLE' | 'NOT_CONFIGURED';
+  securityChecksPassed?: boolean;
+  auditWriteReadVerified?: boolean;
 }
 
 /**
  * AURA Quality & Validation Gate
- * Separates measured Dataset Quality, Analytical Validation, and Platform Readiness.
+ * Separates measured Dataset Quality, Analytical Validation, Service Readiness, and Security Assurance.
  * Unverified runtime checks are marked NOT_EVALUATED (never falsely scored as PASS
- * and never hardcoded with stale architectural claims).
+ * from server reachability alone).
  */
 export function evaluateProductionQualityGate(
   dataset: DatasetState,
@@ -44,7 +48,7 @@ export function evaluateProductionQualityGate(
   }
   if (dataset.qualityReport?.duplicateRowCount > 0) {
     dataIssues.push(
-      `Notice: ${dataset.qualityReport.duplicateRowCount} duplicate rows were detected and retained unless explicitly removed.`
+      `Notice: ${dataset.qualityReport.duplicateRowCount} duplicate row(s) were detected and retained unless explicitly removed.`
     );
   }
   const highNullCols = cols.filter((c) => c.nullPercentage > 40);
@@ -57,7 +61,7 @@ export function evaluateProductionQualityGate(
   domains.push({
     domain: 'Data',
     category: 'DATASET_QUALITY',
-    status: rows.length === 0 ? 'BLOCKED' : highNullCols.length > 2 ? 'WARNING' : 'PASS',
+    status: rows.length === 0 ? 'BLOCKED' : highNullCols.length > 0 ? 'WARNING' : 'PASS',
     score: dataScore,
     summary: `${rows.length.toLocaleString()} rows, ${cols.length} columns; ${dataset.qualityReport?.duplicateRowCount || 0} duplicate rows detected.`,
     issues: dataIssues,
@@ -135,7 +139,7 @@ export function evaluateProductionQualityGate(
     issues: metricIssues,
   });
 
-  // 6. Statistics Pillar
+  // 6. Statistics Pillar (Canonical parseInternationalNumber finite variance check)
   const statIssues: string[] = [];
   const zeroVarCols = numCols.filter((c) => {
     if (rows.length < 2) return false;
@@ -143,8 +147,11 @@ export function evaluateProductionQualityGate(
     let max = Number.NEGATIVE_INFINITY;
     let validCount = 0;
     for (const row of rows) {
-      const value = Number(row[c.name]);
-      if (!Number.isFinite(value)) continue;
+      const raw = row[c.name];
+      if (isCellMissing(raw)) continue;
+      const parsed = parseInternationalNumber(raw);
+      if (!parsed.isValid || !Number.isFinite(parsed.value)) continue;
+      const value = Object.is(parsed.value, -0) ? 0 : parsed.value;
       min = Math.min(min, value);
       max = Math.max(max, value);
       validCount++;
@@ -159,7 +166,7 @@ export function evaluateProductionQualityGate(
     category: 'DATASET_QUALITY',
     status: zeroVarCols.length > 0 ? 'WARNING' : 'PASS',
     score: zeroVarCols.length > 0 ? 80 : 100,
-    summary: `Numeric distribution and variance checks computed across ${numCols.length} measure(s).`,
+    summary: `Numeric distribution and variance checks computed across ${numCols.length} measure(s) using canonical parser.`,
     issues: statIssues,
   });
 
@@ -167,7 +174,7 @@ export function evaluateProductionQualityGate(
   // B. ANALYTICAL VALIDATION
   // =========================================================================
 
-  // 7. RCA Reconciliation Pillar
+  // 7. RCA Reconciliation Pillar (Full non-truncated reconciliation)
   const rcaIssues: string[] = [];
   let rcaStatus: QualityGateDomainResult['status'] = 'PASS';
   let rcaScore = 100;
@@ -186,14 +193,15 @@ export function evaluateProductionQualityGate(
     if (rca.status === 'READY') {
       const driverSum = rca.drivers.reduce((s, d) => s + d.varianceSubValue, 0);
       const diff = Math.abs(driverSum - rca.varianceValue);
-      if (diff > 0.1) {
+      const tol = Math.max(1e-4, Math.abs(rca.varianceValue) * 1e-6);
+      if (diff > tol) {
         rcaIssues.push(
-          `Driver sum variance (${driverSum.toFixed(2)}) deviates from net variance (${rca.varianceValue.toFixed(2)}).`
+          `Driver sum variance (${driverSum.toFixed(4)}) deviates from net variance (${rca.varianceValue.toFixed(4)}).`
         );
         rcaStatus = 'WARNING';
         rcaScore = 75;
       } else {
-        rcaSummary = `Reconciled net delta (${rca.varianceValue.toFixed(2)}) across ${rca.drivers.length} segment(s) (${rca.baselinePeriod} vs ${rca.comparisonPeriod}).`;
+        rcaSummary = `Reconciled net delta (${rca.varianceValue.toFixed(2)}) across all ${rca.drivers.length} segment(s) (${rca.baselinePeriod} vs ${rca.comparisonPeriod}).`;
       }
     } else {
       rcaStatus = 'NOT_EVALUATED';
@@ -210,24 +218,55 @@ export function evaluateProductionQualityGate(
     issues: rcaIssues,
   });
 
-  // 8. Calculations (Zero-Denominator Guard Check)
+  // 8. Calculations (Ratio Execution & Zero-Denominator Guard Verification)
   const calcIssues: string[] = [];
   const revCol = cols.find((c) => c.name.toLowerCase().includes('rev') || c.name.toLowerCase().includes('sales'));
-  const profCol = cols.find((c) => c.name.toLowerCase().includes('prof'));
+  const profCol = cols.find(
+    (c) =>
+      c.name.toLowerCase().includes('prof') ||
+      c.name.toLowerCase().includes('cost') ||
+      c.name.toLowerCase().includes('income')
+  );
+  const zeroGuardCheck = computeSafeRatio(100, 0);
+  const zeroGuardOk = zeroGuardCheck.value === null && zeroGuardCheck.status === 'UNDEFINED_ZERO_BASELINE';
+
   let calcStatus: QualityGateDomainResult['status'] = 'NOT_EVALUATED';
   let calcScore = 0;
-  let calcSummary = 'Not evaluated: no revenue/profit ratio pair detected in schema.';
+  let calcSummary = 'Not evaluated: no numerator/denominator ratio pair mapped in schema.';
+
   if (revCol && profCol) {
-    const revSum = rows.reduce((s, r) => s + (Number(r[revCol.name]) || 0), 0);
-    if (revSum === 0) {
-      calcIssues.push(`Denominator sum (${revCol.name}) evaluates to zero; ratio metrics require zero-division guards.`);
+    const revAgg = aggregateMetricColumn(rows, revCol.name, 'SUM');
+    const numAgg = aggregateMetricColumn(rows, profCol.name, 'SUM');
+    const isCostCol = profCol.name.toLowerCase().includes('cost');
+    const numerator =
+      isCostCol && revAgg.value !== null && numAgg.value !== null
+        ? revAgg.value - numAgg.value
+        : numAgg.value;
+    const ratioRes = computeSafeRatio(numerator, revAgg.value);
+
+    if (revAgg.status === 'MIXED_CURRENCY' || numAgg.status === 'MIXED_CURRENCY') {
+      calcStatus = 'BLOCKED';
+      calcScore = 0;
+      calcSummary = `Mixed currency values detected in "${revCol.name}" or "${profCol.name}"; ratio blocked without FX conversion.`;
+      calcIssues.push(calcSummary);
+    } else if (!zeroGuardOk) {
+      calcStatus = 'BLOCKED';
+      calcScore = 0;
+      calcSummary = 'Zero-denominator ratio guard failed self-check.';
+      calcIssues.push(calcSummary);
+    } else if (ratioRes.status === 'UNDEFINED_ZERO_BASELINE') {
       calcStatus = 'WARNING';
       calcScore = 60;
-      calcSummary = `Zero-sum denominator detected in "${revCol.name}".`;
-    } else {
+      calcSummary = `Zero-sum denominator in "${revCol.name}"; canonical ratio returned null (UNDEFINED_ZERO_BASELINE).`;
+      calcIssues.push(calcSummary);
+    } else if (ratioRes.value !== null) {
       calcStatus = 'PASS';
       calcScore = 100;
-      calcSummary = `Verified non-zero denominator (${revCol.name}) for aggregate ratio calculations.`;
+      calcSummary = `Verified canonical ratio (${(ratioRes.value * 100).toFixed(2)}%) and zero-denominator guard on "${profCol.name}" / "${revCol.name}".`;
+    } else {
+      calcStatus = 'NOT_EVALUATED';
+      calcScore = 0;
+      calcSummary = `Not evaluated: ${ratioRes.limitation || 'insufficient valid numeric values.'}`;
     }
   }
   domains.push({
@@ -256,7 +295,7 @@ export function evaluateProductionQualityGate(
     status: 'NOT_EVALUATED',
     score: 0,
     summary: dateCol
-      ? 'Not evaluated: run Forecasting Studio to assess period continuity and holdout error.'
+      ? 'Not evaluated: run Forecasting Studio to assess period continuity and rolling-origin holdout error.'
       : 'Not evaluated: no date column present for time-series forecasting.',
     issues: [],
   });
@@ -267,7 +306,7 @@ export function evaluateProductionQualityGate(
     category: 'ANALYTICAL_VALIDATION',
     status: 'NOT_EVALUATED',
     score: 0,
-    summary: 'Not evaluated: what-if elasticity runs on demand in Scenario Simulator without mutating source rows.',
+    summary: 'Not evaluated: deterministic sensitivity runs on demand in Scenario Studio without mutating source rows.',
     issues: [],
   });
 
@@ -282,15 +321,27 @@ export function evaluateProductionQualityGate(
     summary:
       platformContext?.aiCapability === 'NOT_CONFIGURED'
         ? 'AI narrative synthesis is not configured on this server; deterministic analytics operate independently.'
-        : 'Not evaluated: AI narratives are redacted via server DLP and grounded in deterministic summaries, but must be reviewed by an analyst.',
+        : 'Not evaluated: live provider red-team evaluation has not been executed.',
     issues: [],
   });
 
   // =========================================================================
-  // C. PLATFORM READINESS (Honest reflection of live server architecture)
+  // C. PLATFORM READINESS & SECURITY ASSURANCE (Strictly separated!)
   // =========================================================================
 
-  // 13. Security & Privacy
+  // 13. Service Readiness (Backend DB / Auth SDK reachability ONLY; not security proof)
+  domains.push({
+    domain: 'Service Readiness',
+    category: 'PLATFORM_READINESS',
+    status: platformContext?.coreReady ? 'PASS' : 'NOT_EVALUATED',
+    score: platformContext?.coreReady ? 100 : 0,
+    summary: platformContext?.coreReady
+      ? 'Core runtime services reachable (/api/ready); this reflects service availability only, not authorization or DLP verification.'
+      : 'Not evaluated locally: inspect /api/ready for backend service availability.',
+    issues: [],
+  });
+
+  // 14. Security & Privacy (Requires explicit authorization/DLP test proof, NOT coreReady alone)
   const piiCount = dataset.piiFindings?.length || 0;
   const secIssues: string[] = [];
   if (piiCount > 0) {
@@ -299,19 +350,21 @@ export function evaluateProductionQualityGate(
   let secStatus: QualityGateDomainResult['status'] = 'NOT_EVALUATED';
   let secScore = 0;
   let secSummary =
-    'Not evaluated locally: Firebase Auth, per-workspace RBAC, and server DLP redaction are verified on the backend (/api/ready).';
-  if (platformContext?.coreReady) {
+    'Not evaluated locally: live Firebase Auth, per-workspace RBAC, and server DLP verification tests have not been executed here.';
+
+  if (platformContext?.securityChecksPassed === true) {
     secStatus = piiCount > 0 ? 'WARNING' : 'PASS';
     secScore = piiCount > 0 ? 80 : 100;
     secSummary =
       piiCount > 0
-        ? `Server Firebase Auth & tenant RBAC active; ${piiCount} potential PII field(s) flagged in this dataset.`
-        : 'Server Firebase Auth, per-workspace RBAC, and AI DLP redaction are active.';
+        ? `Live RBAC & DLP tests verified; ${piiCount} potential PII field(s) flagged in this dataset.`
+        : 'Live RBAC, workspace isolation, and DLP redaction tests verified.';
   } else if (piiCount > 0) {
     secStatus = 'WARNING';
     secScore = 70;
-    secSummary = `${piiCount} potential PII field(s) detected; verify backend /api/ready status for server auth.`;
+    secSummary = `${piiCount} potential PII field(s) flagged; live authorization and DLP test verification has not been executed locally.`;
   }
+
   domains.push({
     domain: 'Security & Privacy',
     category: 'PLATFORM_READINESS',
@@ -321,7 +374,7 @@ export function evaluateProductionQualityGate(
     issues: secIssues,
   });
 
-  // 14. Persistence
+  // 15. Persistence
   domains.push({
     domain: 'Persistence',
     category: 'PLATFORM_READINESS',
@@ -333,7 +386,7 @@ export function evaluateProductionQualityGate(
     score: platformContext?.coreReady ? (platformContext.isAuthenticated ? 100 : 75) : 0,
     summary: platformContext?.coreReady
       ? platformContext.isAuthenticated
-        ? 'Authenticated workspace mode: PostgreSQL is the authoritative store for datasets, dashboards, and baselines.'
+        ? 'Authenticated workspace mode: PostgreSQL is configured for datasets, dashboards, and baselines.'
         : 'Browser-local session: sign in to persist workspaces and datasets in PostgreSQL.'
       : 'Not evaluated locally: inspect /api/ready for PostgreSQL readiness.',
     issues:
@@ -342,20 +395,20 @@ export function evaluateProductionQualityGate(
         : [],
   });
 
-  // 15. Audit Logging
+  // 16. Audit Logging (Requires live audit write/read verification, not coreReady alone)
   domains.push({
     domain: 'Audit Trail',
     category: 'PLATFORM_READINESS',
-    status: platformContext?.coreReady && platformContext.isAuthenticated ? 'PASS' : 'NOT_EVALUATED',
-    score: platformContext?.coreReady && platformContext.isAuthenticated ? 100 : 0,
+    status: platformContext?.auditWriteReadVerified === true ? 'PASS' : 'NOT_EVALUATED',
+    score: platformContext?.auditWriteReadVerified === true ? 100 : 0,
     summary:
-      platformContext?.coreReady && platformContext.isAuthenticated
-        ? 'Server-side PostgreSQL audit_logs table records workspace mutations and access denials.'
-        : 'Not evaluated locally: server audit logs are recorded for authenticated /api/v1/* actions.',
+      platformContext?.auditWriteReadVerified === true
+        ? 'Live audit log write/read persistence verified in PostgreSQL audit_logs.'
+        : 'Not evaluated locally: live audit log write/read verification has not been executed.',
     issues: [],
   });
 
-  // 16. Performance Benchmarking
+  // 17. Performance Benchmarking
   domains.push({
     domain: 'Performance',
     category: 'PLATFORM_READINESS',
@@ -378,6 +431,7 @@ export function evaluateProductionQualityGate(
     (d) => d.status === 'PASS' || d.status === 'WARNING' || d.status === 'BLOCKED'
   );
   const unevaluatedCount = domains.length - evaluatedDomains.length;
+  const evaluatedCoveragePct = Math.round((evaluatedDomains.length / domains.length) * 100);
 
   let verdict: QualityGateVerdict = 'PASS';
   if (blockers.length > 0) {
@@ -396,6 +450,10 @@ export function evaluateProductionQualityGate(
     releaseReady: verdict === 'PASS' && unevaluatedCount === 0,
     score: avgScore,
     evaluatedAt: new Date().toISOString(),
+    evaluatedCount: evaluatedDomains.length,
+    unevaluatedCount,
+    evaluatedCoveragePct,
+    scoreNote: `Score averages evaluated domains only (${evaluatedDomains.length}/${domains.length} evaluated, ${evaluatedCoveragePct}% coverage; ${unevaluatedCount} not evaluated).`,
     domains,
     blockers,
     warnings,

@@ -83,11 +83,11 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
               </div>
               <div className="flex justify-between text-white/50 text-[10px] pt-1 border-t border-white/10">
                 <span>{confidenceLevel}% Upper Bound:</span>
-                <span>{formatSmartNumber(pt.upperBound || 0, isCurrency)}</span>
+                <span>{pt.upperBound !== undefined ? formatSmartNumber(pt.upperBound, isCurrency) : 'N/A'}</span>
               </div>
               <div className="flex justify-between text-white/50 text-[10px]">
                 <span>{confidenceLevel}% Lower Bound:</span>
-                <span>{formatSmartNumber(pt.lowerBound || 0, isCurrency)}</span>
+                <span>{pt.lowerBound !== undefined ? formatSmartNumber(pt.lowerBound, isCurrency) : 'N/A'}</span>
               </div>
             </>
           )}
@@ -107,16 +107,37 @@ export const ForecastingTab: React.FC<ForecastingTabProps> = ({ dataset }) => {
               Deterministic Time-Series Forecasting &amp; Trend Modeling
             </h2>
             <p className="text-xs text-[#1a1a1a]/60 mt-1 max-w-2xl font-mono-space">
-              Damped Holt exponential smoothing with expanding standard error confidence intervals and transparent model limitations.
+              Gardner-McKenzie Damped Holt (ETS(A,Ad,N)) with state-space h-step prediction intervals, rolling-origin backtesting, and transparent model limitations.
             </p>
           </div>
 
-          <div className="flex items-center space-x-3">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="tag border-[#1a1a1a] text-[#1a1a1a] bg-[#f8f7f4]">
-              MAPE: {metadata.mape === null ? 'Unavailable' : `${metadata.mape}%`}
+              MAPE: {metadata.mape === null ? 'Unavailable' : `${metadata.mape}% (n=${metadata.mapeValidDenominatorCount ?? 0})`}
             </span>
+            {metadata.mae !== null && metadata.mae !== undefined && (
+              <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-[#f8f7f4]">
+                MAE: {formatSmartNumber(metadata.mae, isCurrency)}
+              </span>
+            )}
+            {metadata.rmse !== null && metadata.rmse !== undefined && (
+              <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-[#f8f7f4]">
+                RMSE: {formatSmartNumber(metadata.rmse, isCurrency)}
+              </span>
+            )}
+            {metadata.smape !== null && metadata.smape !== undefined && (
+              <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-[#f8f7f4]">
+                sMAPE: {metadata.smape}%
+              </span>
+            )}
+            {metadata.holdoutCount !== undefined && metadata.holdoutCount > 0 && metadata.empiricalIntervalCoveragePct !== null && (
+              <span className="tag border-[#1a1a1a]/30 text-[#1a1a1a] bg-[#f8f7f4]">
+                Holdout Coverage: {metadata.empiricalIntervalCoveragePct}% (n={metadata.holdoutCount})
+              </span>
+            )}
             <span className="tag border-[#248a3d] text-[#248a3d] bg-[#248a3d]/10">
               {metadata.modelAlgorithm}
+              {metadata.parameters ? ` (α=${metadata.parameters.alpha}, β=${metadata.parameters.beta}, φ=${metadata.parameters.phi})` : ''}
             </span>
           </div>
         </div>
