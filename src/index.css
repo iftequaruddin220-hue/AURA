@@ -104,6 +104,18 @@
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
 }
 
+/* Dark dashboard themes retain their own high-contrast grid and axis tokens. */
+.aura-recharts.aura-recharts-dark .recharts-cartesian-grid-horizontal line,
+.aura-recharts.aura-recharts-dark .recharts-cartesian-grid-vertical line {
+  stroke: #334155;
+}
+
+.aura-recharts.aura-recharts-dark .recharts-cartesian-axis-tick-value,
+.aura-recharts.aura-recharts-dark .recharts-legend-item-text {
+  fill: #cbd5e1;
+  color: #cbd5e1 !important;
+}
+
 @media (max-width: 640px) {
   .aura-recharts .recharts-cartesian-axis-tick-value {
     font-size: 10px;
