@@ -31,6 +31,11 @@ import {
   YAxis,
 } from 'recharts';
 import { DatasetState, ActiveTab, MetricKPI, RawRow } from '../types';
+import {
+  AURA_CHART_GRID,
+  AURA_CHART_PALETTE,
+  AURA_CHART_TOOLTIP,
+} from './charts/chartTheme';
 import { parseDateDeterministic, formatMonthKey } from '../lib/calendarEngine';
 
 /**
@@ -54,7 +59,7 @@ interface OverviewTabProps {
 type ChartPoint = { label: string; value: number; count: number };
 type DonutPoint = { name: string; value: number; color: string };
 
-const PALETTE = ['#6d28d9', '#db2777', '#2563eb', '#84cc16', '#0d9488', '#f59e0b'];
+const PALETTE = [...AURA_CHART_PALETTE];
 const SEVERITY_COLORS: Record<string, string> = {
   CRITICAL: '#e11d48',
   WARNING: '#f59e0b',
@@ -412,7 +417,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               </label>
             ) : null}
           >
-            <div className="h-[270px] w-full">
+            <div className="aura-recharts h-[270px] w-full min-w-0">
               {dateColumn && trendData.length > 0 ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={trendData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
@@ -422,17 +427,17 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                         <stop offset="95%" stopColor="#8b5cf6" stopOpacity={0.015} />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid vertical={false} stroke="#eeecf2" strokeDasharray="4 5" />
+                    <CartesianGrid {...AURA_CHART_GRID} />
                     <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 11 }} dy={10} />
                     <YAxis axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
-                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 14, boxShadow: '0 10px 30px rgba(25,20,45,.08)', fontSize: 12 }} />
+                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} {...AURA_CHART_TOOLTIP} />
                     <Area type="monotone" dataKey="value" stroke="#7c3aed" strokeWidth={3} fill="url(#auraTrendFill)" activeDot={{ r: 5, fill: '#7c3aed', stroke: '#fff', strokeWidth: 2 }} />
                   </AreaChart>
                 </ResponsiveContainer>
               ) : !dateColumn && segmentData.length > 0 ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={segmentData.slice(0, 8)} margin={{ top: 8, right: 8, left: -18, bottom: 8 }}>
-                    <CartesianGrid vertical={false} stroke="#eeecf2" strokeDasharray="4 5" />
+                    <CartesianGrid {...AURA_CHART_GRID} />
                     <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} interval={0} angle={-12} textAnchor="end" height={44} tickFormatter={(v) => truncateAxisLabel(v, 14)} />
                     <YAxis axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
                     <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 14, fontSize: 12 }} />
@@ -473,13 +478,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           <Card className="xl:col-span-4" title="Segment contribution" subtitle={dimensionColumn ? `Top groups by ${metricLabel}` : 'No categorical field detected'}>
             {segmentDonut.length > 0 && segmentTotal > 0 ? (
               <>
-                <div className="relative h-[190px]">
+                <div className="aura-recharts relative h-[190px] min-w-0">
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
                       <Pie data={segmentDonut} dataKey="value" nameKey="name" innerRadius={57} outerRadius={80} paddingAngle={3} stroke="none">
                         {segmentDonut.map((entry) => <Cell key={entry.name} fill={entry.color} />)}
                       </Pie>
-                      <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 12, fontSize: 11 }} />
+                      <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} {...AURA_CHART_TOOLTIP} />
                     </PieChart>
                   </ResponsiveContainer>
                   <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
@@ -501,13 +506,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
 
           <Card className="xl:col-span-4" title="Top performing groups" subtitle={dimensionColumn ? `${dimensionColumn} ranked by ${metricLabel}` : 'Categorical breakdown unavailable'}>
             {segmentData.length > 0 ? (
-              <div className="h-[260px] w-full">
+              <div className="aura-recharts h-[260px] w-full min-w-0">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={segmentData.slice(0, 6)} layout="vertical" margin={{ top: 2, right: 12, left: 4, bottom: 2 }}>
-                    <CartesianGrid horizontal={false} stroke="#f0eef4" />
+                    <CartesianGrid {...AURA_CHART_GRID} horizontal={false} />
                     <XAxis type="number" axisLine={false} tickLine={false} tick={{ fill: '#a19eaa', fontSize: 10 }} tickFormatter={compactNumber} />
                     <YAxis type="category" dataKey="label" width={86} axisLine={false} tickLine={false} tick={{ fill: '#797584', fontSize: 10 }} tickFormatter={(v) => truncateAxisLabel(v, 12)} />
-                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} contentStyle={{ border: '1px solid #eeecf2', borderRadius: 12, fontSize: 11 }} />
+                    <Tooltip formatter={(value) => formatTooltipValue(value, metricLabel)} {...AURA_CHART_TOOLTIP} />
                     <Bar dataKey="value" radius={[0, 8, 8, 0]}>
                       {segmentData.slice(0, 6).map((entry, index) => <Cell key={entry.label} fill={PALETTE[index % PALETTE.length]} />)}
                     </Bar>
@@ -524,13 +529,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             {typeData.length > 0 ? (
               <>
                 <div className="flex flex-wrap items-center gap-4 sm:flex-nowrap">
-                  <div className="mx-auto h-[150px] w-[150px] shrink-0 sm:mx-0">
+                  <div className="aura-recharts mx-auto h-[150px] w-[150px] shrink-0 sm:mx-0">
                     <ResponsiveContainer width="100%" height="100%">
                       <PieChart>
                         <Pie data={typeData} dataKey="value" nameKey="name" innerRadius={42} outerRadius={65} paddingAngle={3} stroke="none">
                           {typeData.map((item) => <Cell key={item.name} fill={item.color} />)}
                         </Pie>
-                        <Tooltip contentStyle={{ border: '1px solid #eeecf2', borderRadius: 12, fontSize: 11 }} />
+                        <Tooltip {...AURA_CHART_TOOLTIP} />
                       </PieChart>
                     </ResponsiveContainer>
                   </div>
