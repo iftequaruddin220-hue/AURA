@@ -9,6 +9,7 @@ import {
   Tooltip,
   PieChart,
   Pie,
+  CartesianGrid,
 } from 'recharts';
 import {
   Users,
@@ -35,6 +36,7 @@ import {
   TrendPoint,
 } from '../../lib/infographicEngine';
 import { InfographicHeroVisual } from './InfographicHeroVisual';
+import { AURA_CHART_GRID, AURA_CHART_TOOLTIP } from '../charts/chartTheme';
 
 interface InfographicDashboardViewProps {
   dataset: DatasetState;
@@ -811,36 +813,31 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
               <p className="text-xs text-slate-400 mt-0.5">{data.volumeSubtitle}</p>
             </div>
 
-            <div className="w-full h-[195px]">
+            <div className="aura-recharts w-full h-[195px] min-w-0">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={data.volumeBars}
-                  margin={{ top: 8, right: 6, left: -22, bottom: 2 }}
+                  margin={{ top: 8, right: 8, left: -12, bottom: 6 }}
                   barCategoryGap="24%"
                 >
+                  <CartesianGrid {...AURA_CHART_GRID} />
                   <XAxis
                     dataKey="name"
                     axisLine={false}
                     tickLine={false}
                     interval={0}
-                    tick={{ fontSize: 10.5, fontWeight: 700, fill: '#1F2937' }}
+                    tick={{ fontSize: 10.5, fontWeight: 500, fill: '#7A8798' }}
                     tickFormatter={(v) => (String(v).length > 9 ? `${String(v).slice(0, 8)}…` : String(v))}
                   />
                   <YAxis
                     axisLine={false}
                     tickLine={false}
-                    tick={{ fontSize: 10.5, fontWeight: 700, fill: '#374151' }}
+                    tick={{ fontSize: 10.5, fontWeight: 500, fill: '#7A8798' }}
                     tickFormatter={formatShortAxisTick}
                   />
                   <Tooltip
                     cursor={{ fill: 'rgba(15,23,42,0.04)' }}
-                    contentStyle={{
-                      borderRadius: '12px',
-                      border: '1px solid #E2E8F0',
-                      boxShadow: '0 8px 24px rgba(15,23,42,0.08)',
-                      fontSize: '12px',
-                      fontWeight: 600,
-                    }}
+                    {...AURA_CHART_TOOLTIP}
                     formatter={(value: any) => [
                       Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 }),
                       prettifyColumnName(data.mapping.volumeCol || 'Total'),
@@ -875,7 +872,7 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
               <p className="text-xs text-slate-400 mt-0.5">{data.shareSubtitle}</p>
             </div>
 
-            <div className="w-full h-[205px] relative">
+            <div className="aura-recharts relative w-full h-[205px] min-w-0">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
@@ -911,13 +908,7 @@ export const InfographicDashboardView: React.FC<InfographicDashboardViewProps> =
                     })}
                   </Pie>
                   <Tooltip
-                    contentStyle={{
-                      borderRadius: '12px',
-                      border: '1px solid #E2E8F0',
-                      boxShadow: '0 8px 24px rgba(15,23,42,0.08)',
-                      fontSize: '12px',
-                      fontWeight: 600,
-                    }}
+                    {...AURA_CHART_TOOLTIP}
                     formatter={(value: any, name: any, props: any) => [
                       `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} (${(props?.payload?.sharePct || 0).toFixed(2)}%)`,
                       name,
