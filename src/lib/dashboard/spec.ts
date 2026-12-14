@@ -195,8 +195,18 @@ export function validateDashboardSpec(
       errors.push(`Visual "${visual.title}" uses unsupported type "${String(visual.type)}".`);
       continue;
     }
-    if (visual.factId && !factBundle.factMap.has(visual.factId)) {
-      errors.push(`Visual "${visual.title}" references unknown factId "${visual.factId}".`);
+    if (visual.factId) {
+      const referencedFact = factBundle.factMap.get(visual.factId);
+      if (!referencedFact) {
+        errors.push(`Visual "${visual.title}" references unknown factId "${visual.factId}".`);
+      } else if (
+        referencedFact.metricCol !== visual.metricCol ||
+        referencedFact.aggregation !== visual.aggregation
+      ) {
+        errors.push(
+          `Visual "${visual.title}" fact lineage does not match ${visual.aggregation}(${visual.metricCol}).`
+        );
+      }
     }
     if (!specialMetricCols.has(visual.metricCol) && !colMap.has(visual.metricCol)) {
       errors.push(`Visual "${visual.title}" references unknown metric column "${visual.metricCol}".`);
@@ -300,7 +310,9 @@ export function buildDeterministicDashboardSpec(
     title: c.title,
     subtitle: c.subtitle,
     type: c.visualType,
-    factId: kpis[0]?.factId,
+    factId: factBundle.facts.find(
+      (fact) => fact.metricCol === c.metricCol && fact.aggregation === c.aggregation
+    )?.id,
     metricCol: c.metricCol,
     secondaryMetricCol: c.secondaryMetricCol,
     dimensionCol: c.dimensionCol,
