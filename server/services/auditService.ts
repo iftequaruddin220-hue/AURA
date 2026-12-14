@@ -14,13 +14,32 @@ export interface AuditEventInput {
   status?: 'SUCCESS' | 'BLOCKED' | 'FAILED';
 }
 
-type DbExecutor = Pick<typeof db, 'insert'>;
+export type AuditDbExecutor = Pick<typeof db, 'insert'>;
+
+export const MANDATORY_AUDIT_ACTIONS = new Set<string>([
+  'CREATE_WORKSPACE',
+  'SAVE_DATASET',
+  'FINALIZE_DATASET',
+  'DELETE_DATASET',
+  'RUN_JOB',
+  'CREATE_INVITATION',
+  'ACCEPT_INVITATION',
+  'CREATE_CONNECTOR',
+  'TEST_CONNECTOR',
+  'SAVE_DASHBOARD',
+  'UPDATE_DASHBOARD',
+  'DELETE_DASHBOARD',
+  'CREATE_DASHBOARD_VERSION',
+  'SAVE_INSIGHT',
+  'DELETE_SAVED_INSIGHT',
+]);
 
 export async function recordServerAuditLog(
   event: AuditEventInput,
-  options?: { tx?: DbExecutor; required?: boolean }
+  options?: { tx?: AuditDbExecutor; required?: boolean }
 ): Promise<void> {
   const executor = options?.tx ?? db;
+  const mustPersist = options?.required ?? MANDATORY_AUDIT_ACTIONS.has(event.action);
   try {
     await executor.insert(auditLogs).values({
       id: `aud-${crypto.randomBytes(8).toString('hex')}`,
@@ -36,7 +55,7 @@ export async function recordServerAuditLog(
     });
   } catch (error) {
     console.error('Failed to persist server audit log:', error instanceof Error ? error.message : 'Unknown error');
-    if (options?.required) {
+    if (mustPersist) {
       throw new Error('Audit log persistence failed.', { cause: error });
     }
   }

@@ -312,19 +312,66 @@ export async function saveDatasetToServer(
   }
 }
 
+interface ChunkPageResponse {
+  datasetId: string;
+  totalChunks: number;
+  chunkOffset: number;
+  chunkLimit: number;
+  hasMore: boolean;
+  chunks: Array<{
+    chunkIndex: number;
+    rowCount: number;
+    byteSize: number;
+    rows: Record<string, unknown>[];
+  }>;
+}
+
 export async function loadDatasetsFromServer(
   token: string,
   workspaceId?: string | null
 ): Promise<{ ok: boolean; datasets: DatasetState[]; error?: string }> {
   try {
     const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
-    const listing = await getJson<{ datasets: { id: string }[] }>(`/api/v1/datasets${query}`, { token });
+    const listing = await getJson<{ datasets: Array<{ id: string; storageMode?: string; chunkCount?: number }> }>(
+      `/api/v1/datasets${query}`,
+      { token }
+    );
     const loaded: DatasetState[] = [];
     for (const summary of listing.datasets || []) {
-      const rawItem = await getJson<unknown>(`/api/v1/datasets/${encodeURIComponent(summary.id)}`, { token });
-      const restored = deserializeDatasetFromServer(rawItem, { id: summary.id });
-      if (restored) {
-        loaded.push(restored);
+      if (summary.storageMode === 'CHUNKED_DB' && (summary.chunkCount ?? 0) > 0) {
+        const metaItem = await getJson<unknown>(
+          `/api/v1/datasets/${encodeURIComponent(summary.id)}?includeRows=false`,
+          { token }
+        );
+        const reassembledRows: Record<string, unknown>[] = [];
+        let chunkOffset = 0;
+        let hasMore = true;
+        while (hasMore) {
+          const page = await getJson<ChunkPageResponse>(
+            `/api/v1/datasets/${encodeURIComponent(summary.id)}/chunks?chunkOffset=${chunkOffset}&chunkLimit=10`,
+            { token }
+          );
+          for (const chunk of page.chunks || []) {
+            if (Array.isArray(chunk.rows)) {
+              reassembledRows.push(...chunk.rows);
+            }
+          }
+          hasMore = Boolean(page.hasMore);
+          chunkOffset += (page.chunks || []).length || 10;
+        }
+        const restored = deserializeDatasetFromServer(metaItem, {
+          id: summary.id,
+          reassembledRows: reassembledRows as DatasetState['cleanedRows'],
+        });
+        if (restored) {
+          loaded.push(restored);
+        }
+      } else {
+        const rawItem = await getJson<unknown>(`/api/v1/datasets/${encodeURIComponent(summary.id)}`, { token });
+        const restored = deserializeDatasetFromServer(rawItem, { id: summary.id });
+        if (restored) {
+          loaded.push(restored);
+        }
       }
     }
     return { ok: true, datasets: loaded };

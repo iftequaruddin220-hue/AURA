@@ -1,8 +1,8 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import { and, asc, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, lt, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../../src/db/index.ts';
+import { db, type DbTransaction, withTenantTransaction } from '../../src/db/index.ts';
 import {
   auditLogs,
   connectors,
@@ -21,22 +21,33 @@ import { getUserWorkspaceRole } from '../../src/db/users.ts';
 import {
   buildNormalizedPersistedDataset,
   deserializeDatasetFromServer,
+  MAX_DATASET_BYTE_SIZE,
+  MAX_DATASET_ROW_COUNT,
+  MAX_IN_MEMORY_DATASET_BYTES,
+  MAX_WORKSPACE_STORAGE_BYTES,
   saveDatasetRequestSchema,
   type SaveDatasetRequestInput,
 } from '../../src/lib/datasetPersistence.ts';
 import { ROLE_PERMISSIONS } from '../../src/lib/rbacEngine.ts';
 import type { UserRole } from '../../src/types.ts';
 import { AuthRequest, hasMinimumRole, requireAuth } from '../middleware/auth.ts';
-import { limitConnectorProbeTraffic, limitWorkspaceApiTraffic } from '../middleware/rateLimit.ts';
+import {
+  enforceSharedWorkspaceRateLimit,
+  limitConnectorProbeTraffic,
+  limitPreAuthIpTraffic,
+  limitWorkspaceApiTraffic,
+} from '../middleware/rateLimit.ts';
 import { recordServerAuditLog } from '../services/auditService.ts';
 import { createWorkspaceInvitation, redeemWorkspaceInvitation } from '../services/invitationService.ts';
 import { probeConnector } from '../services/connectorProbeService.ts';
 
 export const workspaceRouter = Router();
 
-// All /api/v1/* routes require verified Firebase authentication and per-identity rate limiting.
+// Pre-auth IP throttling runs BEFORE Firebase token verification to block unauthenticated/forged-token floods.
+workspaceRouter.use(limitPreAuthIpTraffic);
 workspaceRouter.use(requireAuth);
 workspaceRouter.use(limitWorkspaceApiTraffic);
+workspaceRouter.use(enforceSharedWorkspaceRateLimit);
 
 const MAX_CHUNK_BYTE_SIZE = 1_500_000;
 const ABANDONED_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000;
@@ -44,6 +55,22 @@ const ABANDONED_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000;
 function resolveQuotaLimit(envValue: string | undefined, fallback: number): number {
   const parsed = Number(envValue);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function resolveMaxDatasetByteSize(): number {
+  return Math.min(MAX_DATASET_BYTE_SIZE, resolveQuotaLimit(process.env.MAX_DATASET_BYTE_SIZE, MAX_DATASET_BYTE_SIZE));
+}
+
+export function resolveMaxDatasetRowCount(): number {
+  return Math.min(MAX_DATASET_ROW_COUNT, resolveQuotaLimit(process.env.MAX_DATASET_ROW_COUNT, MAX_DATASET_ROW_COUNT));
+}
+
+export function resolveMaxWorkspaceStorageBytes(): number {
+  return resolveQuotaLimit(process.env.MAX_WORKSPACE_STORAGE_BYTES, MAX_WORKSPACE_STORAGE_BYTES);
+}
+
+export function resolveMaxInMemoryDatasetBytes(): number {
+  return resolveQuotaLimit(process.env.MAX_IN_MEMORY_DATASET_BYTES, MAX_IN_MEMORY_DATASET_BYTES);
 }
 
 export function parsePagination(
@@ -69,6 +96,66 @@ export class WorkspaceQuotaExceededError extends Error {
     super(message);
     this.name = 'WorkspaceQuotaExceededError';
   }
+}
+
+export class DatasetLimitExceededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DatasetLimitExceededError';
+  }
+}
+
+type DbQueryExecutor = Pick<typeof db, 'select'> | DbTransaction;
+
+async function getWorkspaceUsedStorageBytes(
+  executor: DbQueryExecutor,
+  workspaceId: string,
+  excludeDatasetId?: string
+): Promise<number> {
+  const inlineWhere = excludeDatasetId
+    ? and(
+        eq(datasets.workspaceId, workspaceId),
+        eq(datasets.storageMode, 'INLINE_JSON'),
+        ne(datasets.id, excludeDatasetId)
+      )
+    : and(eq(datasets.workspaceId, workspaceId), eq(datasets.storageMode, 'INLINE_JSON'));
+
+  const chunkWhere = excludeDatasetId
+    ? and(eq(datasetChunks.workspaceId, workspaceId), ne(datasetChunks.datasetId, excludeDatasetId))
+    : eq(datasetChunks.workspaceId, workspaceId);
+
+  const uploadingWhere = excludeDatasetId
+    ? and(
+        eq(datasets.workspaceId, workspaceId),
+        eq(datasets.storageMode, 'CHUNKED_DB'),
+        eq(datasets.uploadState, 'UPLOADING'),
+        ne(datasets.id, excludeDatasetId)
+      )
+    : and(
+        eq(datasets.workspaceId, workspaceId),
+        eq(datasets.storageMode, 'CHUNKED_DB'),
+        eq(datasets.uploadState, 'UPLOADING')
+      );
+
+  const [[inlineAgg], [chunkAgg], [uploadingAgg]] = await Promise.all([
+    executor
+      .select({ total: sql<number>`coalesce(sum(${datasets.expectedByteSize}), 0)::bigint` })
+      .from(datasets)
+      .where(inlineWhere),
+    executor
+      .select({ total: sql<number>`coalesce(sum(${datasetChunks.byteSize}), 0)::bigint` })
+      .from(datasetChunks)
+      .where(chunkWhere),
+    executor
+      .select({ total: sql<number>`coalesce(sum(${datasets.expectedByteSize}), 0)::bigint` })
+      .from(datasets)
+      .where(uploadingWhere),
+  ]);
+
+  return (
+    Number(inlineAgg?.total ?? 0) +
+    Math.max(Number(chunkAgg?.total ?? 0), Number(uploadingAgg?.total ?? 0))
+  );
 }
 
 /**
@@ -201,10 +288,9 @@ const createWorkspaceSchema = z.object({
 workspaceRouter.get('/workspaces', async (req: AuthRequest, res) => {
   try {
     const user = req.authUser!;
-    const wsIds = await getAccessibleWorkspaceIds(user.uid);
-    const list = wsIds.length
-      ? await db.select().from(workspaces).where(inArray(workspaces.id, wsIds))
-      : [];
+    const list = await withTenantTransaction(user.uid, async (tx) =>
+      tx.select().from(workspaces)
+    );
     res.json({ workspaces: list });
   } catch (error) {
     console.error('Failed to list workspaces:', error);
@@ -328,12 +414,30 @@ export async function upsertWorkspaceDatasetAtomic(params: {
       ? parsed.totalRowCount
       : parsed.cleanedRows.length;
 
+  const maxDatasetBytes = resolveMaxDatasetByteSize();
+  const maxDatasetRows = resolveMaxDatasetRowCount();
+  const maxWorkspaceStorageBytes = resolveMaxWorkspaceStorageBytes();
+
+  if (effectiveRowCount > maxDatasetRows) {
+    throw new DatasetLimitExceededError(
+      `Dataset row count (${effectiveRowCount}) exceeds the maximum limit (${maxDatasetRows} rows).`
+    );
+  }
+
   const normalizedPayload = buildNormalizedPersistedDataset(datasetId, parsed, effectiveRowCount);
   const serializedInline = JSON.stringify(normalizedPayload);
   const inlineByteSize = Buffer.byteLength(serializedInline, 'utf8');
   const isChunked = parsed.storageMode === 'CHUNKED_DB';
   const initialUploadState = isChunked ? 'UPLOADING' : 'READY';
   const expectedByteSize = isChunked ? parsed.expectedByteSize : inlineByteSize;
+  const reservedDatasetBytes = Math.max(inlineByteSize, expectedByteSize);
+
+  if (reservedDatasetBytes > maxDatasetBytes) {
+    throw new DatasetLimitExceededError(
+      `Dataset size (${reservedDatasetBytes} bytes) exceeds the maximum dataset limit (${maxDatasetBytes} bytes).`
+    );
+  }
+
   const finalChecksum = isChunked ? parsed.checksum ?? null : sha256Hex(serializedInline);
   const now = new Date();
 
@@ -362,6 +466,12 @@ export async function upsertWorkspaceDatasetAtomic(params: {
     };
 
     const maxDatasetsPerWorkspace = resolveQuotaLimit(process.env.MAX_DATASETS_PER_WORKSPACE, 50);
+    const usedStorageBytes = await getWorkspaceUsedStorageBytes(tx, workspaceId, datasetId);
+    if (usedStorageBytes + reservedDatasetBytes > maxWorkspaceStorageBytes) {
+      throw new WorkspaceQuotaExceededError(
+        `Workspace storage quota exceeded (limit ${maxWorkspaceStorageBytes} bytes). Delete unused datasets before uploading.`
+      );
+    }
 
     if (suppliedId) {
       // Step 1: Atomic workspace-scoped UPDATE (only matches if owned by caller's workspace)
@@ -425,9 +535,9 @@ export async function upsertWorkspaceDatasetAtomic(params: {
           action: 'SAVE_DATASET',
           targetType: 'DATASET',
           targetId: datasetId,
-          details: `Saved dataset "${parsed.filename}" (${effectiveRowCount} rows, mode=INLINE_JSON, schemaVersion=1).`,
+          details: `Saved dataset "${parsed.filename}" (${effectiveRowCount} rows, mode=INLINE_JSON, bytes=${inlineByteSize}, schemaVersion=1).`,
         },
-        { tx }
+        { tx, required: true }
       );
     }
   });
@@ -457,25 +567,28 @@ workspaceRouter.get('/datasets', async (req: AuthRequest, res) => {
     }
 
     const filterIds = requestedWs ? [requestedWs] : wsIds;
-    const rows = await db
-      .select({
-        id: datasets.id,
-        workspaceId: datasets.workspaceId,
-        ownerUid: datasets.ownerUid,
-        filename: datasets.filename,
-        rowCount: datasets.rowCount,
-        columnCount: datasets.columnCount,
-        storageMode: datasets.storageMode,
-        uploadState: datasets.uploadState,
-        chunkCount: datasets.chunkCount,
-        checksum: datasets.checksum,
-        updatedAt: datasets.updatedAt,
-      })
-      .from(datasets)
-      .where(and(inArray(datasets.workspaceId, filterIds), eq(datasets.uploadState, 'READY')))
-      .orderBy(desc(datasets.updatedAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const rows = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select({
+          id: datasets.id,
+          workspaceId: datasets.workspaceId,
+          ownerUid: datasets.ownerUid,
+          filename: datasets.filename,
+          rowCount: datasets.rowCount,
+          columnCount: datasets.columnCount,
+          storageMode: datasets.storageMode,
+          uploadState: datasets.uploadState,
+          chunkCount: datasets.chunkCount,
+          expectedByteSize: datasets.expectedByteSize,
+          checksum: datasets.checksum,
+          updatedAt: datasets.updatedAt,
+        })
+        .from(datasets)
+        .where(and(inArray(datasets.workspaceId, filterIds), eq(datasets.uploadState, 'READY')))
+        .orderBy(desc(datasets.updatedAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
 
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
@@ -520,12 +633,51 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
       });
     }
 
+    const includeRows = req.query.includeRows !== 'false';
+
     if (record.storageMode === 'CHUNKED_DB') {
-      const chunks = await db
-        .select({ rowsJson: datasetChunks.rowsJson })
-        .from(datasetChunks)
-        .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
-        .orderBy(asc(datasetChunks.chunkIndex));
+      if (!includeRows) {
+        const restoredMeta = deserializeDatasetFromServer(record.payloadJson, {
+          id: record.id,
+          reassembledRows: [],
+        });
+        if (!restoredMeta) {
+          return res.status(500).json({ error: 'Stored dataset metadata could not be restored.' });
+        }
+        return res.json({
+          ...restoredMeta,
+          storageMode: record.storageMode,
+          chunkCount: record.chunkCount,
+          totalRowCount: record.rowCount,
+          rowsPaginated: true,
+        });
+      }
+
+      const maxInMemoryBytes = resolveMaxInMemoryDatasetBytes();
+      const [chunkSizeCheck] = await withTenantTransaction(user.uid, async (tx) =>
+        tx
+          .select({ totalBytes: sql<number>`coalesce(sum(${datasetChunks.byteSize}), 0)::bigint` })
+          .from(datasetChunks)
+          .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
+      );
+
+      if (Number(chunkSizeCheck?.totalBytes ?? 0) > maxInMemoryBytes) {
+        return res.status(413).json({
+          code: 'USE_PAGINATED_CHUNKS',
+          error: `Dataset size (${chunkSizeCheck?.totalBytes ?? 0} bytes) exceeds single-response memory cap (${maxInMemoryBytes} bytes). Fetch pages via /api/v1/datasets/${record.id}/chunks.`,
+          chunkEndpoint: `/api/v1/datasets/${record.id}/chunks`,
+          chunkCount: record.chunkCount,
+          totalRowCount: record.rowCount,
+        });
+      }
+
+      const chunks = await withTenantTransaction(user.uid, async (tx) =>
+        tx
+          .select({ rowsJson: datasetChunks.rowsJson })
+          .from(datasetChunks)
+          .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
+          .orderBy(asc(datasetChunks.chunkIndex))
+      );
 
       const reassembledRows = chunks.flatMap((c) => (Array.isArray(c.rowsJson) ? c.rowsJson : []));
       const restored = deserializeDatasetFromServer(record.payloadJson, {
@@ -546,6 +698,74 @@ workspaceRouter.get('/datasets/:id', async (req: AuthRequest, res) => {
   } catch (error) {
     console.error('Failed to fetch dataset:', error);
     res.status(500).json({ error: 'Failed to load dataset.' });
+  }
+});
+
+workspaceRouter.get('/datasets/:id/chunks', async (req: AuthRequest, res) => {
+  try {
+    const user = req.authUser!;
+    const [record] = await db
+      .select({
+        id: datasets.id,
+        workspaceId: datasets.workspaceId,
+        uploadState: datasets.uploadState,
+        chunkCount: datasets.chunkCount,
+      })
+      .from(datasets)
+      .where(eq(datasets.id, req.params.id))
+      .limit(1);
+
+    if (!record) return res.status(404).json({ error: 'Dataset not found.' });
+
+    const role = await getUserWorkspaceRole(record.workspaceId, user.uid);
+    if (!role) {
+      return res.status(403).json({ error: 'Forbidden: dataset belongs to another tenant workspace.' });
+    }
+    if (record.uploadState !== 'READY') {
+      return res.status(409).json({
+        error: `Dataset chunks are not ready for reading (uploadState=${record.uploadState}).`,
+      });
+    }
+
+    const rawOffset = typeof req.query.chunkOffset === 'string' ? Number(req.query.chunkOffset) : 0;
+    const rawLimit = typeof req.query.chunkLimit === 'string' ? Number(req.query.chunkLimit) : 10;
+    const chunkOffset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+    const chunkLimit = Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 25) : 10;
+
+    const rows = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select({
+          chunkIndex: datasetChunks.chunkIndex,
+          rowCount: datasetChunks.rowCount,
+          byteSize: datasetChunks.byteSize,
+          rowsJson: datasetChunks.rowsJson,
+        })
+        .from(datasetChunks)
+        .where(and(eq(datasetChunks.datasetId, record.id), eq(datasetChunks.workspaceId, record.workspaceId)))
+        .orderBy(asc(datasetChunks.chunkIndex))
+        .limit(chunkLimit + 1)
+        .offset(chunkOffset)
+    );
+
+    const hasMore = rows.length > chunkLimit;
+    const page = hasMore ? rows.slice(0, chunkLimit) : rows;
+
+    res.json({
+      datasetId: record.id,
+      totalChunks: record.chunkCount,
+      chunkOffset,
+      chunkLimit,
+      hasMore,
+      chunks: page.map((c) => ({
+        chunkIndex: c.chunkIndex,
+        rowCount: c.rowCount,
+        byteSize: c.byteSize,
+        rows: Array.isArray(c.rowsJson) ? c.rowsJson : [],
+      })),
+    });
+  } catch (error) {
+    console.error('Failed to stream dataset chunks:', error);
+    res.status(500).json({ error: 'Failed to load dataset chunks.' });
   }
 });
 
@@ -584,6 +804,9 @@ workspaceRouter.post('/datasets', async (req: AuthRequest, res) => {
     if (error instanceof CrossTenantWriteConflictError) {
       return res.status(403).json({ error: error.message });
     }
+    if (error instanceof DatasetLimitExceededError) {
+      return res.status(413).json({ code: 'DATASET_LIMIT_EXCEEDED', error: error.message });
+    }
     if (error instanceof WorkspaceQuotaExceededError) {
       return res.status(429).json({ code: 'DATASET_QUOTA_EXCEEDED', error: error.message });
     }
@@ -599,6 +822,7 @@ export type SaveChunkLockedResult =
   | { status: 400; body: { error: string } }
   | { status: 413; body: { error: string } }
   | { status: 422; body: { error: string } }
+  | { status: 429; body: { error: string } }
   | {
       status: 200 | 201;
       body: {
@@ -613,7 +837,7 @@ export type SaveChunkLockedResult =
 
 /**
  * Row-locked transactional chunk insertion: acquires SELECT ... FOR UPDATE on the parent dataset
- * row before checking uploadState and inserting the chunk, preventing races with /finalize.
+ * row before checking uploadState, enforcing cumulative byte/row/workspace quotas, and inserting the chunk.
  */
 export async function saveDatasetChunkLocked(params: {
   datasetId: string;
@@ -622,6 +846,10 @@ export async function saveDatasetChunkLocked(params: {
   rows: Record<string, unknown>[];
   chunkHash?: string;
 }): Promise<SaveChunkLockedResult> {
+  if (params.rows.length > 5000) {
+    return { status: 413, body: { error: 'Chunk row count exceeds maximum 5,000 rows per chunk.' } };
+  }
+
   const serializedRows = JSON.stringify(params.rows);
   const byteSize = Buffer.byteLength(serializedRows, 'utf8');
   if (byteSize > MAX_CHUNK_BYTE_SIZE) {
@@ -635,6 +863,10 @@ export async function saveDatasetChunkLocked(params: {
   if (params.chunkHash && params.chunkHash.toLowerCase() !== computedHash) {
     return { status: 422, body: { error: 'Chunk SHA-256 checksum mismatch.' } };
   }
+
+  const maxDatasetBytes = resolveMaxDatasetByteSize();
+  const maxDatasetRows = resolveMaxDatasetRowCount();
+  const maxWorkspaceStorageBytes = resolveMaxWorkspaceStorageBytes();
 
   return db.transaction(async (tx) => {
     const [record] = await tx
@@ -700,6 +932,63 @@ export async function saveDatasetChunkLocked(params: {
       };
     }
 
+    const [existingTotals] = await tx
+      .select({
+        totalBytes: sql<number>`coalesce(sum(${datasetChunks.byteSize}), 0)::bigint`,
+        totalRows: sql<number>`coalesce(sum(${datasetChunks.rowCount}), 0)::bigint`,
+      })
+      .from(datasetChunks)
+      .where(eq(datasetChunks.datasetId, record.id));
+
+    const cumulativeBytes = Number(existingTotals?.totalBytes ?? 0) + byteSize;
+    const cumulativeRows = Number(existingTotals?.totalRows ?? 0) + params.rows.length;
+
+    if (cumulativeBytes > maxDatasetBytes) {
+      return {
+        status: 413,
+        body: {
+          error: `Dataset aggregate byte size (${cumulativeBytes} bytes) exceeds maximum limit (${maxDatasetBytes} bytes).`,
+        },
+      };
+    }
+
+    if (record.expectedByteSize > 0 && cumulativeBytes > record.expectedByteSize) {
+      return {
+        status: 413,
+        body: {
+          error: `Cumulative chunk bytes (${cumulativeBytes}) exceed declared expectedByteSize (${record.expectedByteSize}).`,
+        },
+      };
+    }
+
+    if (cumulativeRows > maxDatasetRows) {
+      return {
+        status: 413,
+        body: {
+          error: `Dataset aggregate row count (${cumulativeRows}) exceeds maximum limit (${maxDatasetRows} rows).`,
+        },
+      };
+    }
+
+    if (record.expectedRowCount > 0 && cumulativeRows > record.expectedRowCount) {
+      return {
+        status: 422,
+        body: {
+          error: `Cumulative chunk rows (${cumulativeRows}) exceed declared expectedRowCount (${record.expectedRowCount}).`,
+        },
+      };
+    }
+
+    const usedExcludingThis = await getWorkspaceUsedStorageBytes(tx, record.workspaceId, record.id);
+    if (usedExcludingThis + cumulativeBytes > maxWorkspaceStorageBytes) {
+      return {
+        status: 429,
+        body: {
+          error: `Workspace storage byte quota exceeded (limit ${maxWorkspaceStorageBytes} bytes).`,
+        },
+      };
+    }
+
     await tx.insert(datasetChunks).values({
       datasetId: record.id,
       workspaceId: record.workspaceId,
@@ -744,7 +1033,7 @@ export type FinalizeDatasetLockedResult =
 
 /**
  * Row-locked transactional dataset finalization: acquires SELECT ... FOR UPDATE on the parent
- * dataset row before validating chunks and transitioning uploadState to READY/FAILED.
+ * dataset row before validating cumulative chunks, byte/row/workspace limits, and transitioning to READY/FAILED.
  */
 export async function finalizeDatasetUploadLocked(params: {
   datasetId: string;
@@ -752,6 +1041,10 @@ export async function finalizeDatasetUploadLocked(params: {
   actorEmail: string;
   checksum?: string;
 }): Promise<FinalizeDatasetLockedResult> {
+  const maxDatasetBytes = resolveMaxDatasetByteSize();
+  const maxDatasetRows = resolveMaxDatasetRowCount();
+  const maxWorkspaceStorageBytes = resolveMaxWorkspaceStorageBytes();
+
   return db.transaction(async (tx) => {
     const [record] = await tx
       .select()
@@ -833,6 +1126,26 @@ export async function finalizeDatasetUploadLocked(params: {
     if (actualRows !== record.expectedRowCount) {
       errors.push(`Expected ${record.expectedRowCount} total rows across chunks but found ${actualRows}.`);
     }
+    if (actualRows > maxDatasetRows) {
+      errors.push(`Total rows (${actualRows}) exceeded maximum dataset row limit (${maxDatasetRows}).`);
+    }
+
+    const totalBytes = chunks.reduce((sum, c) => sum + c.byteSize, 0);
+    if (totalBytes > maxDatasetBytes) {
+      errors.push(`Total dataset bytes (${totalBytes}) exceeded maximum dataset limit (${maxDatasetBytes}).`);
+    }
+    if (record.expectedByteSize > 0 && totalBytes > record.expectedByteSize) {
+      errors.push(
+        `Cumulative chunk bytes (${totalBytes}) exceeded declared expectedByteSize (${record.expectedByteSize}).`
+      );
+    }
+
+    const usedExcludingThis = await getWorkspaceUsedStorageBytes(tx, record.workspaceId, record.id);
+    if (usedExcludingThis + totalBytes > maxWorkspaceStorageBytes) {
+      errors.push(
+        `Workspace storage quota exceeded (${usedExcludingThis + totalBytes} > ${maxWorkspaceStorageBytes} bytes).`
+      );
+    }
 
     const manifestChecksum = sha256Hex(chunks.map((c) => c.chunkHash || '').join('\n'));
     const expectedChecksum = (params.checksum || record.checksum || '').trim().toLowerCase();
@@ -855,7 +1168,6 @@ export async function finalizeDatasetUploadLocked(params: {
       };
     }
 
-    const totalBytes = chunks.reduce((sum, c) => sum + c.byteSize, 0);
     await tx
       .update(datasets)
       .set({
@@ -879,7 +1191,7 @@ export async function finalizeDatasetUploadLocked(params: {
         targetId: record.id,
         details: `Finalized chunked dataset "${record.filename}" (${actualRows} rows, ${chunks.length} chunks, ${totalBytes} bytes).`,
       },
-      { tx }
+      { tx, required: true }
     );
 
     return {
@@ -950,16 +1262,23 @@ workspaceRouter.delete('/datasets/:id', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: Admin or Owner role required to delete datasets.' });
     }
 
-    await db.delete(datasets).where(and(eq(datasets.id, record.id), eq(datasets.workspaceId, record.workspaceId)));
-    await recordServerAuditLog({
-      workspaceId: record.workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'DELETE_DATASET',
-      targetType: 'DATASET',
-      targetId: record.id,
-      details: `Deleted dataset "${record.filename}".`,
+    await withTenantTransaction(user.uid, async (tx) => {
+      await tx
+        .delete(datasets)
+        .where(and(eq(datasets.id, record.id), eq(datasets.workspaceId, record.workspaceId)));
+      await recordServerAuditLog(
+        {
+          workspaceId: record.workspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role,
+          action: 'DELETE_DATASET',
+          targetType: 'DATASET',
+          targetId: record.id,
+          details: `Deleted dataset "${record.filename}".`,
+        },
+        { tx, required: true }
+      );
     });
 
     res.json({ success: true });
@@ -990,13 +1309,15 @@ workspaceRouter.get('/jobs', async (req: AuthRequest, res) => {
         pagination: { limit, offset, count: 0, hasMore: false },
       });
     }
-    const list = await db
-      .select()
-      .from(jobs)
-      .where(inArray(jobs.workspaceId, wsIds))
-      .orderBy(desc(jobs.createdAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const list = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(jobs)
+        .where(inArray(jobs.workspaceId, wsIds))
+        .orderBy(desc(jobs.createdAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
     const hasMore = list.length > limit;
     const page = hasMore ? list.slice(0, limit) : list;
     res.json({
@@ -1170,31 +1491,38 @@ workspaceRouter.post('/jobs', async (req: AuthRequest, res) => {
     }
 
     const completedAt = new Date();
-    // Conditional transition: only advance RUNNING -> COMPLETED so terminal states are never overwritten.
-    const [finished] = await db
-      .update(jobs)
-      .set({
-        status: 'COMPLETED',
-        progressPct: 100,
-        resultJson: resultPayload,
-        completedAt,
-      })
-      .where(and(eq(jobs.id, jobId), eq(jobs.status, 'RUNNING')))
-      .returning();
+    const finalJob = await withTenantTransaction(user.uid, async (tx) => {
+      // Conditional transition: only advance RUNNING -> COMPLETED so terminal states are never overwritten.
+      const [finished] = await tx
+        .update(jobs)
+        .set({
+          status: 'COMPLETED',
+          progressPct: 100,
+          resultJson: resultPayload,
+          completedAt,
+        })
+        .where(and(eq(jobs.id, jobId!), eq(jobs.status, 'RUNNING')))
+        .returning();
 
-    const finalJob =
-      finished ||
-      (await db.select().from(jobs).where(eq(jobs.id, jobId)).limit(1))[0];
+      const resolved =
+        finished ||
+        (await tx.select().from(jobs).where(eq(jobs.id, jobId!)).limit(1))[0];
 
-    await recordServerAuditLog({
-      workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'RUN_JOB',
-      targetType: 'JOB',
-      targetId: jobId,
-      details: String(resultPayload.summary || parsed.data.jobType),
+      await recordServerAuditLog(
+        {
+          workspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role!,
+          action: 'RUN_JOB',
+          targetType: 'JOB',
+          targetId: jobId!,
+          details: String(resultPayload.summary || parsed.data.jobType),
+        },
+        { tx, required: true }
+      );
+
+      return resolved;
     });
 
     res.status(201).json({
@@ -1281,22 +1609,24 @@ workspaceRouter.get('/invitations', async (req: AuthRequest, res) => {
       }
     }
 
-    const list = await db
-      .select({
-        id: invitations.id,
-        workspaceId: invitations.workspaceId,
-        email: invitations.email,
-        role: invitations.role,
-        status: invitations.status,
-        expiresAt: invitations.expiresAt,
-        usedAt: invitations.usedAt,
-        createdAt: invitations.createdAt,
-      })
-      .from(invitations)
-      .where(inArray(invitations.workspaceId, filterIds))
-      .orderBy(desc(invitations.createdAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const list = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select({
+          id: invitations.id,
+          workspaceId: invitations.workspaceId,
+          email: invitations.email,
+          role: invitations.role,
+          status: invitations.status,
+          expiresAt: invitations.expiresAt,
+          usedAt: invitations.usedAt,
+          createdAt: invitations.createdAt,
+        })
+        .from(invitations)
+        .where(inArray(invitations.workspaceId, filterIds))
+        .orderBy(desc(invitations.createdAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
 
     const hasMore = list.length > limit;
     const page = hasMore ? list.slice(0, limit) : list;
@@ -1326,17 +1656,8 @@ workspaceRouter.post('/invitations', async (req: AuthRequest, res) => {
       email: parsed.data.email,
       role: parsed.data.role,
       invitedByUid: user.uid,
-    });
-
-    await recordServerAuditLog({
-      workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'CREATE_INVITATION',
-      targetType: 'INVITATION',
-      targetId: result.invitation.id,
-      details: `Issued single-use hashed invitation for ${parsed.data.email} (${parsed.data.role}).`,
+      invitedByEmail: user.email,
+      invitedByRole: role,
     });
 
     res.status(201).json(result);
@@ -1359,17 +1680,6 @@ workspaceRouter.post('/invitations/accept', async (req: AuthRequest, res) => {
       userUid: user.uid,
       userEmail: user.email,
       emailVerified: user.emailVerified,
-    });
-
-    await recordServerAuditLog({
-      workspaceId: redeemed.workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: redeemed.role,
-      action: 'ACCEPT_INVITATION',
-      targetType: 'WORKSPACE',
-      targetId: redeemed.workspaceId,
-      details: `Redeemed invitation and joined workspace as ${redeemed.role}.`,
     });
 
     res.json({ success: true, ...redeemed });
@@ -1420,17 +1730,19 @@ workspaceRouter.get('/baselines', async (req: AuthRequest, res) => {
     }
 
     const datasetName = typeof req.query.datasetName === 'string' ? req.query.datasetName : null;
-    const rows = await db
-      .select()
-      .from(historicalBaselines)
-      .where(
-        datasetName
-          ? and(inArray(historicalBaselines.workspaceId, wsIds), eq(historicalBaselines.datasetName, datasetName))
-          : inArray(historicalBaselines.workspaceId, wsIds)
-      )
-      .orderBy(desc(historicalBaselines.capturedAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const rows = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(historicalBaselines)
+        .where(
+          datasetName
+            ? and(inArray(historicalBaselines.workspaceId, wsIds), eq(historicalBaselines.datasetName, datasetName))
+            : inArray(historicalBaselines.workspaceId, wsIds)
+        )
+        .orderBy(desc(historicalBaselines.capturedAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
 
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
@@ -1456,19 +1768,21 @@ workspaceRouter.post('/baselines', async (req: AuthRequest, res) => {
     }
 
     const id = `base-${crypto.randomBytes(6).toString('hex')}`;
-    const [created] = await db
-      .insert(historicalBaselines)
-      .values({
-        id,
-        workspaceId,
-        ownerUid: user.uid,
-        datasetName: parsed.data.datasetName,
-        rowCount: parsed.data.rowCount,
-        duplicateRowCount: parsed.data.duplicateRowCount,
-        duplicateIdsCount: parsed.data.duplicateIdsCount,
-        columnStatsJson: parsed.data.columnStats,
-      })
-      .returning();
+    const [created] = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .insert(historicalBaselines)
+        .values({
+          id,
+          workspaceId,
+          ownerUid: user.uid,
+          datasetName: parsed.data.datasetName,
+          rowCount: parsed.data.rowCount,
+          duplicateRowCount: parsed.data.duplicateRowCount,
+          duplicateIdsCount: parsed.data.duplicateIdsCount,
+          columnStatsJson: parsed.data.columnStats,
+        })
+        .returning()
+    );
 
     res.status(201).json({ baseline: created });
   } catch (error) {
@@ -1511,13 +1825,15 @@ workspaceRouter.get('/connectors', async (req: AuthRequest, res) => {
       }
     }
 
-    const list = await db
-      .select()
-      .from(connectors)
-      .where(inArray(connectors.workspaceId, filterIds))
-      .orderBy(desc(connectors.createdAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const list = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(connectors)
+        .where(inArray(connectors.workspaceId, filterIds))
+        .orderBy(desc(connectors.createdAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
 
     const hasMore = list.length > limit;
     const page = hasMore ? list.slice(0, limit) : list;
@@ -1546,22 +1862,40 @@ workspaceRouter.post('/connectors', async (req: AuthRequest, res) => {
     const initialStatus = isImplemented ? 'CONFIGURED_UNVERIFIED' : 'NOT_IMPLEMENTED';
     const id = `conn-${crypto.randomBytes(6).toString('hex')}`;
 
-    const [created] = await db
-      .insert(connectors)
-      .values({
-        id,
-        workspaceId,
-        ownerUid: user.uid,
-        name: parsed.data.name,
-        type: parsed.data.type,
-        host: parsed.data.host || null,
-        port: parsed.data.port ?? null,
-        databaseName: parsed.data.databaseName || null,
-        endpointUrl: parsed.data.endpointUrl || null,
-        status: initialStatus,
-        refreshCadence: parsed.data.refreshCadence,
-      })
-      .returning();
+    const created = await withTenantTransaction(user.uid, async (tx) => {
+      const [row] = await tx
+        .insert(connectors)
+        .values({
+          id,
+          workspaceId,
+          ownerUid: user.uid,
+          name: parsed.data.name,
+          type: parsed.data.type,
+          host: parsed.data.host || null,
+          port: parsed.data.port ?? null,
+          databaseName: parsed.data.databaseName || null,
+          endpointUrl: parsed.data.endpointUrl || null,
+          status: initialStatus,
+          refreshCadence: parsed.data.refreshCadence,
+        })
+        .returning();
+
+      await recordServerAuditLog(
+        {
+          workspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role,
+          action: 'CREATE_CONNECTOR',
+          targetType: 'CONNECTOR',
+          targetId: row.id,
+          details: `Configured ${parsed.data.type} connector "${parsed.data.name}".`,
+        },
+        { tx, required: true }
+      );
+
+      return row;
+    });
 
     res.status(201).json({ connector: created });
   } catch (error) {
@@ -1590,26 +1924,33 @@ workspaceRouter.post('/connectors/:id/test', limitConnectorProbeTraffic, async (
 
     const testedAt = new Date();
     const isReachable = probe.status === 'NETWORK_REACHABLE';
-    const [updated] = await db
-      .update(connectors)
-      .set({
-        status: probe.status,
-        lastTestedAt: testedAt,
-        lastError: isReachable ? null : probe.message,
-      })
-      .where(eq(connectors.id, conn.id))
-      .returning();
+    const updated = await withTenantTransaction(user.uid, async (tx) => {
+      const [row] = await tx
+        .update(connectors)
+        .set({
+          status: probe.status,
+          lastTestedAt: testedAt,
+          lastError: isReachable ? null : probe.message,
+        })
+        .where(eq(connectors.id, conn.id))
+        .returning();
 
-    await recordServerAuditLog({
-      workspaceId: conn.workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'TEST_CONNECTOR',
-      targetType: 'CONNECTOR',
-      targetId: conn.id,
-      details: `${conn.type} probe result: ${probe.status} (${probe.message})`,
-      status: isReachable ? 'SUCCESS' : 'FAILED',
+      await recordServerAuditLog(
+        {
+          workspaceId: conn.workspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role,
+          action: 'TEST_CONNECTOR',
+          targetType: 'CONNECTOR',
+          targetId: conn.id,
+          details: `${conn.type} probe result: ${probe.status} (${probe.message})`,
+          status: isReachable ? 'SUCCESS' : 'FAILED',
+        },
+        { tx, required: true }
+      );
+
+      return row;
     });
 
     res.json({ connector: updated, probe });
@@ -1661,6 +2002,8 @@ export async function upsertWorkspaceDashboardAtomic(params: {
   id?: string;
   workspaceId: string;
   ownerUid: string;
+  actorEmail?: string;
+  actorRole?: string;
   datasetKey: string;
   name: string;
   status?: 'DRAFT' | 'SAVED' | 'PUBLISHED';
@@ -1720,6 +2063,20 @@ export async function upsertWorkspaceDashboardAtomic(params: {
           createdAt: now,
         });
 
+        await recordServerAuditLog(
+          {
+            workspaceId: params.workspaceId,
+            actorUid: params.ownerUid,
+            actorEmail: params.actorEmail || '',
+            actorRole: params.actorRole || 'Analyst',
+            action: 'SAVE_DASHBOARD',
+            targetType: 'DASHBOARD',
+            targetId: updated.id,
+            details: `Saved dashboard "${updated.name}" (v${updated.version}, status=${updated.status}).`,
+          },
+          { tx, required: true }
+        );
+
         return updated;
       }
 
@@ -1754,6 +2111,20 @@ export async function upsertWorkspaceDashboardAtomic(params: {
         createdAt: now,
       });
 
+      await recordServerAuditLog(
+        {
+          workspaceId: params.workspaceId,
+          actorUid: params.ownerUid,
+          actorEmail: params.actorEmail || '',
+          actorRole: params.actorRole || 'Analyst',
+          action: 'SAVE_DASHBOARD',
+          targetType: 'DASHBOARD',
+          targetId: inserted[0].id,
+          details: `Saved dashboard "${inserted[0].name}" (v${inserted[0].version}, status=${inserted[0].status}).`,
+        },
+        { tx, required: true }
+      );
+
       return inserted[0];
     }
 
@@ -1783,6 +2154,20 @@ export async function upsertWorkspaceDashboardAtomic(params: {
       createdAt: now,
     });
 
+    await recordServerAuditLog(
+      {
+        workspaceId: params.workspaceId,
+        actorUid: params.ownerUid,
+        actorEmail: params.actorEmail || '',
+        actorRole: params.actorRole || 'Analyst',
+        action: 'SAVE_DASHBOARD',
+        targetType: 'DASHBOARD',
+        targetId: inserted.id,
+        details: `Saved dashboard "${inserted.name}" (v${inserted.version}, status=${inserted.status}).`,
+      },
+      { tx, required: true }
+    );
+
     return inserted;
   });
 }
@@ -1791,6 +2176,8 @@ export async function patchWorkspaceDashboardAtomic(params: {
   id: string;
   workspaceId: string;
   actorUid: string;
+  actorEmail?: string;
+  actorRole?: string;
   name?: string;
   status?: 'DRAFT' | 'SAVED' | 'PUBLISHED';
   expectedVersion?: number;
@@ -1848,6 +2235,20 @@ export async function patchWorkspaceDashboardAtomic(params: {
       createdAt: now,
     });
 
+    await recordServerAuditLog(
+      {
+        workspaceId: existing.workspaceId,
+        actorUid: params.actorUid,
+        actorEmail: params.actorEmail || '',
+        actorRole: params.actorRole || 'Analyst',
+        action: 'UPDATE_DASHBOARD',
+        targetType: 'DASHBOARD',
+        targetId: updated.id,
+        details: `Updated dashboard "${updated.name}" to v${updated.version} (status=${updated.status}).`,
+      },
+      { tx, required: true }
+    );
+
     return updated;
   });
 }
@@ -1868,17 +2269,19 @@ workspaceRouter.get('/dashboards', async (req: AuthRequest, res) => {
     const datasetKey = typeof req.query.datasetKey === 'string' ? req.query.datasetKey : null;
     const filterIds = requestedWs ? [requestedWs] : wsIds;
 
-    const rows = await db
-      .select()
-      .from(dashboards)
-      .where(
-        datasetKey
-          ? and(inArray(dashboards.workspaceId, filterIds), eq(dashboards.datasetKey, datasetKey))
-          : inArray(dashboards.workspaceId, filterIds)
-      )
-      .orderBy(desc(dashboards.updatedAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const rows = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(dashboards)
+        .where(
+          datasetKey
+            ? and(inArray(dashboards.workspaceId, filterIds), eq(dashboards.datasetKey, datasetKey))
+            : inArray(dashboards.workspaceId, filterIds)
+        )
+        .orderBy(desc(dashboards.updatedAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
 
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
@@ -1907,23 +2310,14 @@ workspaceRouter.post('/dashboards', async (req: AuthRequest, res) => {
       id: parsed.data.id,
       workspaceId: targetWorkspaceId,
       ownerUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
       datasetKey: parsed.data.datasetKey,
       name: parsed.data.name,
       status: parsed.data.status,
       expectedVersion: parsed.data.expectedVersion,
       versionComment: parsed.data.versionComment,
       definitionJson: parsed.data.definitionJson,
-    });
-
-    await recordServerAuditLog({
-      workspaceId: targetWorkspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'SAVE_DASHBOARD',
-      targetType: 'DASHBOARD',
-      targetId: saved.id,
-      details: `Saved dashboard "${saved.name}" (v${saved.version}, status=${saved.status}).`,
     });
 
     res.status(201).json({ dashboard: saved });
@@ -1968,6 +2362,8 @@ workspaceRouter.patch('/dashboards/:id', async (req: AuthRequest, res) => {
       id: record.id,
       workspaceId: record.workspaceId,
       actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
       name: parsed.data.name,
       status: parsed.data.status,
       expectedVersion: parsed.data.expectedVersion,
@@ -1976,17 +2372,6 @@ workspaceRouter.patch('/dashboards/:id', async (req: AuthRequest, res) => {
     });
 
     if (!updated) return res.status(404).json({ error: 'Dashboard not found.' });
-
-    await recordServerAuditLog({
-      workspaceId: record.workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'UPDATE_DASHBOARD',
-      targetType: 'DASHBOARD',
-      targetId: updated.id,
-      details: `Updated dashboard "${updated.name}" to v${updated.version} (status=${updated.status}).`,
-    });
 
     res.json({ dashboard: updated });
   } catch (error) {
@@ -2021,19 +2406,24 @@ workspaceRouter.delete('/dashboards/:id', async (req: AuthRequest, res) => {
       });
     }
 
-    await db
-      .delete(dashboards)
-      .where(and(eq(dashboards.id, record.id), eq(dashboards.workspaceId, record.workspaceId)));
+    await withTenantTransaction(user.uid, async (tx) => {
+      await tx
+        .delete(dashboards)
+        .where(and(eq(dashboards.id, record.id), eq(dashboards.workspaceId, record.workspaceId)));
 
-    await recordServerAuditLog({
-      workspaceId: record.workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'DELETE_DASHBOARD',
-      targetType: 'DASHBOARD',
-      targetId: record.id,
-      details: `Deleted dashboard "${record.name}".`,
+      await recordServerAuditLog(
+        {
+          workspaceId: record.workspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role,
+          action: 'DELETE_DASHBOARD',
+          targetType: 'DASHBOARD',
+          targetId: record.id,
+          details: `Deleted dashboard "${record.name}".`,
+        },
+        { tx, required: true }
+      );
     });
 
     res.json({ success: true, id: record.id });
@@ -2059,17 +2449,19 @@ workspaceRouter.get('/dashboards/:id/versions', async (req: AuthRequest, res) =>
       return res.status(403).json({ error: 'Forbidden: cross-tenant dashboard version access denied.' });
     }
 
-    const versions = await db
-      .select()
-      .from(dashboardVersions)
-      .where(
-        and(
-          eq(dashboardVersions.dashboardId, record.id),
-          eq(dashboardVersions.workspaceId, record.workspaceId)
+    const versions = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(dashboardVersions)
+        .where(
+          and(
+            eq(dashboardVersions.dashboardId, record.id),
+            eq(dashboardVersions.workspaceId, record.workspaceId)
+          )
         )
-      )
-      .orderBy(desc(dashboardVersions.versionNumber))
-      .limit(50);
+        .orderBy(desc(dashboardVersions.versionNumber))
+        .limit(50)
+    );
 
     res.json({ versions });
   } catch (error) {
@@ -2103,22 +2495,26 @@ workspaceRouter.post('/dashboards/:id/versions', async (req: AuthRequest, res) =
       id: record.id,
       workspaceId: record.workspaceId,
       actorUid: user.uid,
+      actorEmail: user.email,
+      actorRole: role,
       versionComment: parsed.data.comment,
       definitionJson: parsed.data.definitionJson,
     });
 
     if (!updated) return res.status(404).json({ error: 'Dashboard not found.' });
 
-    const [latestVersion] = await db
-      .select()
-      .from(dashboardVersions)
-      .where(
-        and(
-          eq(dashboardVersions.dashboardId, record.id),
-          eq(dashboardVersions.versionNumber, updated.version)
+    const [latestVersion] = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(dashboardVersions)
+        .where(
+          and(
+            eq(dashboardVersions.dashboardId, record.id),
+            eq(dashboardVersions.versionNumber, updated.version)
+          )
         )
-      )
-      .limit(1);
+        .limit(1)
+    );
 
     res.status(201).json({ dashboard: updated, version: latestVersion });
   } catch (error) {
@@ -2159,17 +2555,19 @@ workspaceRouter.get('/saved-insights', async (req: AuthRequest, res) => {
     const datasetId = typeof req.query.datasetId === 'string' ? req.query.datasetId : null;
     const filterIds = requestedWs ? [requestedWs] : wsIds;
 
-    const rows = await db
-      .select()
-      .from(savedInsights)
-      .where(
-        datasetId
-          ? and(inArray(savedInsights.workspaceId, filterIds), eq(savedInsights.datasetId, datasetId))
-          : inArray(savedInsights.workspaceId, filterIds)
-      )
-      .orderBy(desc(savedInsights.updatedAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const rows = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(savedInsights)
+        .where(
+          datasetId
+            ? and(inArray(savedInsights.workspaceId, filterIds), eq(savedInsights.datasetId, datasetId))
+            : inArray(savedInsights.workspaceId, filterIds)
+        )
+        .orderBy(desc(savedInsights.updatedAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
 
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
@@ -2196,32 +2594,39 @@ workspaceRouter.post('/saved-insights', async (req: AuthRequest, res) => {
 
     const id = `ins-${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date();
-    const [created] = await db
-      .insert(savedInsights)
-      .values({
-        id,
-        workspaceId: targetWorkspaceId,
-        userUid: user.uid,
-        datasetId: parsed.data.datasetId ?? null,
-        title: parsed.data.title,
-        insightType: parsed.data.insightType,
-        preview: parsed.data.preview,
-        targetTab: parsed.data.targetTab,
-        payloadJson: parsed.data.payload,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
+    const created = await withTenantTransaction(user.uid, async (tx) => {
+      const [row] = await tx
+        .insert(savedInsights)
+        .values({
+          id,
+          workspaceId: targetWorkspaceId,
+          userUid: user.uid,
+          datasetId: parsed.data.datasetId ?? null,
+          title: parsed.data.title,
+          insightType: parsed.data.insightType,
+          preview: parsed.data.preview,
+          targetTab: parsed.data.targetTab,
+          payloadJson: parsed.data.payload,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
 
-    await recordServerAuditLog({
-      workspaceId: targetWorkspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'SAVE_INSIGHT',
-      targetType: 'SAVED_INSIGHT',
-      targetId: id,
-      details: `Bookmarked ${parsed.data.insightType}: "${parsed.data.title}".`,
+      await recordServerAuditLog(
+        {
+          workspaceId: targetWorkspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role,
+          action: 'SAVE_INSIGHT',
+          targetType: 'SAVED_INSIGHT',
+          targetId: id,
+          details: `Bookmarked ${parsed.data.insightType}: "${parsed.data.title}".`,
+        },
+        { tx, required: true }
+      );
+
+      return row;
     });
 
     res.status(201).json({ savedInsight: created });
@@ -2248,19 +2653,24 @@ workspaceRouter.delete('/saved-insights/:id', async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Forbidden: cannot delete another user or workspace saved insight.' });
     }
 
-    await db
-      .delete(savedInsights)
-      .where(and(eq(savedInsights.id, record.id), eq(savedInsights.workspaceId, record.workspaceId)));
+    await withTenantTransaction(user.uid, async (tx) => {
+      await tx
+        .delete(savedInsights)
+        .where(and(eq(savedInsights.id, record.id), eq(savedInsights.workspaceId, record.workspaceId)));
 
-    await recordServerAuditLog({
-      workspaceId: record.workspaceId,
-      actorUid: user.uid,
-      actorEmail: user.email,
-      actorRole: role,
-      action: 'DELETE_SAVED_INSIGHT',
-      targetType: 'SAVED_INSIGHT',
-      targetId: record.id,
-      details: `Removed saved insight "${record.title}".`,
+      await recordServerAuditLog(
+        {
+          workspaceId: record.workspaceId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          actorRole: role,
+          action: 'DELETE_SAVED_INSIGHT',
+          targetType: 'SAVED_INSIGHT',
+          targetId: record.id,
+          details: `Removed saved insight "${record.title}".`,
+        },
+        { tx, required: true }
+      );
     });
 
     res.json({ success: true });
@@ -2293,13 +2703,15 @@ workspaceRouter.get('/audit-logs', async (req: AuthRequest, res) => {
       }
     }
 
-    const logs = await db
-      .select()
-      .from(auditLogs)
-      .where(inArray(auditLogs.workspaceId, filterIds))
-      .orderBy(desc(auditLogs.createdAt))
-      .limit(limit + 1)
-      .offset(offset);
+    const logs = await withTenantTransaction(user.uid, async (tx) =>
+      tx
+        .select()
+        .from(auditLogs)
+        .where(inArray(auditLogs.workspaceId, filterIds))
+        .orderBy(desc(auditLogs.createdAt))
+        .limit(limit + 1)
+        .offset(offset)
+    );
 
     const hasMore = logs.length > limit;
     const page = hasMore ? logs.slice(0, limit) : logs;

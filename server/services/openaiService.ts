@@ -55,10 +55,15 @@ export interface StructuredJsonRequest {
   temperature?: number;
 }
 
-export async function generateStructuredJson(
+export interface StructuredJsonResult {
+  content: string;
+  totalTokens: number;
+}
+
+export async function generateStructuredJsonWithUsage(
   ai: OpenAI,
   options: StructuredJsonRequest
-): Promise<string> {
+): Promise<StructuredJsonResult> {
   const modelCandidates = getOpenAiModelCandidates();
   let lastError: unknown = null;
 
@@ -85,11 +90,29 @@ export async function generateStructuredJson(
         },
       });
       const content = response.choices?.[0]?.message?.content;
-      if (content) return content;
+      if (content) {
+        const reportedTokens = response.usage?.total_tokens;
+        const estimatedTokens =
+          typeof reportedTokens === 'number' && Number.isFinite(reportedTokens)
+            ? Math.max(1, Math.round(reportedTokens))
+            : Math.max(
+                100,
+                Math.ceil((options.systemPrompt.length + options.userContent.length + content.length) / 4)
+              );
+        return { content, totalTokens: estimatedTokens };
+      }
     } catch (err) {
       lastError = err;
     }
   }
 
   throw lastError || new Error('All ChatGPT model candidates exhausted');
+}
+
+export async function generateStructuredJson(
+  ai: OpenAI,
+  options: StructuredJsonRequest
+): Promise<string> {
+  const result = await generateStructuredJsonWithUsage(ai, options);
+  return result.content;
 }

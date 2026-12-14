@@ -286,6 +286,37 @@ export const savedInsights = pgTable(
   ]
 );
 
+export const rateLimitBuckets = pgTable(
+  'rate_limit_buckets',
+  {
+    bucketKey: text('bucket_key').notNull(),
+    windowStart: timestamp('window_start').notNull(),
+    requestCount: integer('request_count').notNull().default(1),
+    expiresAt: timestamp('expires_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('rate_limit_bucket_window_unique').on(table.bucketKey, table.windowStart),
+    index('rate_limit_expires_idx').on(table.expiresAt),
+  ]
+);
+
+export const aiUsageLedger = pgTable(
+  'ai_usage_ledger',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id')
+      .references(() => workspaces.id, { onDelete: 'cascade' })
+      .notNull(),
+    monthKey: text('month_key').notNull(),
+    requestsCount: integer('requests_count').notNull().default(0),
+    estimatedTokens: integer('estimated_tokens').notNull().default(0),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('ai_usage_workspace_month_unique').on(table.workspaceId, table.monthKey),
+  ]
+);
+
 export const usersRelations = relations(users, ({ many }) => ({
   workspaces: many(workspaces),
   memberships: many(workspaceMembers),
@@ -305,4 +336,5 @@ export const workspacesRelations = relations(workspaces, ({ one, many }) => ({
   jobs: many(jobs),
   invitations: many(invitations),
   savedInsights: many(savedInsights),
+  aiUsage: many(aiUsageLedger),
 }));

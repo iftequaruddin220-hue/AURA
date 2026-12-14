@@ -27,7 +27,7 @@ AURA (Autonomous Unified Reporting & Analytics) is a B2B analytics workspace bui
                 │                                      │
    ┌────────────▼────────────┐            ┌────────────▼────────────┐
    │ PostgreSQL (Drizzle ORM)│            │ OpenAI API (Optional)   │
-   │ 13 tables + migrations  │            │ Narrative & Draft Code  │
+   │ 15 tables + RLS + TLS   │            │ Narrative & Draft Code  │
    └─────────────────────────┘            └─────────────────────────┘
 ```
 
@@ -36,11 +36,11 @@ AURA (Autonomous Unified Reporting & Analytics) is a B2B analytics workspace bui
 | Feature | Maturity Label | Notes |
 |---|---|---|
 | CSV / XLSX / TSV / JSON ingestion & profiling | **Implemented** | Client-side parser (`papaparse` + `read-excel-file` for `.xlsx`), international number normalization, and deterministic profiling (`src/lib/`). |
-| Deterministic analytics (KPIs, RCA, Forecast, Anomalies, Scenarios, Dashboards) | **Implemented & Unit-Tested** | Covered by `test/edgeCases.test.ts` and `test/dashboardEngine.test.ts`. |
-| Firebase Auth + Server Workspace RBAC | **Implemented** | Server verifies Firebase ID tokens via Admin SDK, supports `X-Workspace-Id` / body scoping, and enforces Admin-only reads for audit logs, invitations, and connectors. |
-| PostgreSQL persistence & row-locked chunk uploads | **Implemented & DB-Tested** | 13 Drizzle tables (`users`, `workspaces`, `workspace_members`, `datasets`, `dataset_chunks`, `dashboards`, `dashboard_versions`, `jobs`, `invitations`, `historical_baselines`, `connectors`, `audit_logs`, `saved_insights`), `SELECT ... FOR UPDATE` chunk/finalization locking, per-workspace quotas, and abandoned upload cleanup. |
-| Transactional workspace invitations | **Implemented & DB-Tested** | Single-use SHA-256 hashed tokens requiring `email_verified === true`, redeemed atomically without ever lowering an existing member's role. |
-| Ask AURA / Executive Briefing / Dashboard AI Planner | **Optional (Implemented)** | Requires `OPENAI_API_KEY`; deterministic analytics and deterministic dashboard planner work without it. Server-side DLP masks emails (including domain), SSNs, Luhn-verified/grouped payment cards (strings and numeric JSON values), formatted phone numbers, and API secrets; best-effort layer, not compliance-grade DLP. |
+| Deterministic analytics (KPIs, RCA, Forecast, Anomalies, Scenarios, Dashboards) | **Implemented & Unit-Tested** | Covered by `test/edgeCases.test.ts`, `test/mathIntegrity.test.ts`, and `test/dashboardEngine.test.ts`. |
+| Firebase Auth + Server Workspace RBAC + PostgreSQL RLS | **Implemented & DB-Tested** | Server verifies Firebase ID tokens via Admin SDK, scopes workspace requests via `X-Workspace-Id` / body, runs tenant queries inside `aura_tenant_rls` Row-Level Security transactions, and enforces Admin-only reads for audit logs, invitations, and connectors. |
+| PostgreSQL persistence & row-locked chunk uploads | **Implemented & DB-Tested** | 15 Drizzle tables (`users`, `workspaces`, `workspace_members`, `datasets`, `dataset_chunks`, `dashboards`, `dashboard_versions`, `jobs`, `invitations`, `historical_baselines`, `connectors`, `audit_logs`, `saved_insights`, `rate_limit_buckets`, `ai_usage_ledger`), `SELECT ... FOR UPDATE` chunk/finalization locking, cumulative byte/row/workspace-storage quotas, paginated `/chunks` reads, and abandoned upload cleanup. |
+| Transactional workspace invitations | **Implemented & DB-Tested** | Single-use SHA-256 hashed tokens requiring `email_verified === true`, redeemed atomically without ever lowering an existing member's role, and persisting `EXPIRED` state cleanly before returning `INVITATION_EXPIRED`. |
+| Ask AURA / Executive Briefing / Dashboard AI Planner | **Optional (Implemented)** | Requires `OPENAI_API_KEY`; deterministic analytics and deterministic dashboard planner work without it. Server-side DLP masks emails (including domain), SSNs, Luhn-verified/grouped payment cards (strings and numeric JSON values), formatted phone numbers, and API secrets; enforced by pre-auth IP rate limiting, PostgreSQL-backed rate buckets, and per-workspace monthly request/token budgets. |
 | DAX / SQL Studio generation | **Draft Only** | Outputs `DRAFT_UNVALIDATED` code with static dialect warnings; never executed automatically. |
 | Saved analysis bookmarks (`Saved Insights`) | **Implemented (Hybrid)** | Authenticated users persist bookmarks to PostgreSQL (`saved_insights` table, workspace-isolated); signed-out users store bookmarks locally in IndexedDB. |
 | Analytical jobs (`DATASET_AUDIT`, `BASELINE_SNAPSHOT`, `SCHEMA_VALIDATION`) | **Synchronous Operations** | Execute synchronously inside authenticated requests with conditional state transitions (`RUNNING -> COMPLETED/FAILED`); mid-run cancellation returns `409 Conflict`. |
@@ -58,13 +58,13 @@ bun run dev
 
 Open `http://localhost:3000`. Configure environment variables in `.env` (see `.env.example`):
 
-- `SQL_HOST`, `SQL_PORT`, `SQL_SSL`, `SQL_SSL_REJECT_UNAUTHORIZED`, `SQL_STATEMENT_TIMEOUT_MS`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`: PostgreSQL runtime connection settings (compatible with Cloud SQL, Neon, Supabase, and RDS).
+- `SQL_HOST`, `SQL_PORT`, `SQL_SSL`, `SQL_SSL_CA`, `SQL_SSL_REJECT_UNAUTHORIZED`, `SQL_STATEMENT_TIMEOUT_MS`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`: PostgreSQL runtime connection settings. In `NODE_ENV=production`, TLS with verified certificates (`rejectUnauthorized=true`) is mandatory unless explicitly running with a custom CA (`SQL_SSL_CA`); disabling TLS or certificate verification causes startup failure.
 - `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`: PostgreSQL admin credentials for Drizzle migrations.
 - `FIREBASE_PROJECT_ID` & `GOOGLE_APPLICATION_CREDENTIALS`: Server-side Firebase Admin configuration (Application Default Credentials are provided automatically on GCP / Cloud Run).
 - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`: Client-side Firebase Web SDK settings for Google Sign-In.
 - `BOOTSTRAP_OWNER_EMAIL`: Optional one-time initial `Owner` promotion (requires `email_verified === true` and zero existing `Owner` rows in `users`, serialized via transaction advisory lock).
-- `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_TIMEOUT_MS`: Optional OpenAI configuration (40s default timeout, 1 automatic retry).
-- `MAX_WORKSPACES_PER_USER`, `MAX_DATASETS_PER_WORKSPACE`: Optional per-account and per-workspace resource quotas (defaults: 20 and 50).
+- `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_TIMEOUT_MS`, `MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE`, `MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE`: Optional OpenAI configuration (40s default timeout, 1 automatic retry) and per-workspace monthly AI quota guards.
+- `MAX_WORKSPACES_PER_USER`, `MAX_DATASETS_PER_WORKSPACE`, `MAX_DATASET_BYTE_SIZE`, `MAX_DATASET_ROW_COUNT`, `MAX_WORKSPACE_STORAGE_BYTES`, `MAX_IN_MEMORY_DATASET_BYTES`, `RATE_LIMIT_IP_PER_MINUTE`: Optional account, dataset upload/storage, and IP rate-limit quotas (defaults: 20 workspaces, 50 datasets, 100 MB dataset, 250k rows, 500 MB workspace storage, 25 MB full-row endpoint limit, 120 IP req/min).
 
 Keep all private keys, service-account JSON files, and database credentials out of version control and never expose secrets via `VITE_*`.
 
@@ -82,17 +82,18 @@ bun run db:migrate    # Apply committed migrations to PostgreSQL
 ```sh
 bun run check:secrets # Scan tracked files for API keys, PEM keys, and credential files
 bun run lint          # Strict TypeScript type checking (tsc --noEmit)
-bun run test          # Secret scan + edgeCases + dashboardEngine + apiSecurity suites
+bun run test          # Secret scan + edgeCases + mathIntegrity + dashboardEngine + apiSecurity suites
 bun run build         # Production frontend (Vite) and server (esbuild) bundle
 bun run start         # Run compiled production server (enforces NODE_ENV=production)
 ```
 
 A production multi-stage `Dockerfile` (non-root `aura` user, `NODE_ENV=production`, `/api/live` healthcheck) is included for Cloud Run and container deployments.
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs frozen-lockfile installation, dependency audit, secret scanning, migration presence checks, strict type checking, live PostgreSQL + security test suites, and production builds on push and pull requests.
+GitHub Actions CI (`.github/workflows/ci.yml`) runs frozen-lockfile installation, dependency audit (`bun audit --audit-level=high`), secret scanning, migration presence checks, strict type checking, live PostgreSQL + security test suites, and production builds on push and pull requests.
 
 ## Operational Notes
 
 - `/api/ready` caches database probes for 5 seconds, separates `coreReady` (PostgreSQL `SELECT 1` + Firebase Admin initialized) from `aiCapability` (`AVAILABLE` vs `NOT_CONFIGURED`), and avoids exposing internal model names or raw error details.
 - Signed-in workspaces treat PostgreSQL as authoritative; signed-out mode remains strictly browser-local in IndexedDB without background network sync.
-- Rate limiting on AI routes, `/api/v1/*`, and connector probes currently uses an in-process memory store; introduce a shared store (e.g., Redis) before horizontally scaling across multiple instances.
+- Multi-instance rate limiting (`rate_limit_buckets`) and per-workspace monthly AI spend caps (`ai_usage_ledger`) are persisted in PostgreSQL; pre-authentication IP rate limiting runs before Firebase token verification on protected `/api/v1/*` and `/api/*` AI routes.
+- **GitHub Repository Settings (CodeQL & Pages):** Use GitHub CodeQL **Default setup** (or a single advanced CodeQL workflow—never both simultaneously to avoid SARIF duplicate-analysis conflicts). Disable automated GitHub Pages builds unless deploying a static marketing bundle, as AURA requires the Express + PostgreSQL server runtime.

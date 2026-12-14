@@ -4,6 +4,7 @@ import { db } from '../../src/db/index.ts';
 import { invitations, workspaceMembers, workspaces } from '../../src/db/schema.ts';
 import type { UserRole } from '../../src/types.ts';
 import { ROLE_RANK } from '../middleware/auth.ts';
+import { recordServerAuditLog } from './auditService.ts';
 
 export function generateSecureInvitationToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
@@ -29,27 +30,48 @@ export async function createWorkspaceInvitation(params: {
   email: string;
   role: UserRole;
   invitedByUid: string;
+  invitedByEmail?: string;
+  invitedByRole?: string;
   ttlDays?: number;
 }) {
   const { rawToken, tokenHash } = generateSecureInvitationToken();
   const id = `inv-${crypto.randomBytes(8).toString('hex')}`;
   const ttlMs = Math.max(1, Math.min(30, params.ttlDays ?? 7)) * 24 * 60 * 60 * 1000;
   const expiresAt = new Date(Date.now() + ttlMs);
+  const normalizedEmail = params.email.trim().toLowerCase();
 
   try {
-    const [created] = await db
-      .insert(invitations)
-      .values({
-        id,
-        workspaceId: params.workspaceId,
-        email: params.email.trim().toLowerCase(),
-        role: params.role,
-        invitedByUid: params.invitedByUid,
-        tokenHash,
-        status: 'PENDING',
-        expiresAt,
-      })
-      .returning();
+    const created = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .insert(invitations)
+        .values({
+          id,
+          workspaceId: params.workspaceId,
+          email: normalizedEmail,
+          role: params.role,
+          invitedByUid: params.invitedByUid,
+          tokenHash,
+          status: 'PENDING',
+          expiresAt,
+        })
+        .returning();
+
+      await recordServerAuditLog(
+        {
+          workspaceId: params.workspaceId,
+          actorUid: params.invitedByUid,
+          actorEmail: params.invitedByEmail || '',
+          actorRole: params.invitedByRole || 'Admin',
+          action: 'CREATE_INVITATION',
+          targetType: 'INVITATION',
+          targetId: row.id,
+          details: `Issued single-use hashed invitation for ${normalizedEmail} (${params.role}).`,
+        },
+        { tx, required: true }
+      );
+
+      return row;
+    });
 
     return {
       invitation: {
@@ -84,28 +106,33 @@ export async function redeemWorkspaceInvitation(params: {
   const normalizedUserEmail = params.userEmail.trim().toLowerCase();
 
   try {
-    return await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       const [inv] = await tx
         .select()
         .from(invitations)
         .where(eq(invitations.tokenHash, tokenHash))
+        .for('update')
         .limit(1);
 
       if (!inv) {
-        throw new Error('INVITATION_INVALID');
+        return { kind: 'ERROR' as const, code: 'INVITATION_INVALID' };
+      }
+      if (inv.status === 'EXPIRED') {
+        return { kind: 'ERROR' as const, code: 'INVITATION_EXPIRED' };
       }
       if (inv.status !== 'PENDING' || inv.usedAt) {
-        throw new Error('INVITATION_USED');
+        return { kind: 'ERROR' as const, code: 'INVITATION_USED' };
       }
       if (inv.expiresAt.getTime() < Date.now()) {
+        // Persist EXPIRED status and commit cleanly before returning the error code.
         await tx
           .update(invitations)
           .set({ status: 'EXPIRED' })
           .where(and(eq(invitations.id, inv.id), eq(invitations.status, 'PENDING')));
-        throw new Error('INVITATION_EXPIRED');
+        return { kind: 'ERROR' as const, code: 'INVITATION_EXPIRED' };
       }
       if (inv.email.toLowerCase() !== normalizedUserEmail) {
-        throw new Error('INVITATION_EMAIL_MISMATCH');
+        return { kind: 'ERROR' as const, code: 'INVITATION_EMAIL_MISMATCH' };
       }
 
       // Atomic single-use claim: concurrent redemptions collide here and only one receives a row.
@@ -116,7 +143,7 @@ export async function redeemWorkspaceInvitation(params: {
         .returning();
 
       if (!updated[0]) {
-        throw new Error('INVITATION_USED');
+        return { kind: 'ERROR' as const, code: 'INVITATION_USED' };
       }
 
       // Never demote an existing workspace owner or higher-privileged member when redeeming an invite.
@@ -153,8 +180,27 @@ export async function redeemWorkspaceInvitation(params: {
           set: { role: effectiveRole },
         });
 
-      return { workspaceId: inv.workspaceId, role: effectiveRole };
+      await recordServerAuditLog(
+        {
+          workspaceId: inv.workspaceId,
+          actorUid: params.userUid,
+          actorEmail: normalizedUserEmail,
+          actorRole: effectiveRole,
+          action: 'ACCEPT_INVITATION',
+          targetType: 'WORKSPACE',
+          targetId: inv.workspaceId,
+          details: `Redeemed invitation and joined workspace as ${effectiveRole}.`,
+        },
+        { tx, required: true }
+      );
+
+      return { kind: 'ACCEPTED' as const, workspaceId: inv.workspaceId, role: effectiveRole };
     });
+
+    if (outcome.kind === 'ERROR') {
+      throw new Error(outcome.code);
+    }
+    return { workspaceId: outcome.workspaceId, role: outcome.role };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('INVITATION_')) {
       throw error;

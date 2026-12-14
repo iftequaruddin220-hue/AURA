@@ -28,12 +28,30 @@ if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
 }
 
 const rawSsl = (process.env.SQL_SSL || '').trim().toLowerCase();
-const ssl =
-  !rawSsl || rawSsl === 'false' || rawSsl === '0' || rawSsl === 'disable' || rawSsl === 'off'
+const isProd = process.env.NODE_ENV === 'production';
+const rejectUnauthorizedFalse =
+  (process.env.SQL_SSL_REJECT_UNAUTHORIZED || 'true').trim().toLowerCase() === 'false';
+
+if (
+  isProd &&
+  (rawSsl === 'false' ||
+    rawSsl === '0' ||
+    rawSsl === 'disable' ||
+    rawSsl === 'off' ||
+    rawSsl === 'no-verify' ||
+    rawSsl === 'allow-self-signed' ||
+    rejectUnauthorizedFalse)
+) {
+  throw new Error('Production Drizzle migrations require encrypted PostgreSQL TLS with rejectUnauthorized=true.');
+}
+
+const ssl = isProd
+  ? { rejectUnauthorized: true }
+  : !rawSsl || rawSsl === 'false' || rawSsl === '0' || rawSsl === 'disable' || rawSsl === 'off'
     ? false
     : rawSsl === 'no-verify' || rawSsl === 'allow-self-signed'
       ? { rejectUnauthorized: false }
-      : { rejectUnauthorized: (process.env.SQL_SSL_REJECT_UNAUTHORIZED || 'true').trim().toLowerCase() !== 'false' };
+      : { rejectUnauthorized: !rejectUnauthorizedFalse };
 
 export default defineConfig({
   schema: './src/db/schema.ts',

@@ -26,6 +26,10 @@ import type {
  * and safely migrates legacy pre-v1 records stored in PostgreSQL before schemaVersion=1.
  */
 export const PERSISTED_DATASET_SCHEMA_VERSION = 1 as const;
+export const MAX_DATASET_BYTE_SIZE = 100_000_000;
+export const MAX_DATASET_ROW_COUNT = 250_000;
+export const MAX_WORKSPACE_STORAGE_BYTES = 500_000_000;
+export const MAX_IN_MEMORY_DATASET_BYTES = 25_000_000;
 
 export interface PersistedDatasetV1 {
   schemaVersion: typeof PERSISTED_DATASET_SCHEMA_VERSION;
@@ -97,7 +101,8 @@ const domainSchema = z.object({
 
 /**
  * Zod request schema for POST /api/v1/datasets.
- * Preserves every DatasetState field required by isRestorableDataset() while stripping unknown keys.
+ * Preserves every DatasetState field required by isRestorableDataset() while stripping unknown keys
+ * and enforcing aggregate row and byte ceilings.
  */
 export const saveDatasetRequestSchema = z.object({
   schemaVersion: z.literal(PERSISTED_DATASET_SCHEMA_VERSION).optional().default(PERSISTED_DATASET_SCHEMA_VERSION),
@@ -109,12 +114,12 @@ export const saveDatasetRequestSchema = z.object({
   sourceFiles: z.array(z.string().max(200)).max(50).optional(),
   sheetNames: z.array(z.string().max(120)).max(50).optional(),
   activeSheet: z.string().max(120).optional(),
-  cleanedRows: z.array(z.record(z.string(), z.unknown())).optional().default([]),
+  cleanedRows: z.array(z.record(z.string(), z.unknown())).max(MAX_DATASET_ROW_COUNT).optional().default([]),
   columnProfiles: z.array(z.record(z.string(), z.unknown())).optional().default([]),
   storageMode: z.enum(['INLINE_JSON', 'CHUNKED_DB']).optional().default('INLINE_JSON'),
-  totalRowCount: z.number().int().min(0).optional(),
+  totalRowCount: z.number().int().min(0).max(MAX_DATASET_ROW_COUNT).optional(),
   chunkCount: z.number().int().min(0).max(500).optional().default(0),
-  expectedByteSize: z.number().int().min(0).max(100_000_000).optional().default(0),
+  expectedByteSize: z.number().int().min(0).max(MAX_DATASET_BYTE_SIZE).optional().default(0),
   checksum: z.string().trim().max(128).optional().nullable(),
   // Required analytical state
   qualityReport: qualityReportSchema.optional(),

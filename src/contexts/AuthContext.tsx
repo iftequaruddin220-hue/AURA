@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase';
 import { getJson } from '../lib/apiClient';
@@ -58,6 +58,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const profileRequestSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      profileRequestSeqRef.current += 1;
+    };
+  }, []);
 
   // Tokens are retrieved dynamically from Firebase Auth SDK memory — never persisted to localStorage/sessionStorage.
   const getIdToken = useCallback(
@@ -73,9 +83,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const loadServerProfile = useCallback(async (user: FirebaseUser) => {
+    const requestSeq = ++profileRequestSeqRef.current;
+    const isStale = () => !isMountedRef.current || profileRequestSeqRef.current !== requestSeq;
     try {
       const token = await user.getIdToken();
+      if (isStale()) return;
       const me = await getJson<AuthMeResponse>('/api/v1/auth/me', { token });
+      if (isStale()) return;
       setProfile(me.user);
       setDefaultPermissions(me.permissions || {});
       setWorkspaces(me.workspaces || []);
@@ -85,6 +99,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
       setAuthError(null);
     } catch (error) {
+      if (isStale()) return;
       setAuthError(error instanceof Error ? error.message : 'Unable to verify your workspace session.');
       setProfile(null);
       setDefaultPermissions({});
@@ -104,19 +119,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!isMountedRef.current) return;
       setFirebaseUser(user);
       if (user) {
         await loadServerProfile(user);
       } else {
+        profileRequestSeqRef.current += 1;
         setProfile(null);
         setDefaultPermissions({});
         setWorkspaces([]);
         setActiveWorkspaceId(null);
         setAuthError(null);
       }
-      setIsLoading(false);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+      }
     });
-    return () => unsubscribe();
+    return () => {
+      profileRequestSeqRef.current += 1;
+      unsubscribe();
+    };
   }, [loadServerProfile]);
 
   const signInWithGoogle = useCallback(async () => {
@@ -127,10 +149,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     try {
       const result = await signInWithPopup(auth, googleAuthProvider);
+      if (!isMountedRef.current) return;
       if (result.user) {
         await loadServerProfile(result.user);
       }
     } catch (error: any) {
+      if (!isMountedRef.current) return;
       if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
         return;
       }
@@ -139,10 +163,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [loadServerProfile]);
 
   const signOutUser = useCallback(async () => {
+    profileRequestSeqRef.current += 1;
     setAuthError(null);
     if (auth) {
       await signOut(auth);
     }
+    if (!isMountedRef.current) return;
     setProfile(null);
     setDefaultPermissions({});
     setWorkspaces([]);

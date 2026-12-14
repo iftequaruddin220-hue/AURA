@@ -6,7 +6,7 @@ import 'dotenv/config';
 import { healthRouter } from './server/routes/healthRoutes.ts';
 import { aiRouter } from './server/routes/aiRoutes.ts';
 import { cleanupAbandonedUploads, workspaceRouter } from './server/routes/workspaceRoutes.ts';
-import { isDatabaseConfigured, pool } from './src/db/index.ts';
+import { assertProductionDatabaseSecurity, isDatabaseConfigured, pool } from './src/db/index.ts';
 
 function resolveRequestId(rawHeader: string | string[] | undefined): string {
   const candidate = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
@@ -130,6 +130,8 @@ export function createApp(): express.Express {
 }
 
 async function startServer() {
+  assertProductionDatabaseSecurity();
+
   const rawPort = process.env.PORT || '3000';
   const portValue = Number(rawPort);
   if (!Number.isSafeInteger(portValue) || portValue <= 0 || portValue > 65535) {

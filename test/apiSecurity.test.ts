@@ -9,12 +9,16 @@ import { eq } from 'drizzle-orm';
 import { createApp } from '../server.ts';
 import { extractRequestedWorkspaceId, hasMinimumRole, type AuthRequest } from '../server/middleware/auth.ts';
 import {
+  checkWorkspaceAiBudget,
   limitAiTraffic,
   limitConnectorProbeTraffic,
+  limitPreAuthIpTraffic,
   getAiTrafficStats,
   getAiWindowCountForKey,
+  recordWorkspaceAiUsage,
   resetAiTrafficForTests,
 } from '../server/middleware/rateLimit.ts';
+import { MANDATORY_AUDIT_ACTIONS, recordServerAuditLog } from '../server/services/auditService.ts';
 import { inspectAndRedactAiPayload } from '../server/services/dlpService.ts';
 import { resolveOpenAiTimeoutMs } from '../server/services/openaiService.ts';
 import {
@@ -40,6 +44,7 @@ import {
   saveDatasetChunkLocked,
   upsertWorkspaceDashboardAtomic,
   upsertWorkspaceDatasetAtomic,
+  WorkspaceQuotaExceededError,
 } from '../server/routes/workspaceRoutes.ts';
 import { scanPii, maskPiiValue } from '../src/lib/piiDetector.ts';
 import { computeDataDrift, createBaselineSnapshot } from '../src/lib/connectorEngine.ts';
@@ -52,17 +57,29 @@ import {
   buildNormalizedPersistedDataset,
   deserializeDatasetFromServer,
   isRestorableDataset,
+  MAX_DATASET_BYTE_SIZE,
+  MAX_DATASET_ROW_COUNT,
   saveDatasetRequestSchema,
   serializeDatasetForServer,
 } from '../src/lib/datasetPersistence.ts';
 import { calculateDataTrustScore } from '../src/lib/autonomousOrchestrator.ts';
 import { evaluateProductionQualityGate } from '../src/lib/productionQualityGate.ts';
-import { db, isDatabaseConfigured, parseSqlPort, parseSqlSsl, pool } from '../src/db/index.ts';
 import {
+  assertProductionDatabaseSecurity,
+  db,
+  isDatabaseConfigured,
+  parseSqlPort,
+  parseSqlSsl,
+  pool,
+  withTenantTransaction,
+} from '../src/db/index.ts';
+import {
+  auditLogs,
   dashboards,
   dashboardVersions,
   datasets,
   datasetChunks,
+  invitations,
   savedInsights,
   users,
   workspaceMembers,
@@ -274,9 +291,59 @@ async function runTests() {
       parseSqlPort('5433') === 5433 &&
         parseSqlPort(undefined) === 5432 &&
         parseSqlSsl('true', 'true') !== false &&
-        parseSqlSsl('false', undefined) === false,
+        parseSqlSsl('false', undefined, { production: false }) === false,
       'PostgreSQL pool helpers parse custom SQL_PORT and SQL_SSL settings'
     );
+
+    // Production PostgreSQL TLS fail-closed guarantees
+    const prodDefaultSsl = parseSqlSsl(undefined, undefined, { production: true });
+    assert(
+      typeof prodDefaultSsl === 'object' && prodDefaultSsl !== null && prodDefaultSsl.rejectUnauthorized === true,
+      'Production PostgreSQL TLS defaults to enabled with rejectUnauthorized=true'
+    );
+    let prodDisableThrew = false;
+    try {
+      parseSqlSsl('false', undefined, { production: true });
+    } catch {
+      prodDisableThrew = true;
+    }
+    let prodNoVerifyThrew = false;
+    try {
+      parseSqlSsl('true', 'false', { production: true });
+    } catch {
+      prodNoVerifyThrew = true;
+    }
+    let prodStartupGuardThrew = false;
+    const prevHost = process.env.SQL_HOST;
+    const prevUser = process.env.SQL_USER;
+    const prevPass = process.env.SQL_PASSWORD;
+    const prevDb = process.env.SQL_DB_NAME;
+    process.env.SQL_HOST = 'db.example.internal';
+    process.env.SQL_USER = 'aura';
+    process.env.SQL_PASSWORD = 'pw';
+    process.env.SQL_DB_NAME = 'aura_prod';
+    try {
+      assertProductionDatabaseSecurity({
+        NODE_ENV: 'production',
+        SQL_HOST: 'db.example.internal',
+        SQL_USER: 'aura',
+        SQL_PASSWORD: 'pw',
+        SQL_DB_NAME: 'aura_prod',
+        SQL_SSL: 'disable',
+      });
+    } catch {
+      prodStartupGuardThrew = true;
+    } finally {
+      if (prevHost === undefined) delete process.env.SQL_HOST; else process.env.SQL_HOST = prevHost;
+      if (prevUser === undefined) delete process.env.SQL_USER; else process.env.SQL_USER = prevUser;
+      if (prevPass === undefined) delete process.env.SQL_PASSWORD; else process.env.SQL_PASSWORD = prevPass;
+      if (prevDb === undefined) delete process.env.SQL_DB_NAME; else process.env.SQL_DB_NAME = prevDb;
+    }
+    assert(
+      prodDisableThrew && prodNoVerifyThrew && prodStartupGuardThrew,
+      'Production PostgreSQL TLS validation fails closed when SSL or certificate verification is disabled'
+    );
+
     assert(
       resolveOpenAiTimeoutMs() >= 30_000,
       'OpenAI client timeout is raised to >= 30 seconds for complex dashboard generation'
@@ -285,6 +352,47 @@ async function runTests() {
       parsePagination({ limit: '500', offset: '-5' }, 50, 100).limit === 100 &&
         parsePagination({ limit: '500', offset: '-5' }, 50, 100).offset === 0,
       'parsePagination clamps limit and rejects negative offsets safely'
+    );
+
+    // Pre-authentication IP rate limiter blocks unauthenticated / forged-token floods before requireAuth
+    resetAiTrafficForTests();
+    const prevIpLimit = process.env.RATE_LIMIT_IP_PER_MINUTE;
+    process.env.RATE_LIMIT_IP_PER_MINUTE = '3';
+    let preAuth429Seen = false;
+    let preAuthCode = '';
+    try {
+      for (let i = 0; i < 4; i++) {
+        let statusSent = 200;
+        let payloadSent: any = null;
+        const fakeReq = {
+          headers: {},
+          ip: '198.51.100.77',
+          socket: { remoteAddress: '198.51.100.77' },
+        } as unknown as AuthRequest;
+        const fakeRes = {
+          setHeader() {},
+          status(code: number) {
+            statusSent = code;
+            return this;
+          },
+          json(body: any) {
+            payloadSent = body;
+          },
+        } as any;
+        await limitPreAuthIpTraffic(fakeReq, fakeRes, () => {});
+        if (statusSent === 429) {
+          preAuth429Seen = true;
+          preAuthCode = payloadSent?.code || '';
+        }
+      }
+    } finally {
+      if (prevIpLimit === undefined) delete process.env.RATE_LIMIT_IP_PER_MINUTE;
+      else process.env.RATE_LIMIT_IP_PER_MINUTE = prevIpLimit;
+      resetAiTrafficForTests();
+    }
+    assert(
+      preAuth429Seen && preAuthCode === 'IP_RATE_LIMIT_EXCEEDED',
+      'limitPreAuthIpTraffic blocks repeated pre-auth request floods with HTTP 429 IP_RATE_LIMIT_EXCEEDED'
     );
 
     // Connector probe rate limiter blocks >10 probes/min to prevent TCP port-scanning abuse
@@ -820,6 +928,34 @@ async function runTests() {
       'computeSha256Hex rejects loudly when crypto.subtle is unavailable (no fake FNV fallback)'
     );
 
+    // Aggregate dataset byte & row schema limits (cannot claim 100MB / 250k ceiling while accepting 750MB+)
+    const oversizedBytesParse = saveDatasetRequestSchema.safeParse({
+      ...serializedInline,
+      storageMode: 'CHUNKED_DB',
+      expectedByteSize: MAX_DATASET_BYTE_SIZE + 1,
+      totalRowCount: 100,
+      chunkCount: 10,
+    });
+    const oversizedRowsParse = saveDatasetRequestSchema.safeParse({
+      ...serializedInline,
+      storageMode: 'CHUNKED_DB',
+      expectedByteSize: 1024,
+      totalRowCount: MAX_DATASET_ROW_COUNT + 1,
+      chunkCount: 10,
+    });
+    assert(
+      !oversizedBytesParse.success && !oversizedRowsParse.success,
+      'saveDatasetRequestSchema enforces MAX_DATASET_BYTE_SIZE (100 MB) and MAX_DATASET_ROW_COUNT (250k rows)'
+    );
+
+    assert(
+      MANDATORY_AUDIT_ACTIONS.has('DELETE_DATASET') &&
+        MANDATORY_AUDIT_ACTIONS.has('CREATE_INVITATION') &&
+        MANDATORY_AUDIT_ACTIONS.has('ACCEPT_INVITATION') &&
+        MANDATORY_AUDIT_ACTIONS.has('FINALIZE_DATASET'),
+      'Mandatory audit policy marks critical dataset, invitation, and governance actions as required'
+    );
+
     // -----------------------------------------------------------------------
     // SUITE 13: Live PostgreSQL Transactional & Multi-Tenant Integration Tests
     // -----------------------------------------------------------------------
@@ -1273,6 +1409,179 @@ async function runTests() {
           versionsAfterDelete.length === 0,
           'Deleting a dashboard cascades and removes its dashboard_versions rows'
         );
+
+        // 13I: Production Audit Remediation Checks (Upload Limits, Invitation Expiry, Audit Logs, AI Budget, RLS)
+        // 1) Cumulative chunk upload overshoot against declared expectedByteSize -> HTTP 413
+        const declaredCapId = `ds-cap-${runSuffix}`;
+        await upsertWorkspaceDatasetAtomic({
+          parsed: saveDatasetRequestSchema.parse({
+            ...serializeDatasetForServer(fixture, { omitRows: true }),
+            id: declaredCapId,
+            storageMode: 'CHUNKED_DB',
+            totalRowCount: 3,
+            chunkCount: 1,
+            expectedByteSize: 64,
+          }),
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          actorUid: ownerUid,
+          actorEmail: ownerEmail,
+          actorRole: 'Owner',
+        });
+        const overshootChunkRes = await saveDatasetChunkLocked({
+          datasetId: declaredCapId,
+          actorUid: ownerUid,
+          chunkIndex: 0,
+          rows: fixture.cleanedRows,
+        });
+        assert(
+          overshootChunkRes.status === 413,
+          'saveDatasetChunkLocked enforces cumulative declared byte ceiling and rejects overshoots with HTTP 413',
+          `status=${overshootChunkRes.status}`
+        );
+
+        // 2) Workspace-level storage byte quota enforcement
+        const prevWsStorageLimit = process.env.MAX_WORKSPACE_STORAGE_BYTES;
+        process.env.MAX_WORKSPACE_STORAGE_BYTES = '300';
+        let wsStorageBlocked = false;
+        try {
+          await upsertWorkspaceDatasetAtomic({
+            parsed: saveDatasetRequestSchema.parse({
+              ...serializeDatasetForServer(fixture, { omitRows: false }),
+              id: `ds-ws-quota-${runSuffix}`,
+              storageMode: 'INLINE_JSON',
+              expectedByteSize: 1024,
+            }),
+            workspaceId: ownerRecord.defaultWorkspaceId,
+            actorUid: ownerUid,
+            actorEmail: ownerEmail,
+            actorRole: 'Owner',
+          });
+        } catch (err) {
+          wsStorageBlocked = err instanceof WorkspaceQuotaExceededError;
+        } finally {
+          if (prevWsStorageLimit === undefined) delete process.env.MAX_WORKSPACE_STORAGE_BYTES;
+          else process.env.MAX_WORKSPACE_STORAGE_BYTES = prevWsStorageLimit;
+        }
+        assert(
+          wsStorageBlocked,
+          'upsertWorkspaceDatasetAtomic enforces workspace-level aggregate storage byte quota'
+        );
+
+        // 3) Invitation expiry persists EXPIRED status across transaction boundary even when throwing INVITATION_EXPIRED
+        const expiredInvite = await createWorkspaceInvitation({
+          workspaceId: ownerRecord.defaultWorkspaceId,
+          email: inviteeEmail,
+          role: 'Viewer',
+          invitedByUid: ownerUid,
+          invitedByEmail: ownerEmail,
+          invitedByRole: 'Owner',
+        });
+        await db
+          .update(invitations)
+          .set({ expiresAt: new Date(Date.now() - 60_000) })
+          .where(eq(invitations.id, expiredInvite.invitation.id));
+        let expiredErrorThrown = false;
+        try {
+          await redeemWorkspaceInvitation({
+            rawToken: expiredInvite.oneTimeToken,
+            userUid: inviteeUid,
+            userEmail: inviteeEmail,
+            emailVerified: true,
+          });
+        } catch (err) {
+          expiredErrorThrown = err instanceof Error && err.message === 'INVITATION_EXPIRED';
+        }
+        const [reloadedExpiredInvite] = await db
+          .select({ status: invitations.status })
+          .from(invitations)
+          .where(eq(invitations.id, expiredInvite.invitation.id));
+        assert(
+          expiredErrorThrown && reloadedExpiredInvite?.status === 'EXPIRED',
+          'Expired invitation persists status=EXPIRED cleanly without rolling back when throwing INVITATION_EXPIRED',
+          `threw=${expiredErrorThrown}, persistedStatus=${reloadedExpiredInvite?.status}`
+        );
+
+        // 4) Mandatory server audit logs persisted & failure aborts mandatory audit
+        const wsAudits = await db
+          .select({ action: auditLogs.action })
+          .from(auditLogs)
+          .where(eq(auditLogs.workspaceId, ownerRecord.defaultWorkspaceId));
+        assert(
+          wsAudits.some((a) => a.action === 'CREATE_INVITATION') &&
+            wsAudits.some((a) => a.action === 'ACCEPT_INVITATION'),
+          'Mandatory transactional audit logs persist CREATE_INVITATION and ACCEPT_INVITATION records'
+        );
+        let mandatoryAuditThrew = false;
+        try {
+          await recordServerAuditLog(
+            {
+              workspaceId: ownerRecord.defaultWorkspaceId,
+              actorUid: ownerUid,
+              actorEmail: ownerEmail,
+              actorRole: 'Owner',
+              action: 'DELETE_DATASET',
+              targetType: 'DATASET',
+              targetId: 'ds-audit-fail-test',
+              details: 'Synthetic failure test',
+            },
+            {
+              tx: {
+                insert: () => {
+                  throw new Error('simulated audit write failure');
+                },
+              } as any,
+            }
+          );
+        } catch {
+          mandatoryAuditThrew = true;
+        }
+        assert(
+          mandatoryAuditThrew,
+          'recordServerAuditLog propagates error for MANDATORY_AUDIT_ACTIONS so transactions roll back cleanly'
+        );
+
+        // 5) Persistent per-workspace monthly AI request & token budget ledger
+        const prevAiReqQuota = process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE;
+        const prevAiTokQuota = process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE;
+        process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE = '2';
+        process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE = '500';
+        try {
+          await recordWorkspaceAiUsage(ownerRecord.defaultWorkspaceId, 350);
+          const budgetBeforeCap = await checkWorkspaceAiBudget(ownerRecord.defaultWorkspaceId);
+          await recordWorkspaceAiUsage(ownerRecord.defaultWorkspaceId, 250);
+          const budgetAfterCap = await checkWorkspaceAiBudget(ownerRecord.defaultWorkspaceId);
+          assert(
+            budgetBeforeCap.allowed === true &&
+              budgetBeforeCap.requestsCount >= 1 &&
+              budgetAfterCap.allowed === false,
+            'checkWorkspaceAiBudget + recordWorkspaceAiUsage enforce persistent monthly AI request & token quotas'
+          );
+        } finally {
+          if (prevAiReqQuota === undefined) delete process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE;
+          else process.env.MAX_AI_MONTHLY_REQUESTS_PER_WORKSPACE = prevAiReqQuota;
+          if (prevAiTokQuota === undefined) delete process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE;
+          else process.env.MAX_AI_MONTHLY_TOKENS_PER_WORKSPACE = prevAiTokQuota;
+        }
+
+        // 6) SQL-layer PostgreSQL Row-Level Security (RLS) blocks cross-tenant reads even without WHERE clauses
+        const outsiderUid = `test-outsider-${runSuffix}`;
+        const outsiderEmail = `outsider.${runSuffix}@aura.test`;
+        await getOrCreateUser(outsiderUid, outsiderEmail, 'Outsider', false);
+        try {
+          const ownerSeenDatasets = await withTenantTransaction(ownerUid, (tx) =>
+            tx.select({ id: datasets.id, workspaceId: datasets.workspaceId }).from(datasets)
+          );
+          const outsiderSeenDatasets = await withTenantTransaction(outsiderUid, (tx) =>
+            tx.select({ id: datasets.id, workspaceId: datasets.workspaceId }).from(datasets)
+          );
+          assert(
+            ownerSeenDatasets.some((d) => d.workspaceId === ownerRecord.defaultWorkspaceId) &&
+              !outsiderSeenDatasets.some((d) => d.workspaceId === ownerRecord.defaultWorkspaceId),
+            'PostgreSQL RLS restricts unrestricted SELECT * FROM datasets strictly to workspaces accessible by app.current_user_uid'
+          );
+        } finally {
+          await db.delete(users).where(eq(users.uid, outsiderUid));
+        }
       } finally {
         // Cascade-delete synthetic test users (cleans up workspaces, memberships, invitations, datasets, chunks, dashboards, saved_insights)
         await db.delete(users).where(eq(users.uid, ownerUid));
