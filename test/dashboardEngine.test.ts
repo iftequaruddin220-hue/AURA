@@ -633,6 +633,41 @@ console.log('\n▶ SUITE 9: DashboardSpec Validator & Deterministic Fallback');
     `errors=${JSON.stringify(validRes.errors)}`
   );
 
+  // Each visual's optional fact lineage must describe that visual's own measure and aggregation.
+  const visualsWithFacts = detSpec.visuals.filter((visual) => Boolean(visual.factId));
+  assert(
+    visualsWithFacts.every((visual) => {
+      const fact = facts.factMap.get(visual.factId!);
+      return Boolean(fact && fact.metricCol === visual.metricCol && fact.aggregation === visual.aggregation);
+    }),
+    'Deterministic visual specs bind fact lineage to the matching metric and aggregation'
+  );
+
+  const visualWithLineage = visualsWithFacts[0];
+  const unrelatedFact = visualWithLineage
+    ? facts.facts.find(
+        (fact) =>
+          fact.metricCol !== visualWithLineage.metricCol ||
+          fact.aggregation !== visualWithLineage.aggregation
+      )
+    : undefined;
+  assert(
+    Boolean(visualWithLineage && unrelatedFact),
+    'Lineage test fixture contains a visual and a different fact for mismatch validation'
+  );
+  if (visualWithLineage && unrelatedFact) {
+    const mismatchedLineageSpec = {
+      ...detSpec,
+      visuals: detSpec.visuals.map((visual) =>
+        visual.id === visualWithLineage.id ? { ...visual, factId: unrelatedFact.id } : visual
+      ),
+    };
+    assert(
+      validateDashboardSpec(mismatchedLineageSpec, profile, facts).valid === false,
+      'validateDashboardSpec rejects visual fact lineage pointing at a different metric'
+    );
+  }
+
   // Reject unknown factId
   const badFactSpec = {
     ...detSpec,
